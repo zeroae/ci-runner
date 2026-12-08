@@ -1,0 +1,29 @@
+  JOB_RESOURCE:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${AWS::StackName}-JOB_RESOURCE'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '2048'
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      Volumes:
+        - Name: work
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref Workspace
+            TransitEncryption: ENABLED
+            AuthorizationConfig: {AccessPointId: !Ref AccessPoint}
+      ContainerDefinitions:
+        - Name: executor
+          Image: !Ref Image
+          Essential: true
+          EntryPoint: [/bin/bash, -ec]
+          Command: [INLINE_EXECUTOR]
+          Environment:
+            - {Name: ARTIFACT_URL, Value: !Ref ArtifactUrl}
+            - {Name: ARTIFACT_SHA, Value: !Ref ArtifactSha}
+          MountPoints:
+            - {SourceVolume: work, ContainerPath: /__w}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: exec}

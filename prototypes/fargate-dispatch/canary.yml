@@ -1,0 +1,61 @@
+name: Remote host job
+on: push
+permissions: {}
+jobs:
+  remote:
+    strategy:
+      max-parallel: 1
+      matrix:
+        flavor: MATRIX_VALUES
+    runs-on: [self-hosted, PROBE_LABEL]
+    timeout-minutes: 12
+    services:
+      web:
+        image: public.ecr.aws/nginx/nginx:${{ matrix.flavor }}-alpine
+        ports: ['80:80']
+        volumes: ['shared:/usr/share/nginx/html:ro']
+      cache:
+        image: ${{ matrix.flavor == 'mainline' && 'public.ecr.aws/docker/library/redis:7-alpine' || '' }}
+        ports: ['6379:6379']
+    steps:
+      - name: Shell writes workspace and sidecar volume
+        env:
+          WEB_PORT: ${{ job.services.web.ports[80] }}
+        run: |
+          set -eu
+          test "$WEB_PORT" = 80
+          curl -fsS "$ECS_CONTAINER_METADATA_URI_V4/task" | jq -er '.TaskARN' > task-id
+          curl -fsS "$ECS_CONTAINER_METADATA_URI_V4" | jq -e '.Name == "executor"'
+          curl -fsS "$ECS_CONTAINER_METADATA_URI_V4/task" | jq -e --arg image 'public.ecr.aws/nginx/nginx:${{ matrix.flavor }}-alpine' '.Containers | any(.Image == $image)'
+          sudo chown runner:runner /mnt/services/shared
+          cp task-id /mnt/services/shared/proof
+          printf 'EXECUTION_ARN=%s\n' "$(cat task-id)" >> "$GITHUB_ENV"
+          cat task-id
+      - name: JavaScript reads the remote workspace
+        uses: actions/github-script@ACTION_SHA
+        with:
+          script: |
+            const fs = require('node:fs');
+            const arn = fs.readFileSync('task-id', 'utf8').trim();
+            const meta = await (await fetch(process.env.ECS_CONTAINER_METADATA_URI_V4 + '/task')).json();
+            if (arn !== meta.TaskARN || process.env.EXECUTION_ARN !== arn) throw Error('execution task changed');
+            fs.writeFileSync('/mnt/services/shared/javascript', arn);
+            console.log('JavaScript executed in ' + arn);
+      - name: Read both files over loopback
+        run: |
+          test "$(curl -fsS http://127.0.0.1/proof)" = "$EXECUTION_ARN"
+          test "$(curl -fsS http://127.0.0.1/javascript)" = "$EXECUTION_ARN"
+      - name: Ping the second service over loopback
+        if: matrix.flavor == 'mainline'
+        env:
+          CACHE_PORT: ${{ job.services.cache.ports[6379] }}
+        run: |
+          python3 - <<'PYTHON'
+          import os, socket
+          with socket.create_connection(('127.0.0.1', int(os.environ['CACHE_PORT'])), timeout=5) as client:
+              client.sendall(b'PING\r\n')
+              assert client.makefile('rb').readline() == b'+PONG\r\n'
+          PYTHON
+      - name: Await cancellation
+        if: endsWith(github.ref_name, '-cancel')
+        run: sleep 300

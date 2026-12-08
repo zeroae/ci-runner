@@ -1,0 +1,225 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Isolated single-listener Fargate execution proof
+Parameters:
+  Vpc: {Type: 'AWS::EC2::VPC::Id'}
+  Subnet: {Type: 'AWS::EC2::Subnet::Id'}
+  Image: {Type: String}
+  RepositoryArn: {Type: String}
+  CanaryRepo: {Type: String}
+  ArtifactUrl: {Type: String, NoEcho: true}
+  ArtifactSha: {Type: String}
+Resources:
+  Cluster: {Type: 'AWS::ECS::Cluster'}
+  ListenerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties: {GroupDescription: Outbound listener, VpcId: !Ref Vpc}
+  JobGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private step transport from listener
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 2222, ToPort: 2222, SourceSecurityGroupId: !Ref ListenerGroup}
+  StorageGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private workspace mount
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 2049, ToPort: 2049, SourceSecurityGroupId: !Ref ListenerGroup}
+        - {IpProtocol: tcp, FromPort: 2049, ToPort: 2049, SourceSecurityGroupId: !Ref JobGroup}
+  Workspace:
+    Type: AWS::EFS::FileSystem
+    Properties: {Encrypted: true, BackupPolicy: {Status: DISABLED}}
+  WorkspaceMount:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref Workspace
+      SubnetId: !Ref Subnet
+      SecurityGroups: [!Ref StorageGroup]
+  AccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref Workspace
+      PosixUser: {Uid: '1001', Gid: '1001'}
+      RootDirectory:
+        Path: /work
+        CreationInfo: {OwnerUid: '1001', OwnerGid: '1001', Permissions: '0755'}
+  Registration: {Type: 'AWS::SecretsManager::Secret'}
+  HookKey:
+    Type: AWS::SecretsManager::Secret
+    Properties: {GenerateSecretString: {ExcludePunctuation: true, PasswordLength: 48}}
+  GithubKey:
+    Type: AWS::SecretsManager::Secret
+    Properties: {GenerateSecretString: {ExcludePunctuation: true, PasswordLength: 48}}
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 1}
+  ApiLog:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 1}
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties: {Name: !Ref 'AWS::StackName', ProtocolType: HTTP}
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties: {ApiId: !Ref Api, StageName: '$default', AutoDeploy: true}
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-exec'
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole', Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}}
+      Policies:
+        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-exec'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'ecr:GetAuthorizationToken', Resource: '*'}
+              - {Effect: Allow, Action: ['ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchCheckLayerAvailability'], Resource: !Ref RepositoryArn}
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt Logs.Arn}
+              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref Registration, !Ref HookKey]}
+  Listener:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${AWS::StackName}-listener'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '2048'
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      Volumes:
+        - Name: work
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref Workspace
+            TransitEncryption: ENABLED
+            AuthorizationConfig: {AccessPointId: !Ref AccessPoint}
+      ContainerDefinitions:
+        - Name: listener
+          Image: !Ref Image
+          Essential: true
+          EntryPoint: [/bin/bash, -ec]
+          Command: [INLINE_LISTENER]
+          Environment:
+            - {Name: CANARY_REPO, Value: !Ref CanaryRepo}
+            - {Name: RUNNER_LABEL, Value: !Ref 'AWS::StackName'}
+            - {Name: CI_RUNNER_EXECUTION_IMAGE, Value: !Ref Image}
+            - {Name: ACTIONS_RUNNER_CONTAINER_HOOKS, Value: /opt/ci-probe/hook.js}
+            - {Name: DISPATCH_URL, Value: !GetAtt Api.ApiEndpoint}
+            - {Name: ARTIFACT_URL, Value: !Ref ArtifactUrl}
+            - {Name: ARTIFACT_SHA, Value: !Ref ArtifactSha}
+          Secrets:
+            - {Name: REGISTRATION_TOKEN, ValueFrom: !Ref Registration}
+            - {Name: DISPATCH_KEY, ValueFrom: !Ref HookKey}
+          MountPoints: [{SourceVolume: work, ContainerPath: /home/runner/_work}]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: listener}
+  ListenerService:
+    Type: AWS::ECS::Service
+    DependsOn: WorkspaceMount
+    Properties:
+      Cluster: !Ref Cluster
+      DesiredCount: 0
+      LaunchType: FARGATE
+      TaskDefinition: !Ref Listener
+      DeploymentConfiguration: {MaximumPercent: 100, MinimumHealthyPercent: 0}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref Subnet]
+          SecurityGroups: [!Ref ListenerGroup]
+INLINE_DEFINITIONS
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-api'
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/ZAEPowerUserBoundary'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-api'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref GithubKey, !Ref HookKey]}
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt ApiLog.Arn}
+              - {Effect: Allow, Action: 'iam:PassRole', Resource: !GetAtt ExecutionRole.Arn, Condition: {StringEquals: {'iam:PassedToService': ecs-tasks.amazonaws.com}}}
+              - {Effect: Allow, Action: 'ecs:UpdateService', Resource: !Ref ListenerService}
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-job:*'
+                Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
+              - Effect: Allow
+                Action: ecs:ListTasks
+                Resource: '*'
+                Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
+              - Effect: Allow
+                Action: [ecs:DescribeTasks, ecs:StopTask]
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*'
+              - Effect: Allow
+                Action: [cloudformation:CreateStack, cloudformation:DescribeStacks, cloudformation:DeleteStack, cloudformation:DescribeStackEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*'
+              - Effect: Allow
+                Action: ecs:RegisterTaskDefinition
+                Resource: '*'
+                Condition: {StringEquals: {'aws:RequestTag/ci-runner:stack': !Ref 'AWS::StackName'}}
+              - Effect: Allow
+                Action: ecs:DeregisterTaskDefinition
+                Resource: '*'
+                # ECS accepts deregistration only on "*". Restrict it to the stack-scoped CloudFormation path.
+                Condition: {StringEquals: {'aws:CalledViaLast': cloudformation.amazonaws.com, 'aws:RequestedRegion': !Ref 'AWS::Region'}}
+              - Effect: Allow
+                Action: [ecs:TagResource, ecs:UntagResource, ecs:ListTagsForResource]
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-job:*'
+              - Effect: Allow
+                Action: ecs:DescribeTaskDefinition
+                Resource: '*'
+  Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: index.handler
+      Runtime: nodejs22.x
+      Timeout: 25
+      Role: !GetAtt ApiRole.Arn
+      LoggingConfig: {LogGroup: !Ref ApiLog}
+      Environment:
+        Variables:
+          CLUSTER: !Ref Cluster
+          LISTENER_SERVICE: !Ref ListenerService
+          BLUEPRINT: !Ref Blueprint
+          SUBNET: !Ref Subnet
+          JOB_GROUP: !Ref JobGroup
+          CANARY_REPO: !Ref CanaryRepo
+          RUNNER_LABEL: !Ref 'AWS::StackName'
+          GITHUB_KEY: !Ref GithubKey
+          HOOK_KEY: !Ref HookKey
+      Code: {ZipFile: INLINE_LAMBDA}
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties: {ApiId: !Ref Api, IntegrationType: AWS_PROXY, IntegrationUri: !GetAtt Function.Arn, PayloadFormatVersion: '2.0'}
+  WebhookRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref Api, RouteKey: 'POST /github', Target: !Sub 'integrations/${Integration}'}
+  TaskRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref Api, RouteKey: 'POST /task', Target: !Sub 'integrations/${Integration}'}
+  Invoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Function
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*/POST/*'
+Outputs:
+  Api: {Value: !GetAtt Api.ApiEndpoint}
+  Cluster: {Value: !Ref Cluster}
+  ListenerService: {Value: !Ref ListenerService}
+  Registration: {Value: !Ref Registration}
+  GithubKey: {Value: !Ref GithubKey}
+  Logs: {Value: !Ref Logs}
+  ApiLog: {Value: !Ref ApiLog}
