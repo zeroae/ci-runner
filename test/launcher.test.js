@@ -333,7 +333,7 @@ const checkLater = (m) => ({ QueueUrl: ENV.QUEUE_URL, MessageBody: JSON.stringif
 const fleets = (ec2) => ec2.calls.filter((c) => c[0] === 'createFleet').length;
 const again = (sqs, i) => JSON.parse(sqs[i].MessageBody);
 // A message after a launch: the count and the time of the job's last launch.
-const stamped = (m, launches = 1, at = T0) => ({ ...m, launches, launched_at: at });
+const stamped = (m, launches = 1, at = T0) => ({ ...m, first_seen: T0, launches, launched_at: at });
 const MIN = 60e3;
 
 test('the budget counts the stack\'s live instances by tag', async () => {
@@ -370,7 +370,7 @@ test('a job that would go over the Spot budget goes back on the queue with a del
   const ec2 = fakeEc2({ running: [spot(4), spot(16, 'arm64')] });
   const { handler, gh, sqs, logs } = setup({ ec2 });
   assert.deepEqual(await handler(sqsEvent(msg)), { batchItemFailures: [] }, 'the original is consumed');
-  assert.deepEqual(sqs, [{ QueueUrl: 'https://sqs.example/jobs', MessageBody: JSON.stringify({ ...msg, read: true }), DelaySeconds: 60 }], 'marked read: it has had no launch (#60)');
+  assert.deepEqual(sqs, [{ QueueUrl: 'https://sqs.example/jobs', MessageBody: JSON.stringify({ ...msg, first_seen: T0, read: true }), DelaySeconds: 60 }], 'marked read: it has had no launch (#60)');
   assert.ok(!launched(ec2));
   assert.ok(!gh.keys().some((k) => k.includes('generate-jitconfig')), 'nothing is minted');
   assert.equal(JSON.parse(logs.find((l) => l.includes('"deferred"'))).deferred, '20+8 of 24 spot vCPUs');
@@ -693,7 +693,7 @@ test('a Fargate job served by its own task is not launched again, and its check 
   const { handler, sqs } = setup({ ecs });
   assert.deepEqual(await handler(sqsEvent(FG_MSG)), { batchItemFailures: [] });
   assert.equal(runTaskInput(ecs), undefined, 'no RunTask');
-  assert.deepEqual(sqs, [checkLater({ ...FG_MSG, read: true })], 'marked read: it has had no launch (#60)');
+  assert.deepEqual(sqs, [checkLater({ ...FG_MSG, first_seen: T0, read: true })], 'marked read: it has had no launch (#60)');
 });
 
 // --- a swap: the job's runner took another job (#56, widened) --------------
@@ -838,7 +838,7 @@ test('a job that reads 404 at first and queued later is launched, its check sent
 test('waiting on a job not readable yet is a new message, 10 s on, not a failed receive, so it never reaches the dead-letter queue', async () => {
   const { handler, sqs, logs } = setup({ gh: fakeGitHub({ jobHttp: 404 }) });
   assert.deepEqual(await handler(sqsEvent(MSG)), { batchItemFailures: [] }, 'the original is consumed');
-  assert.deepEqual(sqs, [{ QueueUrl: ENV.QUEUE_URL, MessageBody: JSON.stringify({ ...MSG, unreadable_since: T0 }), DelaySeconds: 10 }]);
+  assert.deepEqual(sqs, [{ QueueUrl: ENV.QUEUE_URL, MessageBody: JSON.stringify({ ...MSG, first_seen: T0, unreadable_since: T0 }), DelaySeconds: 10 }]);
   assert.deepEqual(logs.map((l) => JSON.parse(l)), [{ repo: 'zeroae/app', job_id: 555, retrying: 'job not readable yet', since: '2026-11-12T12:00:00.000Z' }]);
 });
 
@@ -872,7 +872,7 @@ test('a job read and then deferred for budget is dropped at once if it then read
   gh.job.http = 200;
   t = T0 + 10e3;
   await handler(sqsEvent(again(sqs, 0)));
-  assert.deepEqual(sqs[1], { QueueUrl: ENV.QUEUE_URL, MessageBody: JSON.stringify({ ...MSG, read: true }), DelaySeconds: 60 }, 'deferred, marked read');
+  assert.deepEqual(sqs[1], { QueueUrl: ENV.QUEUE_URL, MessageBody: JSON.stringify({ ...MSG, first_seen: T0, read: true }), DelaySeconds: 60 }, 'deferred, marked read');
   gh.job.http = 404; // the run is deleted while it waits
   t = T0 + 70e3;
   assert.deepEqual(await handler(sqsEvent(again(sqs, 1))), { batchItemFailures: [] });
@@ -889,4 +889,19 @@ test('a job whose runner is busy, read again after the swap and gone (404), is d
   assert.equal(fleets(ec2), 0);
   assert.deepEqual(sqs, [], 'no retry and no check');
   assert.deepEqual(JSON.parse(logs.at(-1)), { repo: 'zeroae/app', job_id: 555, dropped: 'job not found' });
+});
+
+test('a job GitHub never takes off the queue is given up 25 hours after the launcher first had it, across its messages', async () => {
+  let t = T0;
+  const { handler, sqs, logs, ec2 } = setup({ now: () => t, ec2: fakeEc2({ running: [{ capacity: 'ci-spot', vcpus: 24 }] }) });
+  await handler(sqsEvent(MSG));
+  t = T0 + 25 * 3600e3 - 1;
+  await handler(sqsEvent(again(sqs, 0)));
+  assert.equal(sqs.length, 2, 'still re-sent just inside the bound');
+  assert.equal(again(sqs, 1).first_seen, T0, 'the bound runs from the first message');
+  t = T0 + 25 * 3600e3;
+  assert.deepEqual(await handler(sqsEvent(again(sqs, 1))), { batchItemFailures: [] });
+  assert.equal(sqs.length, 2, 'not sent again');
+  assert.deepEqual(JSON.parse(logs.at(-1)), { repo: 'zeroae/app', job_id: 555, dropped: 'queued too long', queued_h: 25 });
+  assert.ok(!ec2.calls.some(([c]) => c === 'createFleet'));
 });

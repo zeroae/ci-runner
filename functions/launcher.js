@@ -41,6 +41,11 @@ const relaunchGapMs = (launches) => Math.min(15 * 2 ** (launches - 1), 60) * 60e
 // within seconds (2.6 s for one, from the launcher's logs, 2026-11-24).
 const UNREADABLE_RETRY_SECONDS = 10;
 const UNREADABLE_BOUND_MS = 5 * 60e3;
+// A job still queued this long after the launcher first had it is given up.
+// GitHub cancels a queued job at 24 hours; this stops the re-sends, and the
+// paid relaunches, for one it never does, since Lambda's recursive loop
+// detection is off (RecursiveLoop in the template).
+const QUEUED_BOUND_MS = 25 * 3600e3;
 
 const b64u = (s) => Buffer.from(s).toString('base64url');
 
@@ -256,7 +261,9 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     // waiting never counts towards the dead-letter queue; past the bound it is
     // dropped. One read before (it has had a launch, or was re-sent marked
     // read) and now 404 is gone (a deleted run), and is dropped at once.
-    const { unreadable_since: since, read: wasRead, ...m } = received;
+    const { unreadable_since: since, read: wasRead, ...rest } = received;
+    // Every message of the job carries when the launcher first had it.
+    const m = { ...rest, first_seen: Number.isFinite(rest.first_seen) ? rest.first_seen : now() };
     const job = { repo: m.repo, job_id: m.job_id };
     const launches = Number.isInteger(m.launches) && m.launches > 0 ? m.launches : 0;
     // A message re-sent with no launch yet carries that its job was read.
@@ -281,6 +288,8 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
       return log(JSON.stringify({ ...job, dropped: 'job not found', never_readable_s: Math.round((now() - from) / 1000) }));
     }
     if (!queued(first)) return;
+    const queuedFor = now() - m.first_seen;
+    if (queuedFor >= QUEUED_BOUND_MS) return log(JSON.stringify({ ...job, dropped: 'queued too long', queued_h: Math.round(queuedFor / 3600e3) }));
 
     // One listing serves both checks. A job whose runner is still serving it is
     // not launched again: its check goes on, so a runner that idles out without

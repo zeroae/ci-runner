@@ -327,9 +327,11 @@ fails 5 receives goes to `${stack}-jobs-dlq` (kept 14 days). The outputs are
 The launcher sends a waiting job back to this queue itself, so it sets
 `RecursiveLoop: Allow`. Under Lambda's default (`Terminate`), recursive loop
 detection stops a message after about 16 rounds and it ends in the dead-letter
-queue: about 15 minutes of budget deferrals, or 80 of checks. The loop ends when
-GitHub no longer has the job queued, which it cancels after 24 hours. With
-detection off, nothing in AWS stops a launcher bug that re-sends forever.
+queue: about 15 minutes of budget deferrals, 80 of checks, or under 3 of
+retries of a job GitHub can't read yet. The loop ends when GitHub no longer has
+the job queued, which it cancels after 24 hours. For a job it never cancels, the
+launcher gives up 25 hours after it first had the job (`QUEUED_BOUND_MS`, from
+the message's `first_seen`), logged `"dropped": "queued too long"`.
 
 **launcher** (`functions/launcher.js`, fed one message at a time, reporting
 failures per message), for each job:
