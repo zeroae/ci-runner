@@ -415,7 +415,9 @@ never take it (the repo left the group, labels nothing matches) costs about one
 launch an hour, not one every check. The message carries `launches` and
 `launched_at` for this; one without them (the webhook's) has
 had no launch and launches at once. The checks end when GitHub
-no longer has the job queued, which drops the message. This is why a job held
+no longer has the job queued, which drops the message, or 25 hours after the
+launcher first had the job (`dropped: queued too long`, see "The queue"), even
+one still held behind a concurrency group: cancel and re-run it. This is why a job held
 behind a concurrency group the first job holds gets a runner once the group
 frees: a runner that idled out first is replaced at the next check. The sweeper
 does not do this, since it has no list of queued jobs. Not yet checked live:
@@ -423,6 +425,8 @@ the behaviour is covered with fakes in `test/launcher.test.js`.
 
 There is no de-duplication on job id beyond that check. A duplicate delivery
 launches a second runner at worst, and the idle exit and the sweeper remove it.
+If the job goes on waiting, each copy of its message is checked on its own, and
+may relaunch on its own, until the job leaves the queue or the 25 hours pass.
 
 `cloudformation deploy` keeps a parameter's previous value unless it's
 overridden, so after lowering a budget for a test, restore it explicitly
