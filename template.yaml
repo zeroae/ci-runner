@@ -373,6 +373,10 @@ Resources:
       Handler: index.handler
       Role: !GetAtt LauncherRole.Arn
       Timeout: 60
+      # A waiting job goes back on the launcher's own queue, on purpose, until
+      # GitHub no longer has it queued. By default Lambda takes that for a
+      # runaway loop and stops it after about 16 rounds, with no log line.
+      RecursiveLoop: Allow
       MemorySize: 256
       LoggingConfig:
         LogGroup: !Ref LauncherLogGroup
