@@ -324,6 +324,13 @@ Its role allows `GetSecretValue` on the secret, `SendMessage` on the queue and
 fails 5 receives goes to `${stack}-jobs-dlq` (kept 14 days). The outputs are
 `JobQueueUrl` and `JobDeadLetterQueueUrl`.
 
+The launcher sends a waiting job back to this queue itself, so it sets
+`RecursiveLoop: Allow`. Under Lambda's default (`Terminate`), recursive loop
+detection stops a message after about 16 rounds and it ends in the dead-letter
+queue: about 15 minutes of budget deferrals, or 80 of checks. The loop ends when
+GitHub no longer has the job queued, which it cancels after 24 hours. With
+detection off, nothing in AWS stops a launcher bug that re-sends forever.
+
 **launcher** (`functions/launcher.js`, fed one message at a time, reporting
 failures per message), for each job:
 

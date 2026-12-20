@@ -33,6 +33,11 @@ test('the launcher\'s role launches from both launch templates and no other', ()
   assert.match(resource('LauncherFunction'), /ARM64_LAUNCH_TEMPLATE_ID: !Ref Arm64RunnerLaunchTemplate\n/);
 });
 
+test('the launcher may send its own queue a job over and over: Lambda\'s recursive loop detection is off for it alone', () => {
+  assert.match(resource('LauncherFunction'), /\n {6}RecursiveLoop: Allow\n/);
+  assert.equal((template.match(/RecursiveLoop:/g) || []).length, 1);
+});
+
 // The image push (ADR-0002).
 test('GitHub\'s OIDC provider is created only when ExistingOidcProviderArn is empty', () => {
   assert.match(template, /^ {2}ExistingOidcProviderArn:\n {4}Type: String\n {4}Default: ""\n/m);
