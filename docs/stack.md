@@ -775,7 +775,12 @@ The outputs `ArtifactRoleArn`, `ArtifactBrokerFunctionName` and
   saved, a re-run that saved its own copy gets that copy, and no attempt
   sees a later attempt's. The broker lists the run's keys
   (`<repository_id>/<run_id>/`) once and picks from them, however many
-  attempts the run has had.
+  attempts the run has had. Checked live on 2026-12-21 from a private
+  scratch repo: a job on an EC2 Spot runner saved a zipped directory, a later
+  job on a Fargate Spot runner fetched it and its checksums matched, and a
+  missing name got `not_found`. After that job failed on purpose, "Re-run
+  failed jobs" ran it alone in attempt 2, and it fetched attempt 1's copy
+  (`"attempt": 1` in its grant, `"run_attempt": "2"`).
 - A refusal returns `{error, message}` and no URL:
 
   | `error` | When |
