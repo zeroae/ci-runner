@@ -63,7 +63,7 @@ function fakeS3(existing = []) {
   const s3 = {
     presigned: [],
     exists: async (key) => existing.includes(key),
-    keys: async (prefix) => existing.filter((k) => k.startsWith(prefix)),
+    list: async (prefix) => existing.filter((k) => k.startsWith(prefix)),
     presignGet: async ({ key, expiresIn }) => {
       s3.presigned.push({ key, expiresIn, get: true });
       return `https://${env.BUCKET}.s3.us-east-1.amazonaws.com/${key}?X-Amz-Expires=${expiresIn}&X-Amz-SignedHeaders=host`;
@@ -92,7 +92,6 @@ test('an upload from a private repo of the org gets a presigned PUT for its run 
   assert.match(out.url, /^https:\/\/ci-runner-artifacts-123456789012\.s3\.us-east-1\.amazonaws\.com\/777\/42\/2\/dist\.zip\?/);
   assert.deepEqual(out.headers, { 'Content-Length': '1234', 'If-None-Match': '*' });
   assert.equal(out.expires_at, '2026-12-20T12:15:00.000Z');
-  assert.equal(out.error, undefined);
   // The URL lasts 15 minutes and is signed over the fixed length and the no-overwrite condition.
   assert.deepEqual(s3.presigned, [{ key: '777/42/2/dist.zip', headers: { 'Content-Length': '1234', 'If-None-Match': '*' }, expiresIn: 900 }]);
   assert.match(out.url, /X-Amz-SignedHeaders=content-length;host;if-none-match/);
@@ -223,12 +222,6 @@ test('an upload of a name the run attempt already holds is refused before signin
   assert.equal((await handler(upload({ token: sign(claims({ run_attempt: '3' })) }))).key, '777/42/3/dist.zip');
 });
 
-test('a request with no op, or one the broker lacks, is a bad request', async () => {
-  const { handler } = broker();
-  for (const op of [undefined, 'delete', 'list']) await refused(handler, upload({ op }), 'bad_request', /op/);
-  await refused(handler, undefined, 'bad_request', /op/);
-});
-
 test('a first token whose key GitHub doesn\'t publish fetches the keys only once', async () => {
   const { handler, fetch } = broker();
   await refused(handler, upload({ token: sign(claims(), { key: keyPair('unknown') }) }), 'bad_token', /key/);
@@ -285,9 +278,10 @@ test('a download goes through the same token, org, visibility and name gates as 
   assert.deepEqual(s3.presigned, []);
 });
 
-test('any op but upload and download is a bad request, one the object\'s prototype has included', async () => {
+test('a request with no op, or any op but upload and download, is a bad request, one the object\'s prototype has included', async () => {
   const { handler } = broker();
-  for (const op of ['toString', 'constructor', '__proto__', 'Download']) {
+  for (const op of [undefined, 'delete', 'list', 'toString', 'constructor', '__proto__', 'Download']) {
     await refused(handler, download({ op }), 'bad_request', /"upload" or "download"/);
   }
+  await refused(handler, undefined, 'bad_request', /"upload" or "download"/);
 });

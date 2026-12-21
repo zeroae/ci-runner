@@ -29,7 +29,7 @@ function createHandler({ fetch, s3, now, env, log }) {
     return keys.get(kid);
   }
 
-  // The token's claims, or a refusal.
+  // Logs its own refusals: those past the claims' checks name the job.
   async function verify(token) {
     const parts = typeof token === 'string' ? token.split('.') : [];
     let head, claims;
@@ -38,52 +38,59 @@ function createHandler({ fetch, s3, now, env, log }) {
       head = JSON.parse(Buffer.from(parts[0], 'base64url'));
       claims = JSON.parse(Buffer.from(parts[1], 'base64url'));
     } catch {}
-    if (parts.length !== 3 || !head || !claims) return refusal('bad_token', 'the token is not a JWT');
-    if (head.alg !== 'RS256') return refusal('bad_token', 'the token is not signed with RS256');
+    const badToken = (message, job) => ({ refusal: refuse(job, 'bad_token', message) });
+    if (parts.length !== 3 || !head || !claims) return badToken('the token is not a JWT');
+    if (head.alg !== 'RS256') return badToken('the token is not signed with RS256');
     const jwk = await keyFor(head.kid);
-    if (!jwk) return refusal('bad_token', 'the token\'s key is not one of GitHub\'s');
+    if (!jwk) return badToken('the token\'s key is not one of GitHub\'s');
     const signed = crypto.verify('RSA-SHA256', Buffer.from(`${parts[0]}.${parts[1]}`),
       crypto.createPublicKey({ key: jwk, format: 'jwk' }), Buffer.from(parts[2], 'base64url'));
-    if (!signed) return refusal('bad_token', 'the token\'s signature does not verify');
-    const t = now() / 1000;
-    if (claims.iss !== ISSUER) return refusal('bad_token', `the token's issuer is not ${ISSUER}`);
+    if (!signed) return badToken('the token\'s signature does not verify');
+    const seconds = now() / 1000;
+    if (claims.iss !== ISSUER) return badToken(`the token's issuer is not ${ISSUER}`);
     // Not sts.amazonaws.com: the token the job gave STS can't be replayed here.
-    if (claims.aud !== audience) return refusal('bad_token', `the token's audience is not ${audience}`);
-    if (!(claims.exp + SKEW_SECONDS > t)) return refusal('bad_token', 'the token has expired');
-    if (claims.nbf > t + SKEW_SECONDS) return refusal('bad_token', 'the token is not valid yet');
+    if (claims.aud !== audience) return badToken(`the token's audience is not ${audience}`);
+    if (!(claims.exp + SKEW_SECONDS > seconds)) return badToken('the token has expired');
+    if (claims.nbf > seconds + SKEW_SECONDS) return badToken('the token is not valid yet');
     const job = { repository_id: claims.repository_id, repository: claims.repository, run_id: claims.run_id, run_attempt: claims.run_attempt };
-    if (String(claims.repository_owner_id) !== env.GITHUB_ORG_ID) return refusal('wrong_org', 'the token is not from a repo of this org', job);
-    if (claims.repository_visibility !== 'private') return refusal('public_repo', 'only private repos may use the artifact store', job);
-    // The key is built from these, so each must be a plain number.
-    if (![claims.repository_id, claims.run_id, claims.run_attempt].every((x) => /^\d+$/.test(x))) {
-      return refusal('bad_token', 'the token lacks the repo, run and attempt ids', job);
+    if (String(claims.repository_owner_id) !== env.GITHUB_ORG_ID) {
+      return { refusal: refuse(job, 'wrong_org', 'the token is not from a repo of this org') };
     }
-    return { claims, job };
+    if (claims.repository_visibility !== 'private') {
+      return { refusal: refuse(job, 'public_repo', 'only private repos may use the artifact store') };
+    }
+    // The key is built from these, so each must be a plain number.
+    if (![claims.repository_id, claims.run_id, claims.run_attempt].every((id) => /^\d+$/.test(id))) {
+      return badToken('the token lacks the repo, run and attempt ids', job);
+    }
+    return { job };
   }
 
-  function refusal(error, message, job = {}) {
-    return { refusal: { error, message }, job };
+  // Logs the refusal with the job it names, and returns what the caller sees.
+  function refuse(job = {}, error, message, extra = {}) {
+    log(JSON.stringify({ refused: error, ...job, ...extra, why: message }));
+    return { error, message };
   }
 
-  function refuse({ refusal: r, job }, extra = {}) {
-    log(JSON.stringify({ refused: r.error, ...job, ...extra, why: r.message }));
-    return r;
-  }
+  // The bucket's layout: <repo id>/<run id>/<attempt>/<name>.
+  const runPrefix = (job) => `${job.repository_id}/${job.run_id}/`;
+  const artifactKey = (job, attempt, name) => `${runPrefix(job)}${attempt}/${name}`;
+  const expiresAt = () => new Date(now() + URL_SECONDS * 1000).toISOString();
 
   async function upload(req, job) {
     const { name, size } = req;
     if (!Number.isSafeInteger(size) || size < 0 || size > MAX_SIZE) {
-      return refuse(refusal('too_large', 'size must be the file\'s length in bytes, at most 5 GiB (one PUT; there is no multipart)', job), { name, size });
+      return refuse(job, 'too_large', 'size must be the file\'s length in bytes, at most 5 GiB (one PUT; there is no multipart)', { name, size });
     }
-    const key = `${job.repository_id}/${job.run_id}/${job.run_attempt}/${name}`;
+    const key = artifactKey(job, job.run_attempt, name);
     // S3's conditional write (If-None-Match) is the backstop; this answers early.
     if (await s3.exists(key)) {
-      return refuse(refusal('exists', `this run attempt already holds an artifact named ${name}; artifacts are never overwritten`, job), { name, size });
+      return refuse(job, 'exists', `this run attempt already holds an artifact named ${name}; artifacts are never overwritten`, { name, size });
     }
     const headers = { 'Content-Length': String(size), 'If-None-Match': '*' };
     const url = await s3.presignPut({ key, headers, expiresIn: URL_SECONDS });
     log(JSON.stringify({ grant: 'upload', ...job, name, size }));
-    return { url, headers, key, expires_at: new Date(now() + URL_SECONDS * 1000).toISOString() };
+    return { url, headers, key, expires_at: expiresAt() };
   }
 
   // The newest attempt, up to the caller's own, that holds the name: a re-run
@@ -91,33 +98,33 @@ function createHandler({ fetch, s3, now, env, log }) {
   // One listing of the run, however many attempts it has had.
   async function download(req, job) {
     const { name } = req;
-    const run = `${job.repository_id}/${job.run_id}/`;
-    let found;
-    for (const key of await s3.keys(run)) {
-      const [a, n] = key.slice(run.length).split('/');
-      const attempt = Number(a);
-      if (n !== name || !/^\d+$/.test(a) || attempt > Number(job.run_attempt)) continue;
-      if (!found || attempt > found.attempt) found = { key, attempt };
+    const prefix = runPrefix(job);
+    let newest;
+    for (const key of await s3.list(prefix)) {
+      const [attemptPart, keyName] = key.slice(prefix.length).split('/');
+      const attempt = Number(attemptPart);
+      if (keyName !== name || !/^\d+$/.test(attemptPart) || attempt > Number(job.run_attempt)) continue;
+      if (!newest || attempt > newest.attempt) newest = { key, attempt };
     }
-    if (found) {
-      const { key, attempt } = found;
-      const url = await s3.presignGet({ key, expiresIn: URL_SECONDS });
-      log(JSON.stringify({ grant: 'download', ...job, name, attempt }));
-      return { url, key, attempt, expires_at: new Date(now() + URL_SECONDS * 1000).toISOString() };
+    if (!newest) {
+      return refuse(job, 'not_found', `no artifact named ${name} in attempts 1 to ${job.run_attempt} of this run`, { name });
     }
-    return refuse(refusal('not_found', `no artifact named ${name} in attempts 1 to ${job.run_attempt} of this run`, job), { name });
+    const { key, attempt } = newest;
+    const url = await s3.presignGet({ key, expiresIn: URL_SECONDS });
+    log(JSON.stringify({ grant: 'download', ...job, name, attempt }));
+    return { url, key, attempt, expires_at: expiresAt() };
   }
 
   const ops = { upload, download };
 
   return async (req) => {
-    if (!req || !Object.hasOwn(ops, req.op)) return refuse(refusal('bad_request', 'op must be "upload" or "download"'), { op: req && req.op });
-    const v = await verify(req.token);
-    if (v.refusal) return refuse(v);
+    if (!req || !Object.hasOwn(ops, req.op)) return refuse({}, 'bad_request', 'op must be "upload" or "download"', { op: req && req.op });
+    const { job, refusal } = await verify(req.token);
+    if (refusal) return refusal;
     if (typeof req.name !== 'string' || !NAME.test(req.name)) {
-      return refuse(refusal('bad_name', 'a name is 1 to 128 characters of [A-Za-z0-9._-], not starting with "."', v.job), { name: req.name });
+      return refuse(job, 'bad_name', 'a name is 1 to 128 characters of [A-Za-z0-9._-], not starting with "."', { name: req.name });
     }
-    return ops[req.op](req, v.job);
+    return ops[req.op](req, job);
   };
 }
 
@@ -142,8 +149,8 @@ module.exports.handler = async (event) => {
         presignPut: ({ key, headers, expiresIn }) => getSignedUrl(client,
           new S3.PutObjectCommand({ Bucket, Key: key, ContentLength: Number(headers['Content-Length']), IfNoneMatch: headers['If-None-Match'] }),
           { expiresIn, signableHeaders: new Set(Object.keys(headers).map((h) => h.toLowerCase())) }),
-        // Every key under the prefix, a page of 1000 at a time.
-        keys: async (Prefix) => {
+        // Every page: a run's keys can pass S3's 1000 a listing.
+        list: async (Prefix) => {
           const keys = [];
           let ContinuationToken;
           do {
