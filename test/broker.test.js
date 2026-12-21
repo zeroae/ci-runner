@@ -62,8 +62,8 @@ function fakeFetch(keys = [github]) {
 function fakeS3(existing = []) {
   const s3 = {
     presigned: [],
-    asked: [],
-    exists: async (key) => { s3.asked.push(key); return existing.includes(key); },
+    exists: async (key) => existing.includes(key),
+    keys: async (prefix) => existing.filter((k) => k.startsWith(prefix)),
     presignGet: async ({ key, expiresIn }) => {
       s3.presigned.push({ key, expiresIn, get: true });
       return `https://${env.BUCKET}.s3.us-east-1.amazonaws.com/${key}?X-Amz-Expires=${expiresIn}&X-Amz-SignedHeaders=host`;
@@ -261,14 +261,13 @@ test('a re-run whose own attempt lacks the name gets the newest earlier attempt 
 });
 
 test('a download never gets a later attempt than the caller\'s own', async () => {
-  const { handler, s3 } = broker({ s3: fakeS3(['777/42/1/dist.zip', '777/42/3/dist.zip']) });
+  const { handler } = broker({ s3: fakeS3(['777/42/1/dist.zip', '777/42/3/dist.zip', '777/42/12/dist.zip']) });
   assert.equal((await handler(download())).key, '777/42/1/dist.zip');
-  assert.ok(!s3.asked.includes('777/42/3/dist.zip'));
 });
 
 test('a name no attempt up to the caller\'s own holds is refused as not found, and logged', async () => {
   // Only a later attempt, another run, another repo or another name hold it.
-  const { handler, s3, logs } = broker({ s3: fakeS3(['777/42/3/dist.zip', '777/43/1/dist.zip', '778/42/1/dist.zip', '777/42/1/other.zip']) });
+  const { handler, s3, logs } = broker({ s3: fakeS3(['777/42/3/dist.zip', '777/43/1/dist.zip', '778/42/1/dist.zip', '777/42/1/other.zip', '777/42/1/dist.zip.sha256', '7777/42/1/dist.zip']) });
   await refused(handler, download(), 'not_found', /no artifact named dist\.zip in attempts 1 to 2 of this run/);
   assert.deepEqual(s3.presigned, []);
   assert.deepEqual(logs, [{ refused: 'not_found', repository_id: '777', repository: 'zeroae/app', run_id: '42', run_attempt: '2', name: 'dist.zip', why: logs[0].why }]);

@@ -154,10 +154,11 @@ must drop that condition before a deploy job moves.
 
 When GitHub refuses artifact uploads ("Artifact storage quota has been hit"),
 a job on a CI runner can save a file to the stack's own **artifact store**
-instead, and a later job of the same run can fetch it. Only jobs of private repos in `zeroae`, on CI runners, can use it:
-the bucket refuses every transfer that doesn't come through the stack's VPC,
-so it fails on a GitHub-hosted runner. Artifacts last 7 days, a name can be
-saved once per run attempt, and a file is at most 5 GiB.
+instead, and a later job of the same run can fetch it. Only jobs of private
+repos in `zeroae`, on CI runners, can use it: the bucket refuses every
+transfer that doesn't come through the stack's VPC, so it fails on a
+GitHub-hosted runner. Artifacts last 7 days, a name can be saved once per run
+attempt, and a file is at most 5 GiB.
 
 The recipe needs two repo or org variables, from the stack's outputs
 (`make outputs`): `ARTIFACT_ROLE_ARN` (`ArtifactRoleArn`) and
@@ -239,13 +240,15 @@ the broker for a download instead:
           curl -sSf -o "$NAME" "$(jq -r .url "$RUNNER_TEMP/res.json")"
           echo "fetched $(jq -r .key "$RUNNER_TEMP/res.json")"
           # A zipped directory is unzipped where it was: dist/ again.
-          unzip -q "$NAME"
+          unzip -oq "$NAME"
 ```
 
 A re-run fetches the newest copy at or before its own attempt: after "Re-run
 failed jobs", the re-run job gets what the build saved in the first attempt,
 and a re-run build's own copy if it saved one. It never sees a later
-attempt's.
+attempt's. The fetching job must `needs:` the saving one: a fetch that runs
+before this attempt's upload finishes gets an earlier attempt's copy, if
+there is one.
 
 The broker's audience is `<stack>-artifacts`, so `ci-runner-artifacts` for
 the stack `ci-runner`. A refusal prints its code and message: `bad_name` (a

@@ -773,8 +773,9 @@ The outputs `ArtifactRoleArn`, `ArtifactBrokerFunctionName` and
   attempt at or below the token's `run_attempt` that holds the name. So a
   re-run ("Re-run failed jobs") gets what an earlier attempt's passing jobs
   saved, a re-run that saved its own copy gets that copy, and no attempt
-  sees a later attempt's. The broker lists the bucket once per attempt, from
-  the caller's own down to 1, and stops at the first that holds the name.
+  sees a later attempt's. The broker lists the run's keys
+  (`<repository_id>/<run_id>/`) once and picks from them, however many
+  attempts the run has had.
 - A refusal returns `{error, message}` and no URL:
 
   | `error` | When |
@@ -788,21 +789,22 @@ The outputs `ArtifactRoleArn`, `ArtifactBrokerFunctionName` and
   | `exists` | upload only: the run attempt already holds that name |
   | `not_found` | download only: no attempt from 1 to the caller's own holds that name |
 
-The checks run in that order; a download skips `too_large` and `exists`. Checked live on 2026-12-21 from a private
-scratch repo, on an EC2 Spot and a Fargate Spot runner: the README recipe
-saved its file, a second upload of the name got `exists`, of two URLs signed
-for one name before either upload the second PUT got `412`, and a URL used
-from outside the VPC got `403` (an explicit deny in the bucket policy). GitHub's keys
+The checks run in that order; a download skips `too_large` and `exists`.
+Checked live on 2026-12-21 from a private scratch repo, on an EC2 Spot and a
+Fargate Spot runner: the README recipe saved its file, a second upload of the
+name got `exists`, of two URLs signed for one name before either upload the
+second PUT got `412`, and a URL used from outside the VPC got `403` (an
+explicit deny in the bucket policy). GitHub's keys
 (`https://token.actions.githubusercontent.com/.well-known/jwks`) are fetched
 once per Lambda instance and kept; a token naming a `kid` not among them
-fetches them once more, then is refused. The existence check lists the
-bucket with the key as prefix rather than heading the object: a
-`HeadObject` needs `s3:GetObject`, which the bucket policy refuses outside the
-VPC, and the broker runs outside it. The broker logs each grant as `{"grant":
-"upload", repository_id, repository, run_id, run_attempt, name, size}` or
-`{"grant": "download", ..., name, attempt}` (`attempt` is the one chosen,
-`run_attempt` the caller's), and each refusal as `{"refused": <code>, ..., "why": <message>}`, in
-`/aws/lambda/${stack}-artifact-broker`.
+fetches them once more, then is refused. The existence check lists the bucket
+with the key as prefix rather than heading the object: a `HeadObject` needs
+`s3:GetObject`, which the bucket policy refuses outside the VPC, and the
+broker runs outside it. The broker logs each grant as `{"grant": "upload",
+repository_id, repository, run_id, run_attempt, name, size}` or `{"grant":
+"download", ..., name, attempt}` (`attempt` is the one chosen, `run_attempt`
+the caller's), and each refusal as `{"refused": <code>, ..., "why":
+<message>}`, in `/aws/lambda/${stack}-artifact-broker`.
 
 The presigning uses `@aws-sdk/s3-request-presigner`, which the `nodejs22.x`
 runtime ships (3.1105.0 in `public.ecr.aws/lambda/nodejs:22` of 2026-12-18,

@@ -417,7 +417,7 @@ make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": 
 
 The artifact store (see "The artifact store" in [stack.md](stack.md)) keeps
 each file at `<repository_id>/<run_id>/<run_attempt>/<name>` in the bucket
-`ArtifactBucketName`, for 7 days. The repo id, not its name, so look it up
+`ArtifactBucketName`, for 7 days. The first part is the repo's id, not its name, so look it up
 first; the run id is the number in the run's URL:
 
 ```bash
@@ -439,16 +439,16 @@ URL=$($AWS s3 presign "s3://$BUCKET/$REPO_ID/<run id>/<attempt>/<name>" --expire
 $AWS ecs run-task --cluster ci-runner --task-definition "$(out TaskDefinitionArn)" \
   --capacity-provider-strategy capacityProvider=FARGATE_SPOT,weight=1 --network-configuration "$NET" \
   --overrides "$(jq -nc --arg url "$URL" '{containerOverrides: [{name: "runner",
-    command: ["bash", "-c", "curl -sSf \"$URL\" | sha256sum; curl -sSf \"$URL\" | head -c 2000 | od -c | head -40"],
+    command: ["bash", "-c", "curl -sSf -o /tmp/a \"$URL\" && wc -c /tmp/a && sha256sum /tmp/a && file /tmp/a"],
     environment: [{name: "URL", value: $url}]}]}')" \
   --tags key=ci-runner:stack,value=ci-runner \
   --query 'tasks[0].taskArn' --output text
 $AWS logs tail /ecs/ci-runner-runner --since 10m --format short   # its stream is runner/runner/<task id>
 ```
 
-The URL lasts 15 minutes and stays in the task's override and its log, so
-don't use it for a file that must stay secret; for those, run the README's
-download recipe in a job of the repo instead.
+The URL works for 15 minutes from inside the VPC, and anyone who can
+describe the task sees it in its overrides. For a file that must stay
+secret, run the README's download recipe in a job of the repo instead.
 
 **The broker's log**, `/aws/lambda/ci-runner-artifact-broker`, has one JSON
 line per request. A grant is `{"grant": "upload", ..., "name", "size"}` or
@@ -456,8 +456,8 @@ line per request. A grant is `{"grant": "upload", ..., "name", "size"}` or
 attempt the file came from and `run_attempt` the caller's. A refusal is
 `{"refused": "<code>", ..., "why": "<message>"}`; the codes are in the table
 in [stack.md](stack.md). Each line carries `repository_id`, `repository`,
-`run_id` and `run_attempt` once the token verifies (a `bad_token` line may
-lack them):
+`run_id` and `run_attempt`, except a `bad_request` line and most `bad_token`
+lines, which are logged before the token's claims are trusted:
 
 ```bash
 $AWS logs tail /aws/lambda/ci-runner-artifact-broker --since 1h

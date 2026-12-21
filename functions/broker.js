@@ -88,11 +88,19 @@ function createHandler({ fetch, s3, now, env, log }) {
 
   // The newest attempt, up to the caller's own, that holds the name: a re-run
   // finds what an earlier attempt's jobs saved, and never a later attempt's.
+  // One listing of the run, however many attempts it has had.
   async function download(req, job) {
     const { name } = req;
-    for (let attempt = Number(job.run_attempt); attempt >= 1; attempt--) {
-      const key = `${job.repository_id}/${job.run_id}/${attempt}/${name}`;
-      if (!(await s3.exists(key))) continue;
+    const run = `${job.repository_id}/${job.run_id}/`;
+    let found;
+    for (const key of await s3.keys(run)) {
+      const [a, n] = key.slice(run.length).split('/');
+      const attempt = Number(a);
+      if (n !== name || !/^\d+$/.test(a) || attempt > Number(job.run_attempt)) continue;
+      if (!found || attempt > found.attempt) found = { key, attempt };
+    }
+    if (found) {
+      const { key, attempt } = found;
       const url = await s3.presignGet({ key, expiresIn: URL_SECONDS });
       log(JSON.stringify({ grant: 'download', ...job, name, attempt }));
       return { url, key, attempt, expires_at: new Date(now() + URL_SECONDS * 1000).toISOString() };
@@ -134,6 +142,17 @@ module.exports.handler = async (event) => {
         presignPut: ({ key, headers, expiresIn }) => getSignedUrl(client,
           new S3.PutObjectCommand({ Bucket, Key: key, ContentLength: Number(headers['Content-Length']), IfNoneMatch: headers['If-None-Match'] }),
           { expiresIn, signableHeaders: new Set(Object.keys(headers).map((h) => h.toLowerCase())) }),
+        // Every key under the prefix, a page of 1000 at a time.
+        keys: async (Prefix) => {
+          const keys = [];
+          let ContinuationToken;
+          do {
+            const out = await client.send(new S3.ListObjectsV2Command({ Bucket, Prefix, ContinuationToken }));
+            for (const o of out.Contents || []) keys.push(o.Key);
+            ContinuationToken = out.NextContinuationToken;
+          } while (ContinuationToken);
+          return keys;
+        },
         presignGet: ({ key, expiresIn }) => getSignedUrl(client, new S3.GetObjectCommand({ Bucket, Key: key }), { expiresIn }),
       },
       fetch: globalThis.fetch,

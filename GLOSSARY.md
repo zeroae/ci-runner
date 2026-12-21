@@ -51,7 +51,7 @@ The stack's own place for a run's files: an S3 bucket, reached only through the 
 _Avoid_: cache, GitHub artifacts (GitHub's own store, which this stands in for)
 
 **Artifact broker**:
-The Lambda a job invokes to use the artifact store. It checks the job's GitHub OIDC token and answers with a presigned S3 URL for the job's run attempt, or a refusal with a code.
+The Lambda a job invokes to use the artifact store. It checks the job's GitHub OIDC token and answers with a presigned S3 URL, or a refusal with a code: a PUT for the job's run attempt, or a GET for the newest attempt up to it that holds the name.
 
 **Artifact role**:
 The IAM role a job of an org repo assumes through STS with its GitHub OIDC token. It may only invoke the artifact broker, and is attached to no runner.
