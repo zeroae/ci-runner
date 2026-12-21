@@ -15,7 +15,7 @@
           Command: [INLINE_EXECUTOR]
           Environment:
             - {Name: ACTIONS_RUNNER_CONTAINER_HOOKS, Value: /opt/ci-probe/hook.js}
-            - {Name: RUNNER_LABEL, Value: !Ref 'AWS::StackName'}
+            - {Name: HANDOFF_ON_DISCONNECT, Value: !Ref HandoffOnDisconnect}
             - {Name: ARTIFACT_URL, Value: !Ref ArtifactUrl}
             - {Name: ARTIFACT_SHA, Value: !Ref ArtifactSha}
           LogConfiguration:

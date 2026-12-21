@@ -1,0 +1,99 @@
+diff --git a/src/Runner.Common/StreamString.cs b/src/Runner.Common/StreamString.cs
+index b09839c..66f3e0d 100644
+--- a/src/Runner.Common/StreamString.cs
++++ b/src/Runner.Common/StreamString.cs
+@@ -18,7 +18,7 @@ namespace GitHub.Runner.Common
+             streamEncoding = new UnicodeEncoding();
+         }
+
+-        public async Task<Int32> ReadInt32Async(CancellationToken cancellationToken)
++        public async Task<Int32> ReadInt32Async(CancellationToken cancellationToken, bool isLength = false)
+         {
+             byte[] readBytes = new byte[sizeof(Int32)];
+             int dataread = 0;
+@@ -30,6 +30,15 @@ namespace GitHub.Runner.Common
+                 dataread += newData;
+                 if (0 == newData)
+                 {
++                    // Only a clean EOF between messages can hand off an accepted job.
++                    if (Environment.GetEnvironmentVariable("HANDOFF_ON_DISCONNECT") == "true")
++                    {
++                        if (dataread != 0 || isLength)
++                        {
++                            throw new InvalidDataException("Truncated worker message");
++                        }
++                        throw new EndOfStreamException();
++                    }
+                     await Task.Delay(100, cancellationToken);
+                 }
+             }
+@@ -49,7 +58,7 @@ namespace GitHub.Runner.Common
+
+         public async Task<string> ReadStringAsync(CancellationToken cancellationToken)
+         {
+-            Int32 len = await ReadInt32Async(cancellationToken);
++            Int32 len = await ReadInt32Async(cancellationToken, isLength: true);
+             if (len == 0)
+             {
+                 return string.Empty;
+@@ -69,6 +78,10 @@ namespace GitHub.Runner.Common
+                 dataread += newData;
+                 if (0 == newData)
+                 {
++                    if (Environment.GetEnvironmentVariable("HANDOFF_ON_DISCONNECT") == "true")
++                    {
++                        throw new InvalidDataException("Truncated worker message body");
++                    }
+                     await Task.Delay(100, cancellationToken);
+                 }
+             }
+diff --git a/src/Runner.Worker/Worker.cs b/src/Runner.Worker/Worker.cs
+index 5d808ee..99c04f4 100644
+--- a/src/Runner.Worker/Worker.cs
++++ b/src/Runner.Worker/Worker.cs
+@@ -1,5 +1,6 @@
+ ﻿using System;
+ using System.Collections.Generic;
++using System.IO;
+ using System.Text;
+ using System.Threading;
+ using System.Threading.Tasks;
+@@ -116,9 +117,36 @@ namespace GitHub.Runner.Worker
+                         return TaskResultUtil.TranslateToReturnCode(await jobRunnerTask);
+                     }
+
+-                    // Otherwise a cancel message was received from the channel.
++                    try
++                    {
++                        channelMessage = await channelTask;
++                    }
++                    catch (EndOfStreamException) when (MessageUtil.IsRunServiceJob(jobMessage.MessageType) &&
++                        Environment.GetEnvironmentVariable("HANDOFF_ON_DISCONNECT") == "true")
++                    {
++                        // The listener is gone. Reuse this job's own RunService connection.
++                        // There is no GitHub cancellation channel in this experimental mode.
++                        var server = HostContext.GetService<IRunServer>();
++                        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(20));
++                        using var registration = deadline.Token.Register(jobRequestCancellationToken.Cancel);
++                        try
++                        {
++                            while (!jobRunnerTask.IsCompleted && !deadline.IsCancellationRequested)
++                            {
++                                var lease = await server.RenewJobAsync(jobMessage.Plan.PlanId, jobMessage.JobId, deadline.Token);
++                                Console.WriteLine($"Worker renewed job {jobMessage.JobId} until {lease.LockedUntil:O}");
++                                await Task.WhenAny(jobRunnerTask, Task.Delay(TimeSpan.FromMinutes(1), deadline.Token));
++                            }
++                        }
++                        catch (Exception ex)
++                        {
++                            Trace.Error($"Worker lease renewal stopped: {ex.GetType().Name}");
++                            jobRequestCancellationToken.Cancel();
++                        }
++                        return TaskResultUtil.TranslateToReturnCode(await jobRunnerTask);
++                    }
++
+                     Trace.Info("Cancellation/Shutdown message received.");
+-                    channelMessage = await channelTask;
+                     switch (channelMessage.MessageType)
+                     {
+                         case MessageType.CancelRequest:

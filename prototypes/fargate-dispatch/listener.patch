@@ -1,5 +1,5 @@
 diff --git a/src/Runner.Listener/JobDispatcher.cs b/src/Runner.Listener/JobDispatcher.cs
-index dcc8966..122e686 100644
+index dcc8966..18acf6a 100644
 --- a/src/Runner.Listener/JobDispatcher.cs
 +++ b/src/Runner.Listener/JobDispatcher.cs
 @@ -8,6 +8,9 @@ using System.Text.RegularExpressions;
@@ -73,3 +73,30 @@ index dcc8966..122e686 100644
                                      requireExitCodeZero: false,
                                      outputEncoding: null,
                                      killProcessOnCancel: true,
+@@ -618,6 +656,26 @@ namespace GitHub.Runner.Listener
+                                 resultOnAbandonOrCancel = TaskResult.Canceled;
+                             }
+
++                            if (_isRunServiceJob && HostContext.RunnerShutdownToken.IsCancellationRequested &&
++                                Environment.GetEnvironmentVariable("HANDOFF_ON_DISCONNECT") == "true")
++                            {
++                                // Only dispatcher shutdown transfers supervision. GitHub cancellation
++                                // while connected still follows the native CancelRequest path.
++                                Trace.Info($"Handing off job {message.JobId} to its Fargate worker.");
++                                lockRenewalTokenSource.Cancel();
++                                await renewJobRequest;
++                                workerProcessCancelTokenSource.Cancel();
++                                try
++                                {
++                                    await workerProcessTask;
++                                }
++                                catch (OperationCanceledException)
++                                {
++                                    // Only the local transport is a child of the listener.
++                                }
++                                return TaskResult.Abandoned;
++                            }
++
+                             // renew job request completed or job request cancellation token been fired for RunAsync(jobrequestmessage)
+                             // cancel worker gracefully first, then kill it after worker cancel timeout
+                             try

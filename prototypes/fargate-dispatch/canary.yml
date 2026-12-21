@@ -4,7 +4,8 @@ permissions: {}
 jobs:
   remote:
     strategy:
-      max-parallel: 1
+      max-parallel: 2
+      fail-fast: false
       matrix:
         flavor: MATRIX_VALUES
     runs-on: [self-hosted, PROBE_LABEL]
@@ -64,6 +65,11 @@ jobs:
             if (arn !== meta.TaskARN || process.env.EXECUTION_ARN !== arn) throw Error('execution task changed');
             fs.writeFileSync('/mnt/services/shared/javascript', arn);
             console.log('JavaScript executed in ' + arn);
+      - name: Hold both workspaces across dispatcher shutdown
+        if: endsWith(github.ref_name, '-handoff') || endsWith(github.ref_name, '-short')
+        env:
+          DURATION: ${{ matrix.flavor == 'mainline' && 930 || 210 }}
+        run: sleep "$DURATION"
       - name: Keep one step open beyond 900 seconds
         if: endsWith(github.ref_name, '-long')
         run: |

@@ -54,13 +54,14 @@ async def serve(read_fd):
             pass
         sink.close()
 
-    server = await asyncio.start_server(accept, '0.0.0.0', 9443, ssl=context)
+    slot = int(os.environ['LISTENER_INDEX'])
+    server = await asyncio.start_server(accept, '0.0.0.0', 9442 + slot, ssl=context)
     with urllib.request.urlopen(os.environ['ECS_CONTAINER_METADATA_URI_V4'], timeout=5) as response:
         address = json.load(response)['Networks'][0]['IPv4Addresses'][0]
     nonce = str(uuid.uuid4())
     task = os.environ['RUNNER_LABEL'] + '-job-' + nonce
     try:
-        await asyncio.to_thread(api, 'start', nonce=nonce, listener=address, certificate=certificate,
+        await asyncio.to_thread(api, 'start', slot=slot, nonce=nonce, listener=address, certificate=certificate,
                                 services=json.loads(os.environ['SERVICE_LAYOUT']))
         deadline = time.monotonic() + 230
         while not connected.done():
@@ -91,7 +92,10 @@ async def serve(read_fd):
     finally:
         transport.close()
         server.close()
-        await asyncio.to_thread(api, 'stop', task=task)
+        # During dispatcher shutdown the job may still be running. Once authenticated,
+        # let the executor exit on its own and EventBridge remove the job stack.
+        if not connected.done() or os.environ.get('HANDOFF_ON_DISCONNECT') != 'true':
+            await asyncio.to_thread(api, 'stop', task=task)
 
 
 if __name__ == '__main__':

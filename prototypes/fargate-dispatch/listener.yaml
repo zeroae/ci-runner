@@ -1,0 +1,21 @@
+        - Name: listener-SLOT
+          Image: !Ref Image
+          Essential: true
+          EntryPoint: [/bin/bash, -ec]
+          Command: [INLINE_LISTENER]
+          StopTimeout: 5
+          Environment:
+            - {Name: HANDOFF_ON_DISCONNECT, Value: !Ref HandoffOnDisconnect}
+            - {Name: LISTENER_INDEX, Value: 'SLOT'}
+            - {Name: CANARY_REPO, Value: !Ref CanaryRepo}
+            - {Name: RUNNER_LABEL, Value: !Ref 'AWS::StackName'}
+            - {Name: GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT, Value: '300'}
+            - {Name: DISPATCH_URL, Value: !GetAtt Api.ApiEndpoint}
+            - {Name: ARTIFACT_URL, Value: !Ref ArtifactUrl}
+            - {Name: ARTIFACT_SHA, Value: !Ref ArtifactSha}
+          Secrets:
+            - {Name: REGISTRATION_TOKEN, ValueFrom: !Ref Registration}
+            - {Name: DISPATCH_KEY, ValueFrom: !Ref HookKey}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: listener}

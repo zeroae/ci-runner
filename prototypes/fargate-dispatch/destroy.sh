@@ -16,7 +16,7 @@ while read -r task; do
   aws ecs stop-task --cluster "$cluster" --task "$task" --reason 'Prototype teardown' >/dev/null
   aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
 done < <(jq -r '.[]' <<<"$tasks")
-runners=$(gh api --paginate "repos/$CANARY_REPO/actions/runners" --jq '.runners[]|{id,name}' | jq -rs --arg label "$STACK" '.[]|select(.name==$label)|.id')
+runners=$(gh api --paginate "repos/$CANARY_REPO/actions/runners" --jq '.runners[]|{id,name}' | jq -rs --arg label "$STACK" '.[]|select(.name==($label+"-1") or .name==($label+"-2"))|.id')
 for runner in $runners; do gh api -X DELETE "repos/$CANARY_REPO/actions/runners/$runner"; done
 # CloudFormation deregisters task definitions. Capture their ARNs so teardown can also delete the inactive revisions.
 stacks=$(aws cloudformation list-stacks --query 'StackSummaries[].[StackName,StackId,StackStatus]' --output json)

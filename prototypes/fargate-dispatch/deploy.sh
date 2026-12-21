@@ -28,4 +28,4 @@ aws cloudformation validate-template --template-body "file://$tmp" >/dev/null
 aws cloudformation deploy --stack-name "$STACK" --template-file "$tmp" --s3-bucket "$bucket" --s3-prefix "$STACK" \
   --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset --parameter-overrides \
   "Subnet=$subnet" "Vpc=$vpc" "Image=$image@$digest" "RepositoryArn=$repoArn" "CanaryRepo=$CANARY_REPO" \
-  "ArtifactUrl=$url" "ArtifactSha=$sha"
+  "HandoffOnDisconnect=${HANDOFF_ON_DISCONNECT:-false}" "ArtifactUrl=$url" "ArtifactSha=$sha"

@@ -7,8 +7,13 @@ unset DISPATCH_KEY
 token=$REGISTRATION_TOKEN
 unset REGISTRATION_TOKEN
 cp /opt/ci-probe/Runner.Listener.dll /home/runner/bin/Runner.Listener.dll
-./config.sh --unattended --url "https://github.com/$CANARY_REPO" --token "$token" \
-  --name "$RUNNER_LABEL" --labels "$RUNNER_LABEL" --work _work --disableupdate
+./config.sh --unattended --replace --url "https://github.com/$CANARY_REPO" --token "$token" \
+  --name "$RUNNER_LABEL-$LISTENER_INDEX" --labels "$RUNNER_LABEL" --work _work --disableupdate
 unset token
 umask 022
+# Let the listener handle SIGTERM before its transport. run.sh forwards
+# SIGINT to the whole process group and turns a planned handoff into a crash.
+if [[ $HANDOFF_ON_DISCONNECT == true ]]; then
+  exec ./bin/Runner.Listener run
+fi
 exec ./run.sh

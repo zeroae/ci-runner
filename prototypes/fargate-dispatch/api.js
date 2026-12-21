@@ -13,6 +13,17 @@ function createHandler({ env, readSecret, run, describe, stop, cfn, blueprint, l
     return { task: response.tasks[0].taskArn };
   }
   return async event => {
+    // EventBridge can finish cleanup even when the dispatcher has gone away.
+    if (event.source === 'aws.ecs' && event['detail-type'] === 'ECS Task State Change') {
+      const d = event.detail;
+      if (d.clusterArn === env.CLUSTER_ARN && d.group === 'family:' + env.RUNNER_LABEL + '-job' &&
+          d.lastStatus === 'STOPPED' && /^[a-f0-9-]{36}$/.test(d.startedBy)) {
+        const name = env.RUNNER_LABEL + '-job-' + d.startedBy;
+        await cfn('DeleteStack', {StackName: name});
+        console.log('Reconciled stopped job', name);
+      }
+      return;
+    }
     const webhook = event.rawPath === '/github';
     const body = Buffer.from(event.body ?? '', event.isBase64Encoded ? 'base64' : 'utf8');
     const key = await readSecret(webhook ? env.GITHUB_KEY : env.HOOK_KEY);
@@ -29,7 +40,7 @@ function createHandler({ env, readSecret, run, describe, stop, cfn, blueprint, l
       return {statusCode: 202, body: 'queued'};
     }
     if (p.op === 'start') {
-      if (!p.services?.length || p.services.length > 5 ||
+      if (![1, 2].includes(p.slot) || !p.services?.length || p.services.length > 5 ||
           !p.certificate?.startsWith('-----BEGIN CERTIFICATE-----') ||
           !/^10\.\d+\.\d+\.\d+$/.test(p.listener) ||
           !/^[a-f0-9-]{36}$/.test(p.nonce)) return {statusCode: 422, body:'Invalid job request'};

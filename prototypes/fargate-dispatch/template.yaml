@@ -1,6 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Isolated single-listener Fargate execution proof
+Description: Isolated two-listener Fargate execution proof
 Parameters:
+  HandoffOnDisconnect: {Type: String, AllowedValues: ['true', 'false'], Default: 'false'}
   Vpc: {Type: 'AWS::EC2::VPC::Id'}
   Subnet: {Type: 'AWS::EC2::Subnet::Id'}
   Image: {Type: String}
@@ -19,7 +20,7 @@ Resources:
       GroupDescription: TLS worker connection from job tasks
       VpcId: !Ref Vpc
       SecurityGroupIngress:
-        - {IpProtocol: tcp, FromPort: 9443, ToPort: 9443, SourceSecurityGroupId: !Ref JobGroup}
+        - {IpProtocol: tcp, FromPort: 9443, ToPort: 9444, SourceSecurityGroupId: !Ref JobGroup}
   Registration: {Type: 'AWS::SecretsManager::Secret'}
   HookKey:
     Type: AWS::SecretsManager::Secret
@@ -70,24 +71,7 @@ Resources:
       Memory: '2048'
       ExecutionRoleArn: !GetAtt ExecutionRole.Arn
       ContainerDefinitions:
-        - Name: listener
-          Image: !Ref Image
-          Essential: true
-          EntryPoint: [/bin/bash, -ec]
-          Command: [INLINE_LISTENER]
-          Environment:
-            - {Name: CANARY_REPO, Value: !Ref CanaryRepo}
-            - {Name: RUNNER_LABEL, Value: !Ref 'AWS::StackName'}
-            - {Name: GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT, Value: '300'}
-            - {Name: DISPATCH_URL, Value: !GetAtt Api.ApiEndpoint}
-            - {Name: ARTIFACT_URL, Value: !Ref ArtifactUrl}
-            - {Name: ARTIFACT_SHA, Value: !Ref ArtifactSha}
-          Secrets:
-            - {Name: REGISTRATION_TOKEN, ValueFrom: !Ref Registration}
-            - {Name: DISPATCH_KEY, ValueFrom: !Ref HookKey}
-          LogConfiguration:
-            LogDriver: awslogs
-            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: listener}
+INLINE_SLOTS
   ListenerService:
     Type: AWS::ECS::Service
     Properties:
@@ -167,6 +151,7 @@ INLINE_DEFINITIONS
       Environment:
         Variables:
           CLUSTER: !Ref Cluster
+          CLUSTER_ARN: !GetAtt Cluster.Arn
           LISTENER_SERVICE: !Ref ListenerService
           BLUEPRINT: !Ref Blueprint
           SUBNET: !Ref Subnet
@@ -176,6 +161,24 @@ INLINE_DEFINITIONS
           GITHUB_KEY: !Ref GithubKey
           HOOK_KEY: !Ref HookKey
       Code: {ZipFile: INLINE_LAMBDA}
+  JobStopped:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: [ECS Task State Change]
+        detail:
+          clusterArn: [!GetAtt Cluster.Arn]
+          group: [!Sub 'family:${AWS::StackName}-job']
+          lastStatus: [STOPPED]
+      Targets: [{Id: Cleanup, Arn: !GetAtt Function.Arn}]
+  InvokeCleanup:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Function
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt JobStopped.Arn
   Integration:
     Type: AWS::ApiGatewayV2::Integration
     Properties: {ApiId: !Ref Api, IntegrationType: AWS_PROXY, IntegrationUri: !GetAtt Function.Arn, PayloadFormatVersion: '2.0'}
