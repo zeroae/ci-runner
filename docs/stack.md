@@ -84,8 +84,8 @@ browser that started the flow. Nothing is stored for it.
 The stack has its own VPC (`10.77.0.0/16`): three public subnets in the
 region's first three AZs (`MapPublicIpOnLaunch`), one route table with a
 default route to an internet gateway, no NAT, no flow logs, and one S3
-gateway endpoint (see "The artifact store"). The
-security group `RunnerSecurityGroup` has no inbound rules.
+gateway endpoint (see "The artifact store"). The security group
+`RunnerSecurityGroup` has no inbound rules.
 
 `RunnerLaunchTemplate` (x64) and `Arm64RunnerLaunchTemplate` (arm64) hold
 everything a CI runner instance shares, and differ only in the image: the AL2023
@@ -751,12 +751,20 @@ The template's resources:
   on the stack's route table, so every CI runner, EC2 or Fargate, reaches S3
   through it. Its policy is the default full access: ECR layer pulls
   (S3-backed) and any job's own S3 use go through it too, and a narrower
-  policy would break them.
+  policy would break them. Adding the endpoint drops the VPC's open S3
+  connections at that moment, so deploy it while the stack is idle. S3 then
+  sees those requests from the endpoint, not the runner's public IP, so a
+  bucket policy keyed on `aws:SourceIp` no longer matches them.
 - **`GitHubOrgId`**, a parameter beside `GitHubOrg`: the org's numeric id
   (`gh api orgs/<org> --jq .id`).
 
 The outputs `ArtifactRoleArn`, `ArtifactBrokerFunctionName` and
 `ArtifactBucketName` are what the recipe names.
+
+The stack name must be lowercase and at most 36 characters. The bucket name
+`${stack}-artifacts-<account id>` must be lowercase and caps it at 40 (S3's
+63), and the role `PowerUserPB-${stack}-artifact-broker` caps it at 36
+(IAM's 64).
 
 **The broker's contract** is the payload of a direct `Invoke`:
 
@@ -794,22 +802,32 @@ The outputs `ArtifactRoleArn`, `ArtifactBrokerFunctionName` and
   | `exists` | upload only: the run attempt already holds that name |
   | `not_found` | download only: no attempt from 1 to the caller's own holds that name |
 
-The checks run in that order; a download skips `too_large` and `exists`.
+  The checks run in that order; a download skips `too_large` and `exists`.
+- A failure to fetch GitHub's keys is a Lambda function error
+  (`FunctionError` on the invoke), not `{error, message}`; the recipe prints
+  its payload.
+
 Checked live on 2026-12-21 from a private scratch repo, on an EC2 Spot and a
 Fargate Spot runner: the README recipe saved its file, a second upload of the
 name got `exists`, of two URLs signed for one name before either upload the
 second PUT got `412`, and a URL used from outside the VPC got `403` (an
-explicit deny in the bucket policy). GitHub's keys
-(`https://token.actions.githubusercontent.com/.well-known/jwks`) are fetched
-once per Lambda instance and kept; a token naming a `kid` not among them
-fetches them once more, then is refused. The existence check lists the bucket
-with the key as prefix rather than heading the object: a `HeadObject` needs
-`s3:GetObject`, which the bucket policy refuses outside the VPC, and the
-broker runs outside it. The broker logs each grant as `{"grant": "upload",
-repository_id, repository, run_id, run_attempt, name, size}` or `{"grant":
-"download", ..., name, attempt}` (`attempt` is the one chosen, `run_attempt`
-the caller's), and each refusal as `{"refused": <code>, ..., "why":
-<message>}`, in `/aws/lambda/${stack}-artifact-broker`.
+explicit deny in the bucket policy).
+
+GitHub's keys (`https://token.actions.githubusercontent.com/.well-known/jwks`)
+are fetched once per Lambda instance and kept; a token naming a `kid` not
+among them fetches them once more, then is refused.
+
+The existence check lists the bucket with the key as prefix rather than
+heading the object: a `HeadObject` needs `s3:GetObject`, which the bucket
+policy refuses outside the VPC, and the broker runs outside it.
+
+**The broker's log**, `/aws/lambda/${stack}-artifact-broker`, has one JSON
+line per request. A grant is `{"grant": "upload", repository_id, repository,
+run_id, run_attempt, name, size}` or `{"grant": "download", ..., name,
+attempt}` (`attempt` is the one chosen, `run_attempt` the caller's). A
+refusal is `{"refused": <code>, ..., "why": <message>}`. A `bad_request`
+line, and a `bad_token` line refused before the claims are checked, carry no
+`repository_id`, `repository`, `run_id` or `run_attempt`.
 
 The presigning uses `@aws-sdk/s3-request-presigner`, which the `nodejs22.x`
 runtime ships (3.1105.0 in `public.ecr.aws/lambda/nodejs:22` of 2026-12-18,

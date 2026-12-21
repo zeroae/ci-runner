@@ -163,7 +163,8 @@ attempt, and a file is at most 5 GiB.
 The recipe needs two repo or org variables, from the stack's outputs
 (`make outputs`): `ARTIFACT_ROLE_ARN` (`ArtifactRoleArn`) and
 `ARTIFACT_BROKER` (`ArtifactBrokerFunctionName`). The job needs
-`id-token: write`, or the token request fails:
+`id-token: write`, or the token request fails. It uses the AWS CLI, curl,
+jq and zip/unzip, all on the runner image:
 
 ```yaml
 jobs:
@@ -182,20 +183,25 @@ jobs:
           NAME: dist.zip
         run: |
           set -euo pipefail
-          # A GitHub OIDC token for an audience.
+          # A GitHub OIDC token for an audience. Each is assigned on its own line,
+          # so a failure stops the step there: set -e can't see one inside "$(...)"
+          # passed as an argument, or behind export.
           token() { curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$1" | jq -r .value; }
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$1" | jq -er .value; }
           # 1-2. Trade a token for sts.amazonaws.com for the artifact role (needs no AWS credentials).
+          sts_token=$(token sts.amazonaws.com)
           creds=$(aws sts assume-role-with-web-identity --role-arn "$ARTIFACT_ROLE_ARN" \
-            --role-session-name "run-$GITHUB_RUN_ID" --web-identity-token "$(token sts.amazonaws.com)" \
+            --role-session-name "run-$GITHUB_RUN_ID" --web-identity-token "$sts_token" \
             --query Credentials --output json)
-          export AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$creds")
-          export AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$creds")
-          export AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$creds")
+          AWS_ACCESS_KEY_ID=$(jq -er .AccessKeyId <<<"$creds")
+          AWS_SECRET_ACCESS_KEY=$(jq -er .SecretAccessKey <<<"$creds")
+          AWS_SESSION_TOKEN=$(jq -er .SessionToken <<<"$creds")
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
           # A directory is zipped first.
           zip -qr "$NAME" dist
           # 3-4. Ask the broker for a presigned PUT, with a token for its own audience.
-          jq -n --arg token "$(token ci-runner-artifacts)" --arg name "$NAME" --argjson size "$(stat -c %s "$NAME")" \
+          broker_token=$(token ci-runner-artifacts)
+          jq -n --arg token "$broker_token" --arg name "$NAME" --argjson size "$(stat -c %s "$NAME")" \
             '{op: "upload", token: $token, name: $name, size: $size}' > "$RUNNER_TEMP/req.json"
           aws lambda invoke --function-name "$ARTIFACT_BROKER" --payload "fileb://$RUNNER_TEMP/req.json" "$RUNNER_TEMP/res.json" >/dev/null
           jq -e .url "$RUNNER_TEMP/res.json" >/dev/null || { cat "$RUNNER_TEMP/res.json"; exit 1; }
@@ -225,15 +231,18 @@ the broker for a download instead:
         run: |
           set -euo pipefail
           token() { curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$1" | jq -r .value; }
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$1" | jq -er .value; }
+          sts_token=$(token sts.amazonaws.com)
           creds=$(aws sts assume-role-with-web-identity --role-arn "$ARTIFACT_ROLE_ARN" \
-            --role-session-name "run-$GITHUB_RUN_ID" --web-identity-token "$(token sts.amazonaws.com)" \
+            --role-session-name "run-$GITHUB_RUN_ID" --web-identity-token "$sts_token" \
             --query Credentials --output json)
-          export AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$creds")
-          export AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$creds")
-          export AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$creds")
+          AWS_ACCESS_KEY_ID=$(jq -er .AccessKeyId <<<"$creds")
+          AWS_SECRET_ACCESS_KEY=$(jq -er .SecretAccessKey <<<"$creds")
+          AWS_SESSION_TOKEN=$(jq -er .SessionToken <<<"$creds")
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
           # Ask the broker for a presigned GET of the newest attempt, up to this one, that saved the name.
-          jq -n --arg token "$(token ci-runner-artifacts)" --arg name "$NAME" \
+          broker_token=$(token ci-runner-artifacts)
+          jq -n --arg token "$broker_token" --arg name "$NAME" \
             '{op: "download", token: $token, name: $name}' > "$RUNNER_TEMP/req.json"
           aws lambda invoke --function-name "$ARTIFACT_BROKER" --payload "fileb://$RUNNER_TEMP/req.json" "$RUNNER_TEMP/res.json" >/dev/null
           jq -e .url "$RUNNER_TEMP/res.json" >/dev/null || { cat "$RUNNER_TEMP/res.json"; exit 1; }

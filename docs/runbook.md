@@ -451,13 +451,8 @@ describe the task sees it in its overrides. For a file that must stay
 secret, run the README's download recipe in a job of the repo instead.
 
 **The broker's log**, `/aws/lambda/ci-runner-artifact-broker`, has one JSON
-line per request. A grant is `{"grant": "upload", ..., "name", "size"}` or
-`{"grant": "download", ..., "name", "attempt"}`, where `attempt` is the
-attempt the file came from and `run_attempt` the caller's. A refusal is
-`{"refused": "<code>", ..., "why": "<message>"}`; the codes are in the table
-in [stack.md](stack.md). Each line carries `repository_id`, `repository`,
-`run_id` and `run_attempt`, except a `bad_request` line and most `bad_token`
-lines, which are logged before the token's claims are trusted:
+line per request; its format, and the refusal codes, are under "The artifact
+store" in [stack.md](stack.md#the-artifact-store):
 
 ```bash
 $AWS logs tail /aws/lambda/ci-runner-artifact-broker --since 1h
@@ -466,15 +461,13 @@ $AWS logs filter-log-events --log-group-name /aws/lambda/ci-runner-artifact-brok
   --filter-pattern '"<run id>"' --query 'events[].message' --output text   # the run's lines, last 24 h
 ```
 
-- `not_found` on a download: no attempt up to the caller's saved that name.
-  Look for the upload's `grant` line, or its refusal, in the same run; a
-  name saved in a later attempt is never visible to an earlier one, and
-  files expire after 7 days.
-- `exists` on an upload: this attempt already saved the name, from another
-  job (a matrix needs a name each) or the same job run twice.
-- `bad_token` with "audience": the job asked for its token with an audience
-  other than `<stack>-artifacts`. `wrong_org` or `public_repo`: the repo is
-  not a private repo of the org.
+- `not_found`: look for the upload's `grant` line, or its refusal, in the
+  same run; a name saved in a later attempt is never visible to an earlier
+  one, and files expire after 7 days.
+- `exists`: another job of the attempt saved the name (a matrix needs a name
+  each), or the same job ran twice.
+- `bad_token` with "audience": the job asked for its token with the wrong
+  audience.
 
 **Removing the bucket.** It has `DeletionPolicy: Retain`, so deleting the
 stack (or the bucket's resource) leaves it, with whatever it holds. Emptying
