@@ -19,13 +19,12 @@ function createHandler({ fetch, s3, now, env, log }) {
   // them again, once for that token, since GitHub rotates its keys.
   let keys;
   async function fetchKeys() {
-    const res = await fetch(JWKS_URL);
+    const res = await fetch(JWKS_URL, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw new Error(`GitHub's keys: HTTP ${res.status}`);
     keys = new Map((await res.json()).keys.map((k) => [k.kid, k]));
   }
   async function keyFor(kid) {
-    if (!keys) await fetchKeys();
-    if (!keys.has(kid)) await fetchKeys();
+    if (!keys || !keys.has(kid)) await fetchKeys();
     return keys.get(kid);
   }
 
@@ -33,10 +32,11 @@ function createHandler({ fetch, s3, now, env, log }) {
   async function verify(token) {
     const parts = typeof token === 'string' ? token.split('.') : [];
     let head, claims;
+    // Not JSON: head or claims stays undefined, and is refused below.
     try {
       head = JSON.parse(Buffer.from(parts[0], 'base64url'));
       claims = JSON.parse(Buffer.from(parts[1], 'base64url'));
-    } catch { /* below */ }
+    } catch {}
     if (parts.length !== 3 || !head || !claims) return refusal('bad_token', 'the token is not a JWT');
     if (head.alg !== 'RS256') return refusal('bad_token', 'the token is not signed with RS256');
     const jwk = await keyFor(head.kid);

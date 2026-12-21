@@ -223,3 +223,9 @@ test('a request for any op but upload is a bad request', async () => {
   for (const op of [undefined, 'delete', 'list']) await refused(handler, upload({ op }), 'bad_request', /op/);
   await refused(handler, undefined, 'bad_request', /op/);
 });
+
+test('a first token whose key GitHub doesn\'t publish fetches the keys only once', async () => {
+  const { handler, fetch } = broker();
+  await refused(handler, upload({ token: sign(claims(), { key: keyPair('unknown') }) }), 'bad_token', /key/);
+  assert.deepEqual(fetch.calls, [JWKS_URL]);
+});

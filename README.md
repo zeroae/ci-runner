@@ -150,7 +150,7 @@ each built and smoke-tested on its own native runner.
 repo's own role). A trust policy that pins `runner_environment: github-hosted`
 must drop that condition before a deploy job moves.
 
-## Passing files between jobs: the artifact store
+## Saving a file: the artifact store
 
 When GitHub refuses artifact uploads ("Artifact storage quota has been hit"),
 a job on a CI runner can save a file to the stack's own **artifact store**
@@ -197,7 +197,7 @@ jobs:
           jq -n --arg token "$(token ci-runner-artifacts)" --arg name "$NAME" --argjson size "$(stat -c %s "$NAME")" \
             '{op: "upload", token: $token, name: $name, size: $size}' > "$RUNNER_TEMP/req.json"
           aws lambda invoke --function-name "$ARTIFACT_BROKER" --payload "fileb://$RUNNER_TEMP/req.json" "$RUNNER_TEMP/res.json" >/dev/null
-          jq -e .url "$RUNNER_TEMP/res.json" >/dev/null || { jq -r '"\(.error): \(.message)"' "$RUNNER_TEMP/res.json"; exit 1; }
+          jq -e .url "$RUNNER_TEMP/res.json" >/dev/null || { cat "$RUNNER_TEMP/res.json"; exit 1; }
           # 5. PUT the file with the headers the URL was signed over.
           mapfile -t headers < <(jq -r '.headers | to_entries[] | "\(.key): \(.value)"' "$RUNNER_TEMP/res.json")
           curl -sSf -X PUT -T "$NAME" "${headers[@]/#/-H}" "$(jq -r .url "$RUNNER_TEMP/res.json")"
@@ -209,8 +209,8 @@ the stack `ci-runner`. A refusal prints its code and message: `bad_name` (a
 name is 1 to 128 characters of `[A-Za-z0-9._-]`, not starting with `.`),
 `too_large` (over 5 GiB), `exists` (this run attempt already saved that name;
 matrix jobs need a name each), or `bad_token`, `wrong_org` and `public_repo`.
-A `412` from the PUT means another job saved the name first. The
-`zeroae/actions` actions will replace this recipe.
+A `412` from the PUT means another job saved the name first. Shared upload
+and download actions will replace this recipe.
 
 ## Docs
 
