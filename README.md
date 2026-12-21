@@ -150,6 +150,68 @@ each built and smoke-tested on its own native runner.
 repo's own role). A trust policy that pins `runner_environment: github-hosted`
 must drop that condition before a deploy job moves.
 
+## Passing files between jobs: the artifact store
+
+When GitHub refuses artifact uploads ("Artifact storage quota has been hit"),
+a job on a CI runner can save a file to the stack's own **artifact store**
+instead. Only jobs of private repos in `zeroae`, on CI runners, can use it:
+the bucket refuses every transfer that doesn't come through the stack's VPC,
+so it fails on a GitHub-hosted runner. Artifacts last 7 days, a name can be
+saved once per run attempt, and a file is at most 5 GiB.
+
+The recipe needs two repo or org variables, from the stack's outputs
+(`make outputs`): `ARTIFACT_ROLE_ARN` (`ArtifactRoleArn`) and
+`ARTIFACT_BROKER` (`ArtifactBrokerFunctionName`). The job needs
+`id-token: write`, or the token request fails:
+
+```yaml
+jobs:
+  build:
+    runs-on: [self-hosted, ci-spot, ci-cpu-4, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-build-${{ strategy.job-index }}"]
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      # ... build dist/ ...
+      - name: Save dist to the artifact store
+        env:
+          AWS_REGION: us-east-1
+          ARTIFACT_ROLE_ARN: ${{ vars.ARTIFACT_ROLE_ARN }}
+          ARTIFACT_BROKER: ${{ vars.ARTIFACT_BROKER }}
+          NAME: dist.zip
+        run: |
+          set -euo pipefail
+          # A GitHub OIDC token for an audience.
+          token() { curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$1" | jq -r .value; }
+          # 1-2. Trade a token for sts.amazonaws.com for the artifact role (needs no AWS credentials).
+          creds=$(aws sts assume-role-with-web-identity --role-arn "$ARTIFACT_ROLE_ARN" \
+            --role-session-name "run-$GITHUB_RUN_ID" --web-identity-token "$(token sts.amazonaws.com)" \
+            --query Credentials --output json)
+          export AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$creds")
+          export AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$creds")
+          export AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$creds")
+          # A directory is zipped first.
+          zip -qr "$NAME" dist
+          # 3-4. Ask the broker for a presigned PUT, with a token for its own audience.
+          jq -n --arg token "$(token ci-runner-artifacts)" --arg name "$NAME" --argjson size "$(stat -c %s "$NAME")" \
+            '{op: "upload", token: $token, name: $name, size: $size}' > "$RUNNER_TEMP/req.json"
+          aws lambda invoke --function-name "$ARTIFACT_BROKER" --payload "fileb://$RUNNER_TEMP/req.json" "$RUNNER_TEMP/res.json" >/dev/null
+          jq -e .url "$RUNNER_TEMP/res.json" >/dev/null || { jq -r '"\(.error): \(.message)"' "$RUNNER_TEMP/res.json"; exit 1; }
+          # 5. PUT the file with the headers the URL was signed over.
+          mapfile -t headers < <(jq -r '.headers | to_entries[] | "\(.key): \(.value)"' "$RUNNER_TEMP/res.json")
+          curl -sSf -X PUT -T "$NAME" "${headers[@]/#/-H}" "$(jq -r .url "$RUNNER_TEMP/res.json")"
+          echo "saved $(jq -r .key "$RUNNER_TEMP/res.json")"
+```
+
+The broker's audience is `<stack>-artifacts`, so `ci-runner-artifacts` for
+the stack `ci-runner`. A refusal prints its code and message: `bad_name` (a
+name is 1 to 128 characters of `[A-Za-z0-9._-]`, not starting with `.`),
+`too_large` (over 5 GiB), `exists` (this run attempt already saved that name;
+matrix jobs need a name each), or `bad_token`, `wrong_org` and `public_repo`.
+A `412` from the PUT means another job saved the name first. The
+`zeroae/actions` actions will replace this recipe.
+
 ## Docs
 
 - [docs/runbook.md](docs/runbook.md): deploy, create the App, turn repos on and

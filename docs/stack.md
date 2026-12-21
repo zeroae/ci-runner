@@ -83,7 +83,8 @@ browser that started the flow. Nothing is stored for it.
 
 The stack has its own VPC (`10.77.0.0/16`): three public subnets in the
 region's first three AZs (`MapPublicIpOnLaunch`), one route table with a
-default route to an internet gateway, no NAT, no flow logs, no endpoints. The
+default route to an internet gateway, no NAT, no flow logs, and one S3
+gateway endpoint (see "The artifact store"). The
 security group `RunnerSecurityGroup` has no inbound rules.
 
 `RunnerLaunchTemplate` (x64) and `Arm64RunnerLaunchTemplate` (arm64) hold
@@ -708,3 +709,90 @@ it is on `main`. Make an `image/` change its own commit, and land it on
 `main` before anything that needs it live. An integration branch that
 carries such commits (cherry-picked to `main`, then merged back) lands with
 a merge commit: a rebase would re-resolve every one of those conflicts.
+
+## The artifact store
+
+A job of a private org repo, on a CI runner, saves a file to the stack's
+artifact store
+([ADR-0005](adr/0005-artifacts-go-through-a-role-a-job-can-reach.md)); the
+README has the recipe. Nothing of ours is reachable from the internet for it:
+the only public step is AWS STS.
+
+1. The job requests a GitHub OIDC token for `sts.amazonaws.com` and trades
+   it with `sts:AssumeRoleWithWebIdentity` for the artifact role.
+2. With those credentials it invokes the artifact broker, passing a second
+   token whose audience is `<stack>-artifacts`.
+3. The broker answers with a presigned URL, and the job moves the bytes
+   straight to S3 through the VPC's S3 gateway endpoint.
+
+The template's resources:
+
+- **`ArtifactRole`**, `PowerUserPB-${stack}-artifact`, trusted only for
+  `sts:AssumeRoleWithWebIdentity` from GitHub's provider (`GitHubOidcProvider`,
+  or `ExistingOidcProviderArn`), with `aud` `sts.amazonaws.com` and `sub`
+  `StringLike` `repo:<GitHubOrg>/*` or `repo:<GitHubOrg>@<GitHubOrgId>/*`
+  (GitHub's two subject formats). Its sessions last at most an hour. It
+  allows `lambda:InvokeFunction` on the broker and nothing else, and no
+  runner carries it.
+- **`ArtifactBrokerFunction`**, `${stack}-artifact-broker`
+  (`functions/broker.js`), with no Function URL and no resource policy: the
+  artifact role's identity policy is what lets a job invoke it. Its role,
+  `PowerUserPB-${stack}-artifact-broker`, allows `s3:PutObject` and
+  `s3:GetObject` on the bucket's objects (a presigned URL carries its signer's
+  rights) and `s3:ListBucket` on the bucket, and writes its log group.
+- **`ArtifactBucket`**, `${stack}-artifacts-<account id>`: SSE-S3, all
+  public access blocked, `BucketOwnerEnforced`, and a lifecycle rule that
+  expires objects 7 days after upload. `DeletionPolicy: Retain`, since
+  CloudFormation can't delete a non-empty bucket. Its policy denies
+  `s3:GetObject` and `s3:PutObject` to everyone unless `aws:SourceVpce` is
+  the stack's endpoint, so a presigned URL pasted into a log is useless
+  outside the VPC. That also refuses the owner's CLI.
+- **`S3GatewayEndpoint`**, a gateway endpoint for `com.amazonaws.<region>.s3`
+  on the stack's route table, so every CI runner, EC2 or Fargate, reaches S3
+  through it. Its policy is the default full access: ECR layer pulls
+  (S3-backed) and any job's own S3 use go through it too, and a narrower
+  policy would break them.
+- **`GitHubOrgId`**, a parameter beside `GitHubOrg`: the org's numeric id
+  (`gh api orgs/<org> --jq .id`).
+
+The outputs `ArtifactRoleArn`, `ArtifactBrokerFunctionName` and
+`ArtifactBucketName` are what the recipe names.
+
+**The broker's contract** is the payload of a direct `Invoke`:
+
+- An upload `{op: "upload", token, name, size}` returns `{url, headers, key,
+  expires_at}`. The key is `<repository_id>/<run_id>/<run_attempt>/<name>`,
+  all from the token's claims, never the request: ids, so a renamed repo
+  keeps its keys and can't collide with another's. The URL is a presigned
+  PUT that expires in 15 minutes, signed over `Content-Length` (fixed to
+  `size`) and `If-None-Match: *`, the two `headers` the caller sends with
+  it. S3's conditional write refuses a PUT to an existing key with `412`.
+- A refusal returns `{error, message}` and no URL:
+
+  | `error` | When |
+  |---|---|
+  | `bad_request` | `op` is not `upload` |
+  | `bad_token` | not an RS256 JWT, a key GitHub doesn't publish, a bad signature, an issuer other than `https://token.actions.githubusercontent.com`, an audience other than `<stack>-artifacts` (`sts.amazonaws.com` included), expired or not yet valid past a 60 s skew, or no numeric `repository_id`, `run_id` and `run_attempt` |
+  | `wrong_org` | `repository_owner_id` is not `GitHubOrgId` |
+  | `public_repo` | `repository_visibility` is not `private` |
+  | `bad_name` | not 1 to 128 characters of `[A-Za-z0-9._-]`, or starts with `.` |
+  | `too_large` | `size` missing, not a whole number of bytes, or over 5 GiB (the single-PUT limit; there is no multipart) |
+  | `exists` | the run attempt already holds that name |
+
+The checks run in that order. GitHub's keys
+(`https://token.actions.githubusercontent.com/.well-known/jwks`) are fetched
+once per Lambda instance and kept; a token naming a `kid` not among them
+fetches them once more, then is refused. The existence check lists the
+bucket with the key as prefix rather than heading the object: a
+`HeadObject` needs `s3:GetObject`, which the bucket policy refuses outside the
+VPC, and the broker runs outside it. The broker logs each grant as `{"grant":
+"upload", repository_id, repository, run_id, run_attempt, name, size}` and
+each refusal as `{"refused": <code>, ..., "why": <message>}`, in
+`/aws/lambda/${stack}-artifact-broker`.
+
+The presigning uses `@aws-sdk/s3-request-presigner`, which the `nodejs22.x`
+runtime ships (3.1105.0 in `public.ecr.aws/lambda/nodejs:22` of 2026-12-18,
+found under `/var/runtime/node_modules/@aws-sdk`, which is on the runtime's
+`NODE_PATH`). The S3 client sets `requestChecksumCalculation:
+WHEN_REQUIRED`: by default it signs a CRC32 of the empty body into the URL,
+which the real upload would not match.

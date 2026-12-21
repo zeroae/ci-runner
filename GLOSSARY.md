@@ -45,3 +45,14 @@ _Avoid_: "cap" in prose (that was the old runner count). The parameters that set
 
 **Spot reclaim**:
 AWS taking back Spot capacity, EC2 or Fargate, while a job runs. The job is lost, unless it finishes inside AWS's 2-minute warning, and a lost job is reported as a reclaim on its commit.
+
+**Artifact store**:
+The stack's own place for a run's files: an S3 bucket, reached only through the stack's VPC, whose objects expire after 7 days. An artifact's key is `<repository id>/<run id>/<run attempt>/<name>`, and it is never overwritten.
+_Avoid_: cache, GitHub artifacts (GitHub's own store, which this stands in for)
+
+**Artifact broker**:
+The Lambda a job invokes to use the artifact store. It checks the job's GitHub OIDC token and answers with a presigned S3 URL for the job's run attempt, or a refusal with a code.
+
+**Artifact role**:
+The IAM role a job of an org repo assumes through STS with its GitHub OIDC token. It may only invoke the artifact broker, and is attached to no runner.
+_Avoid_: runner role, job role
