@@ -80,9 +80,6 @@ INLINE_DEFINITIONS
                 Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-job:*'
                 Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
               - Effect: Allow
-                Action: [ecs:DescribeTasks, ecs:StopTask]
-                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*'
-              - Effect: Allow
                 Action: [cloudformation:CreateStack, cloudformation:DescribeStacks, cloudformation:DeleteStack, cloudformation:DescribeStackEvents]
                 Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*'
               - Effect: Allow
@@ -119,39 +116,13 @@ INLINE_DEFINITIONS
           CANARY_REPO: !Ref CanaryRepo
           RUNNER_LABEL: !Ref 'AWS::StackName'
           REGISTRATION: !Ref Registration
-  StateRole:
-    Type: AWS::IAM::Role
+  DispatchPolicy:
+    Type: AWS::Lambda::EventInvokeConfig
     Properties:
-      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-states'
-      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - {Effect: Allow, Principal: {Service: states.amazonaws.com}, Action: 'sts:AssumeRole', Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}}
-      Policies:
-        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-states'
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - {Effect: Allow, Action: 'lambda:InvokeFunction', Resource: !GetAtt Dispatcher.Arn}
-  Machine:
-    Type: AWS::StepFunctions::StateMachine
-    Properties:
-      RoleArn: !GetAtt StateRole.Arn
-      Definition:
-        StartAt: Listen
-        TimeoutSeconds: 2400
-        States:
-          Listen:
-            Type: Task
-            Resource: !GetAtt Dispatcher.Arn
-            Next: Finished
-          Finished:
-            Type: Choice
-            Choices:
-              - {Variable: '$.done', BooleanEquals: true, Next: Done}
-            Default: Listen
-          Done: {Type: Succeed}
+      FunctionName: !Ref Dispatcher
+      Qualifier: '$LATEST'
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 300
   ApiRole:
     Type: AWS::IAM::Role
     Properties:
@@ -167,7 +138,7 @@ INLINE_DEFINITIONS
             Statement:
               - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !Ref GithubKey}
               - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt ApiLog.Arn}
-              - {Effect: Allow, Action: 'states:StartExecution', Resource: !Ref Machine}
+              - {Effect: Allow, Action: 'lambda:InvokeFunction', Resource: !GetAtt Dispatcher.Arn}
               - Effect: Allow
                 Action: cloudformation:DeleteStack
                 Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*'
@@ -194,7 +165,7 @@ INLINE_DEFINITIONS
           CANARY_REPO: !Ref CanaryRepo
           RUNNER_LABEL: !Ref 'AWS::StackName'
           GITHUB_KEY: !Ref GithubKey
-          MACHINE: !Ref Machine
+          DISPATCHER: !Ref Dispatcher
       Code: {ZipFile: INLINE_LAMBDA}
   JobStopped:
     Type: AWS::Events::Rule
@@ -230,7 +201,6 @@ INLINE_DEFINITIONS
 Outputs:
   Api: {Value: !GetAtt Api.ApiEndpoint}
   Cluster: {Value: !Ref Cluster}
-  Machine: {Value: !Ref Machine}
   Registration: {Value: !Ref Registration}
   GithubKey: {Value: !Ref GithubKey}
   Logs: {Value: !Ref Logs}

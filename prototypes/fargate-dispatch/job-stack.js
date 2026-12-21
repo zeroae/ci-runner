@@ -1,5 +1,5 @@
 // Each assignment gets a CloudFormation stack with a task definition built from the evaluated services.
-function jobTemplate(seed, { nonce, slot, services }, family) {
+function jobTemplate(seed, { nonce, services }, family) {
   const base = seed.containerDefinitions.find(c => c.name === 'executor');
   const log = {LogDriver: base.logConfiguration.logDriver, Options: base.logConfiguration.options};
   const volumeNames = new Set();
@@ -30,7 +30,6 @@ function jobTemplate(seed, { nonce, slot, services }, family) {
     Name: 'executor', Image: base.image, Essential: true, EntryPoint: base.entryPoint, Command: base.command,
     Environment: [
       ...env,
-      {Name: 'RUNNER_LABEL', Value: family.slice(0, -4) + '-' + slot},
       {Name: 'SERVICE_LAYOUT', Value: JSON.stringify(services)},
     ],
     StopTimeout: 60,

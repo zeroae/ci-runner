@@ -8,50 +8,72 @@ const {createHandler} = require('./api');
 const {jobTemplate} = require('./job-stack');
 const {createHandler: dispatcher} = require('./index');
 
+const {createHandler: classic} = require('../../functions/webhook');
+
 function setup() {
   const calls = [];
   const handler = createHandler({
-    env: {RUNNER_LABEL: 'probe', CLUSTER_ARN: 'test-cluster', CANARY_REPO:'example/repo', MACHINE:'flow'},
+    env: {RUNNER_LABEL: 'probe', CLUSTER_ARN: 'test-cluster', CANARY_REPO:'example/repo'},
     readKey: async () => 'test-key',
-    start: async params => calls.push(params),
+    start: async job => calls.push(job),
     remove: async params => calls.push(['DeleteStack',params]),
   });
-  return {handler, calls};
+  const regular = classic({
+    env: {GITHUB_ORG:'example', STACK_NAME:'ci-runner'},
+    secret: {get:async () => ({webhook_secret:'test-key'})},
+    queue: {send:async job => calls.push({capacity:job.label})},
+    log: () => {},
+  });
+  return {handler, regular, calls};
 }
 
-test('only a signed matching webhook starts an execution and its input contains only the slot', async () => {
-  const {handler,calls} = setup();
-  const body = JSON.stringify({action:'queued', repository:{private:true,full_name:'example/repo'},
-    workflow_job:{id:42,labels:['probe']}});
+function queued(labels) {
+  const body = JSON.stringify({action:'queued',
+    repository:{private:true,visibility:'private',owner:{login:'example'},full_name:'example/repo'},
+    workflow_job:{id:42,run_id:12,run_attempt:3,labels:['self-hosted', ...labels]}});
   const signature = createHmac('sha256','test-key').update(body).digest('hex');
-  const headers = {'x-hub-signature-256':'sha256=' + signature, 'x-github-event':'workflow_job'};
-  assert.equal((await handler({headers,body:body+' '})).statusCode,403);
-  assert.equal((await handler({headers,body})).statusCode,202);
-  assert.deepEqual(calls,[{stateMachineArn:'flow',name:'42',input:'{"slot":"42"}'}]);
+  return {body, headers:{'x-hub-signature-256':'sha256=' + signature, 'x-github-event':'workflow_job'}};
+}
+
+const label = 'ci-job-12-3-service-0';
+
+test('the same delivery reaches exactly one deployment for each supported shape', async () => {
+  const {handler,regular,calls} = setup();
+  const events = [queued(['probe',label])];
+  for (const capacity of ['ci-fargate','ci-fargate-spot','ci-ondemand','ci-spot']) {
+    events.push(queued([capacity,'ci-cpu-2','x64','ci-job-12-3-classic-0']));
+  }
+  for (const event of events) await Promise.all([handler(event), regular(event)]);
+  assert.deepEqual(calls,[{slot:'42',label},{capacity:'ci-fargate'},{capacity:'ci-fargate-spot'},
+    {capacity:'ci-ondemand'},{capacity:'ci-spot'}]);
 });
 
-test('the initial invocation delivers the job separately from the definition and orchestration state', async () => {
-  const job = randomUUID();
-  let time = 0;
+test('unsigned, ambiguous and stale deliveries cannot start a service runner', async () => {
+  const {handler,regular,calls} = setup();
+  const event = queued(['probe',label]);
+  assert.equal((await handler({...event,body:event.body+' '})).statusCode,403);
+  for (const labels of [['probe'],['probe','ci-fargate','ci-cpu-2','x64',label],
+      ['probe','ci-job-12-2-service-0'],['probe',label,label],['probe',label+',extra']]) {
+    await Promise.all([handler(queued(labels)), regular(queued(labels))]);
+  }
+  assert.deepEqual(calls,[]);
+});
+
+test('one ephemeral runner hands off once without putting its bootstrap in the task definition', async () => {
+  let dir;
   const handle = dispatcher({
-    env:{RUNNER_LABEL:'probe'},now:()=>time,
-    wait:async ms => { time += ms; },
-    register:async (root,name,label) => {
-      assert.deepEqual([name,label],['probe-7','probe']);
+    env:{RUNNER_LABEL:'probe'},
+    register:async (root,name,labels) => {
+      dir = root;
+      assert.deepEqual([name,labels],['probe-42','probe,'+label]);
       writeFileSync(root+'/services','[{"image":"public.ecr.aws/nginx/nginx:stable","ports":["80:80"],"volumes":[]}]');
       writeFileSync(root+'/job','private assignment');
-      writeFileSync(root+'/id',job);
-      const child = new (require('node:events').EventEmitter)();
-      child.exitCode = child.signalCode = null;
-      child.kill = signal => {
-        assert.equal(time,60000);
-        child.signalCode = signal;
-        child.emit('close');
-      };
-      return child;
+      for (const name of ['.runner','.credentials','.credentials_rsaparams']) writeFileSync(root+'/'+name,'test');
     },
     launch:async (layout,payload) => {
-      assert.equal(gunzipSync(Buffer.from(payload,'base64')).toString(),'private assignment');
+      const bootstrap = JSON.parse(gunzipSync(Buffer.from(payload,'base64')));
+      assert.equal(bootstrap.job,'private assignment');
+      assert.equal(bootstrap['.runner'],Buffer.from('test').toString('base64'));
       const template = jobTemplate({containerDefinitions:[{name:'executor',environment:[],logConfiguration:{}}]},layout,'probe-job');
       assert.ok(!JSON.stringify(template).includes(payload));
       const task = template.Resources.Definition.Properties;
@@ -59,29 +81,9 @@ test('the initial invocation delivers the job separately from the definition and
       assert.deepEqual(task.ContainerDefinitions.map(c=>c.Name),['sidecar-0','executor']);
       return 'task';
     },
-    status:async ()=>'RUNNING',
   });
-  assert.deepEqual(await handle({slot:'7'}),{slot:'7',job,task:'task',done:false});
-});
-
-test('a later listener can cancel only the original assignment without relaunching it', async () => {
-  const state = {slot:'7',job:randomUUID(),task:'task'};
-  for (const matches of [true,false]) {
-    const stopped = [];
-    let checks = 0;
-    const handle = dispatcher({
-      env:{RUNNER_LABEL:'probe'},now:()=>0,
-      register:async (root,name,label) => {
-        assert.equal(name,label);
-        writeFileSync(root+'/cancel',matches ? state.job : randomUUID());
-        return {exitCode:0};
-      },
-      status:async ()=>checks++ ? 'STOPPED' : 'RUNNING',
-      stop:async task=>stopped.push(task),
-    });
-    assert.deepEqual(await handle(state),{done:true});
-    assert.deepEqual(stopped,matches ? ['task'] : []);
-  }
+  assert.equal(await handle({slot:'42',label}),undefined);
+  assert.equal(require('node:fs').existsSync(dir),false);
 });
 
 test('only a stopped worker in this cluster can trigger cleanup of its own job stack', async () => {
@@ -97,30 +99,17 @@ test('only a stopped worker in this cluster can trigger cleanup of its own job s
   assert.deepEqual(calls, [['DeleteStack', {StackName: 'probe-job-' + startedBy}]]);
 });
 
-test('a cancellation received during listener shutdown is checked before the next invocation', async () => {
-  const {EventEmitter} = require('node:events');
-  const state = {slot:'7',job:randomUUID(),task:'task'};
-  const stopped = [];
-  let time = 0;
-  const handle = dispatcher({
+test('a failed handoff still removes the local runner configuration', async () => {
+  let dir;
+  const handler = dispatcher({
     env:{RUNNER_LABEL:'probe'},
-    now:()=>time,
-    register:async (root,name,label,assigned) => {
-      assert.equal(assigned,state.job);
-      const child = new EventEmitter();
-      child.exitCode = child.signalCode = null;
-      child.kill = signal => {
-        assert.equal(signal,'SIGTERM');
-        writeFileSync(root+'/cancel',state.job);
-        child.signalCode = signal;
-        child.emit('close');
-      };
-      return child;
+    register:async root => {
+      dir = root;
+      writeFileSync(root+'/.runner','test');
+      throw Error('No assignment');
     },
-    wait:async () => { time += 120000; },
-    status:async ()=>'RUNNING',
-    stop:async task=>stopped.push(task),
+    launch:async () => assert.fail('no job to launch'),
   });
-  assert.deepEqual(await handle(state),{done:true});
-  assert.deepEqual(stopped,['task']);
+  await assert.rejects(handler({slot:'42',label}),/No assignment/);
+  assert.equal(require('node:fs').existsSync(dir),false);
 });

@@ -15,7 +15,7 @@ subnets=$(output SubnetIds)
 subnet=${subnets%%,*}
 vpc=$(aws ec2 describe-subnets --subnet-ids "$subnet" --query 'Subnets[0].VpcId' --output text)
 repoArn=$(aws ecr describe-repositories --repository-names "$repository" --query 'repositories[0].repositoryArn' --output text)
-# Match the worker patch to the image used for the live proof, even after the repository's latest tag moves.
+# Match the listener patch to the image used for the live proof, even after the repository's latest tag moves.
 digest=${RUNNER_IMAGE_DIGEST:-sha256:0b304e78305b00ff53c8a816eccfd494335f9fc6bbd315ed1c1684eb93a95ce5}
 aws ecr describe-images --repository-name "$repository" --image-ids "imageDigest=$digest" --query 'imageDetails[0].imageDigest' --output text >/dev/null
 key="$STACK/$(sha256sum "$1.zip" |cut -d' ' -f1).zip"

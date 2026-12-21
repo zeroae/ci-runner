@@ -2,9 +2,9 @@
 # Queue only the specified disposable canary fixture from a fresh orphan branch.
 set -euo pipefail
 : "${CANARY_REPO:?}" "${STACK:?}"
-mode=${1:?provide success, handoff, short, long or cancel}
+mode=${1:?provide mixed, success, handoff, short, long or cancel}
 case $mode in
-  success|handoff) flavors='[stable, mainline]' ;;
+  mixed|success|handoff) flavors='[stable, mainline]' ;;
   short) flavors='[stable]' ;;
   long|cancel) flavors='[mainline]' ;;
   *) exit 2 ;;
@@ -19,6 +19,6 @@ sed -e "s/PROBE_LABEL/$STACK/g" -e "s/MATRIX_VALUES/$flavors/" \
   -e 's/ACTION_SHA/ed597411d8f924073f98dfc5c65a23a2325f34cd/' \
   "$root/canary.yml" >"$tmp/.github/workflows/probe.yml"
 git -C "$tmp" add .github/workflows/probe.yml
-git -C "$tmp" commit -qm 'Prove service dispatch and remote host-job steps'
+git -C "$tmp" commit -qm 'Prove service dispatch and task-local host-job steps'
 git -C "$tmp" push -q "https://github.com/$CANARY_REPO.git" "HEAD:refs/heads/$branch"
 echo "$branch"

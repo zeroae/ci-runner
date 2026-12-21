@@ -1,4 +1,4 @@
-name: Remote host job
+name: Fargate service handoff
 on: push
 permissions: {}
 jobs:
@@ -8,7 +8,7 @@ jobs:
       fail-fast: false
       matrix:
         flavor: MATRIX_VALUES
-    runs-on: [self-hosted, PROBE_LABEL]
+    runs-on: [self-hosted, PROBE_LABEL, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-service-${{ strategy.job-index }}"]
     timeout-minutes: 30
     services:
       web:
@@ -26,8 +26,9 @@ jobs:
           test ! -e "$RUNNER_TEMP/previous-job"
           touch "$RUNNER_TEMP/previous-job"
           test -z "${WORKER_BOOTSTRAP:-}"
-          test -z "${DISPATCH_KEY:-}"
-          test ! -f /home/runner/.credentials
+          test ! -e /home/runner/.assigned-job
+          test -z "${CI_RESUME_JOB:-}"
+          jq -e '.ephemeral == true' /home/runner/.runner
           if grep -Eq " nfs4? " /proc/mounts; then exit 1; fi
           python3 - <<'PYTHON'
           import os
@@ -55,7 +56,7 @@ jobs:
           cp task-id /mnt/services/shared/proof
           printf 'EXECUTION_ARN=%s\n' "$(cat task-id)" >> "$GITHUB_ENV"
           cat task-id
-      - name: JavaScript reads the remote workspace
+      - name: JavaScript reads the task workspace
         uses: actions/github-script@ACTION_SHA
         with:
           script: |
@@ -65,7 +66,7 @@ jobs:
             if (arn !== meta.TaskARN || process.env.EXECUTION_ARN !== arn) throw Error('execution task changed');
             fs.writeFileSync('/mnt/services/shared/javascript', arn);
             console.log('JavaScript executed in ' + arn);
-      - name: Hold both workspaces across dispatcher shutdown
+      - name: Keep both jobs running across lease renewals
         if: endsWith(github.ref_name, '-handoff') || endsWith(github.ref_name, '-short')
         env:
           DURATION: ${{ matrix.flavor == 'mainline' && 930 || 210 }}
@@ -94,3 +95,16 @@ jobs:
       - name: Await cancellation
         if: endsWith(github.ref_name, '-cancel')
         run: sleep 300
+
+  classic:
+    if: endsWith(github.ref_name, '-mixed')
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-classic-0"]
+    timeout-minutes: 5
+    steps:
+      - name: Verify the standard single-container runner
+        run: |
+          set -eu
+          test -z "${WORKER_BOOTSTRAP:-}"
+          test -z "${ACTIONS_RUNNER_CONTAINER_HOOKS:-}"
+          curl -fsS "$ECS_CONTAINER_METADATA_URI_V4/task" | jq -e '[.Containers[] | select(.Type == "NORMAL") | .Name] == ["runner"]'
+          sleep 90

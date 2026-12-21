@@ -1,24 +1,24 @@
-diff --git a/src/Runner.Listener/JobDispatcher.cs b/src/Runner.Listener/JobDispatcher.cs
-index dcc8966..9d2eb69 100644
---- a/src/Runner.Listener/JobDispatcher.cs
-+++ b/src/Runner.Listener/JobDispatcher.cs
-@@ -8,6 +8,9 @@ using System.Text.RegularExpressions;
+diff --git a/src/Runner.Listener/Runner.cs b/src/Runner.Listener/Runner.cs
+index 31c8713..067cb81 100644
+--- a/src/Runner.Listener/Runner.cs
++++ b/src/Runner.Listener/Runner.cs
+@@ -10,6 +10,9 @@ using System.Security.Cryptography;
+ using System.Text;
  using System.Threading;
  using System.Threading.Tasks;
- using GitHub.DistributedTask.Pipelines;
 +using GitHub.DistributedTask.Pipelines.ContextData;
 +using GitHub.DistributedTask.Pipelines.ObjectTemplating;
 +using GitHub.DistributedTask.ObjectTemplating;
  using GitHub.DistributedTask.WebApi;
  using GitHub.Runner.Common;
  using GitHub.Runner.Common.Util;
-@@ -48,6 +51,40 @@ namespace GitHub.Runner.Listener
-         RunnerSettings _runnerSettings;
-         private static readonly string _workerProcessName = $"Runner.Worker{IOUtil.ExeExtension}";
+@@ -31,6 +34,40 @@ namespace GitHub.Runner.Listener
 
+     public sealed class Runner : RunnerService, IRunner
+     {
 +        // The bootstrapper needs the public service layout before ECS can start the worker.
 +        // Only public layout data belongs in the task definition.
-+        private static string ServiceLayout(AgentJobRequestMessage message)
++        private static string ServiceLayout(Pipelines.AgentJobRequestMessage message)
 +        {
 +            var values = new DictionaryContextData();
 +            foreach (var pair in message.ContextData)
@@ -50,87 +50,41 @@ index dcc8966..9d2eb69 100644
 +            }));
 +        }
 +
-         // this is not thread-safe
-         private readonly Queue<Guid> _jobDispatchedQueue = new();
-         private readonly ConcurrentDictionary<Guid, WorkerDispatcher> _jobInfos = new();
-@@ -420,6 +457,43 @@ namespace GitHub.Runner.Listener
-
-                     HostContext.WritePerfCounter($"JobRequestRenewed_{requestId.ToString()}");
-
-+                    string handoff = Environment.GetEnvironmentVariable("PROBE_DIR");
-+                    if (handoff != null)
-+                    {
-+                        if (!_isRunServiceJob)
-+                        {
-+                            throw new NotSupportedException("Only RunService jobs can renew on the worker.");
-+                        }
-+
-+                        // Publish the assignment atomically to the local Lambda wrapper.
-+                        // The listener keeps the GitHub connection during Fargate startup.
-+                        try
-+                        {
-+                            File.WriteAllText(Path.Combine(handoff, "services"), ServiceLayout(message));
-+                            File.WriteAllText(Path.Combine(handoff, "job"), JsonUtility.ToString(message));
-+                            File.WriteAllText(Path.Combine(handoff, "id.tmp"), message.JobId.ToString());
-+                            File.Move(Path.Combine(handoff, "id.tmp"), Path.Combine(handoff, "id"));
-+                            // Once ECS starts the worker, the listener only handles cancellation.
-+                            var finished = Task.Delay(-1, jobRequestCancellationToken);
-+                            while (!finished.IsCompleted && !renewJobRequest.IsCompleted)
-+                            {
-+                                if (File.Exists(Path.Combine(handoff, "running")))
-+                                {
-+                                    lockRenewalTokenSource.Cancel();
-+                                    try { await finished; } catch (OperationCanceledException) { }
-+                                    break;
-+                                }
-+                                await Task.WhenAny(finished, renewJobRequest, Task.Delay(500));
-+                            }
-+                            return TaskResult.Abandoned;
-+                        }
-+                        finally
-+                        {
-+                            lockRenewalTokenSource.Cancel();
-+                            await renewJobRequest;
-+                        }
-+                    }
-+
-                     Task<int> workerProcessTask = null;
-                     object _outputLock = new();
-                     List<string> workerOutput = new();
-diff --git a/src/Runner.Listener/Runner.cs b/src/Runner.Listener/Runner.cs
-index 31c8713..58af74e 100644
---- a/src/Runner.Listener/Runner.cs
-+++ b/src/Runner.Listener/Runner.cs
-@@ -507,7 +507,14 @@ namespace GitHub.Runner.Listener
-
-                     bool autoUpdateInProgress = false;
-                     Task<bool> selfUpdateTask = null;
--                    bool runOnceJobReceived = false;
-+                    // A continuation already has an assigned worker. Use the runner's
-+                    // normal busy and run-once paths to decline further assignments.
-+                    var assignedJob = Environment.GetEnvironmentVariable("PROBE_ASSIGNED_JOB");
-+                    bool runOnceJobReceived = assignedJob != null;
-+                    if (runOnceJobReceived)
-+                    {
-+                        _listener.OnJobStatus(this, new JobStatusEventArgs(TaskAgentStatus.Busy));
-+                    }
-                     jobDispatcher = HostContext.CreateService<IJobDispatcher>();
+         private IMessageListener _listener;
+         private ITerminal _term;
+         private bool _inConfigStage;
+@@ -512,6 +549,18 @@ namespace GitHub.Runner.Listener
 
                      jobDispatcher.JobStatus += _listener.OnJobStatus;
-@@ -772,7 +779,15 @@ namespace GitHub.Runner.Listener
-                             else if (string.Equals(message.MessageType, JobCancelMessage.MessageType, StringComparison.OrdinalIgnoreCase))
-                             {
-                                 var cancelJobMessage = JsonUtility.FromString<JobCancelMessage>(message.Body);
--                                bool jobCancelled = jobDispatcher.Cancel(cancelJobMessage);
-+                                // A later invocation has a new listener and no local worker.
-+                                // The wrapper checks this ID against the original assignment.
-+                                var directory = Environment.GetEnvironmentVariable("PROBE_DIR");
-+                                if (directory != null)
-+                                {
-+                                    File.WriteAllText(Path.Combine(directory, "cancel"), cancelJobMessage.JobId.ToString());
-+                                }
-+                                bool jobCancelled = assignedJob == cancelJobMessage.JobId.ToString()
-+                                    || jobDispatcher.Cancel(cancelJobMessage);
-                                 skipMessageDeletion = (autoUpdateInProgress || runOnceJobReceived) && !jobCancelled;
 
-                                 if (skipMessageDeletion)
++                    // The task has a fresh connection for the same ephemeral runner.
++                    // Dispatch the assignment once, before polling for cancellation.
++                    if (Environment.GetEnvironmentVariable("CI_RESUME_JOB") == "1")
++                    {
++                        Environment.SetEnvironmentVariable("CI_RESUME_JOB", null);
++                        var path = Path.Combine(HostContext.GetDirectory(WellKnownDirectory.Root), ".assigned-job");
++                        var job = StringUtil.ConvertFromJson<Pipelines.AgentJobRequestMessage>(File.ReadAllText(path));
++                        File.Delete(path);
++                        runOnceJobReceived = true;
++                        jobDispatcher.Run(job, runOnce: true);
++                    }
++
+                     while (!HostContext.RunnerShutdownToken.IsCancellationRequested)
+                     {
+                         // Check if we need to restart the session and can do so (job dispatcher not busy)
+@@ -759,6 +808,15 @@ namespace GitHub.Runner.Listener
+                                     }
+
+                                     // Dispatch
++                                    // Leave through the ordinary message and session cleanup.
++                                    // The worker and the lease renewal loop only start in ECS.
++                                    var handoff = Environment.GetEnvironmentVariable("CI_PLAN_JOB");
++                                    if (handoff != null && settings.Ephemeral)
++                                    {
++                                        File.WriteAllText(Path.Combine(handoff, "services"), ServiceLayout(jobRequestMessage));
++                                        File.WriteAllText(Path.Combine(handoff, "job"), JsonUtility.ToString(jobRequestMessage));
++                                        return Constants.Runner.ReturnCode.Success;
++                                    }
+                                     jobDispatcher.Run(jobRequestMessage, runOnce);
+
+                                     // Run once?
