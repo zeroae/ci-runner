@@ -18,6 +18,8 @@ repoArn=$(aws ecr describe-repositories --repository-names "$repository" --query
 # Match the worker patch to the image used for the live proof, even after the repository's latest tag moves.
 digest=${RUNNER_IMAGE_DIGEST:-sha256:0b304e78305b00ff53c8a816eccfd494335f9fc6bbd315ed1c1684eb93a95ce5}
 aws ecr describe-images --repository-name "$repository" --image-ids "imageDigest=$digest" --query 'imageDetails[0].imageDigest' --output text >/dev/null
+key="$STACK/$(sha256sum "$1.zip" |cut -d' ' -f1).zip"
+aws s3 cp --only-show-errors "$1.zip" "s3://$bucket/$key"
 sha=$(sha256sum "$1" |cut -d' ' -f1)
 aws s3 cp --only-show-errors "$1" "s3://$bucket/$STACK/$sha.tgz"
 url=$(aws s3 presign "s3://$bucket/$STACK/$sha.tgz" --expires-in 21600)
@@ -28,4 +30,4 @@ aws cloudformation validate-template --template-body "file://$tmp" >/dev/null
 aws cloudformation deploy --stack-name "$STACK" --template-file "$tmp" --s3-bucket "$bucket" --s3-prefix "$STACK" \
   --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset --parameter-overrides \
   "Subnet=$subnet" "Vpc=$vpc" "Image=$image@$digest" "RepositoryArn=$repoArn" "CanaryRepo=$CANARY_REPO" \
-  "HandoffOnDisconnect=${HANDOFF_ON_DISCONNECT:-false}" "ArtifactUrl=$url" "ArtifactSha=$sha"
+  "CodeBucket=$bucket" "CodeKey=$key" "ArtifactUrl=$url" "ArtifactSha=$sha"

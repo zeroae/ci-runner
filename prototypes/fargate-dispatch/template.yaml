@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Isolated two-listener Fargate execution proof
+Description: Isolated Lambda dispatcher and Fargate job proof
 Parameters:
-  HandoffOnDisconnect: {Type: String, AllowedValues: ['true', 'false'], Default: 'false'}
+  CodeBucket: {Type: String}
+  CodeKey: {Type: String}
   Vpc: {Type: 'AWS::EC2::VPC::Id'}
   Subnet: {Type: 'AWS::EC2::Subnet::Id'}
   Image: {Type: String}
@@ -14,17 +15,7 @@ Resources:
   JobGroup:
     Type: AWS::EC2::SecurityGroup
     Properties: {GroupDescription: Outbound worker, VpcId: !Ref Vpc}
-  ListenerGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: TLS worker connection from job tasks
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - {IpProtocol: tcp, FromPort: 9443, ToPort: 9444, SourceSecurityGroupId: !Ref JobGroup}
   Registration: {Type: 'AWS::SecretsManager::Secret'}
-  HookKey:
-    Type: AWS::SecretsManager::Secret
-    Properties: {GenerateSecretString: {ExcludePunctuation: true, PasswordLength: 48}}
   GithubKey:
     Type: AWS::SecretsManager::Secret
     Properties: {GenerateSecretString: {ExcludePunctuation: true, PasswordLength: 48}}
@@ -57,67 +48,36 @@ Resources:
               - {Effect: Allow, Action: 'ecr:GetAuthorizationToken', Resource: '*'}
               - {Effect: Allow, Action: ['ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchCheckLayerAvailability'], Resource: !Ref RepositoryArn}
               - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt Logs.Arn}
-              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref Registration, !Ref HookKey]}
               - Effect: Allow
-                Action: secretsmanager:GetSecretValue
+                Action: 'secretsmanager:GetSecretValue'
                 Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
-  Listener:
-    Type: AWS::ECS::TaskDefinition
-    Properties:
-      Family: !Sub '${AWS::StackName}-listener'
-      RequiresCompatibilities: [FARGATE]
-      NetworkMode: awsvpc
-      Cpu: '1024'
-      Memory: '2048'
-      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
-      ContainerDefinitions:
-INLINE_SLOTS
-  ListenerService:
-    Type: AWS::ECS::Service
-    Properties:
-      Cluster: !Ref Cluster
-      DesiredCount: 0
-      LaunchType: FARGATE
-      TaskDefinition: !Ref Listener
-      DeploymentConfiguration: {MaximumPercent: 100, MinimumHealthyPercent: 0}
-      NetworkConfiguration:
-        AwsvpcConfiguration:
-          AssignPublicIp: ENABLED
-          Subnets: [!Ref Subnet]
-          SecurityGroups: [!Ref ListenerGroup]
 INLINE_DEFINITIONS
-  ApiRole:
+  DispatchRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-api'
+      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-dispatch'
       PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/ZAEPowerUserBoundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
       Policies:
-        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-api'
+        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-dispatch'
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref GithubKey, !Ref HookKey]}
+              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !Ref Registration}
               - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt ApiLog.Arn}
               - Effect: Allow
                 Action: [secretsmanager:CreateSecret, secretsmanager:TagResource, secretsmanager:DescribeSecret, secretsmanager:DeleteSecret]
                 Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
                 Condition: {StringEquals: {'aws:CalledViaLast': cloudformation.amazonaws.com}}
               - Effect: Allow
-                Action: secretsmanager:GetSecretValue
+                Action: secretsmanager:PutSecretValue
                 Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
-              - {Effect: Allow, Action: 'secretsmanager:GetRandomPassword', Resource: '*'}
               - {Effect: Allow, Action: 'iam:PassRole', Resource: !GetAtt ExecutionRole.Arn, Condition: {StringEquals: {'iam:PassedToService': ecs-tasks.amazonaws.com}}}
-              - {Effect: Allow, Action: 'ecs:UpdateService', Resource: !Ref ListenerService}
               - Effect: Allow
                 Action: ecs:RunTask
                 Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-job:*'
-                Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
-              - Effect: Allow
-                Action: ecs:ListTasks
-                Resource: '*'
                 Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
               - Effect: Allow
                 Action: [ecs:DescribeTasks, ecs:StopTask]
@@ -140,6 +100,86 @@ INLINE_DEFINITIONS
               - Effect: Allow
                 Action: ecs:DescribeTaskDefinition
                 Resource: '*'
+  Dispatcher:
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: index.handler
+      Runtime: nodejs22.x
+      Timeout: 450
+      MemorySize: 1536
+      Role: !GetAtt DispatchRole.Arn
+      LoggingConfig: {LogGroup: !Ref ApiLog}
+      Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref CodeKey}
+      Environment:
+        Variables:
+          CLUSTER: !Ref Cluster
+          BLUEPRINT: !Ref Blueprint
+          SUBNET: !Ref Subnet
+          JOB_GROUP: !Ref JobGroup
+          CANARY_REPO: !Ref CanaryRepo
+          RUNNER_LABEL: !Ref 'AWS::StackName'
+          REGISTRATION: !Ref Registration
+  StateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-states'
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: states.amazonaws.com}, Action: 'sts:AssumeRole', Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}}
+      Policies:
+        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-states'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'lambda:InvokeFunction', Resource: !GetAtt Dispatcher.Arn}
+  Machine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      RoleArn: !GetAtt StateRole.Arn
+      Definition:
+        StartAt: Listen
+        TimeoutSeconds: 2400
+        States:
+          Listen:
+            Type: Task
+            Resource: !GetAtt Dispatcher.Arn
+            Next: Finished
+          Finished:
+            Type: Choice
+            Choices:
+              - {Variable: '$.done', BooleanEquals: true, Next: Done}
+            Default: Listen
+          Done: {Type: Succeed}
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-api'
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-api'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !Ref GithubKey}
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt ApiLog.Arn}
+              - {Effect: Allow, Action: 'states:StartExecution', Resource: !Ref Machine}
+              - Effect: Allow
+                Action: cloudformation:DeleteStack
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*'
+              - Effect: Allow
+                Action: [secretsmanager:DescribeSecret, secretsmanager:DeleteSecret]
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
+                Condition: {StringEquals: {'aws:CalledViaLast': cloudformation.amazonaws.com}}
+              - Effect: Allow
+                Action: ecs:DeregisterTaskDefinition
+                Resource: '*'
+                Condition: {StringEquals: {'aws:CalledViaLast': cloudformation.amazonaws.com, 'aws:RequestedRegion': !Ref 'AWS::Region'}}
+              - {Effect: Allow, Action: 'ecs:DescribeTaskDefinition', Resource: '*'}
   Function:
     Type: AWS::Lambda::Function
     Properties:
@@ -150,16 +190,11 @@ INLINE_DEFINITIONS
       LoggingConfig: {LogGroup: !Ref ApiLog}
       Environment:
         Variables:
-          CLUSTER: !Ref Cluster
           CLUSTER_ARN: !GetAtt Cluster.Arn
-          LISTENER_SERVICE: !Ref ListenerService
-          BLUEPRINT: !Ref Blueprint
-          SUBNET: !Ref Subnet
-          JOB_GROUP: !Ref JobGroup
           CANARY_REPO: !Ref CanaryRepo
           RUNNER_LABEL: !Ref 'AWS::StackName'
           GITHUB_KEY: !Ref GithubKey
-          HOOK_KEY: !Ref HookKey
+          MACHINE: !Ref Machine
       Code: {ZipFile: INLINE_LAMBDA}
   JobStopped:
     Type: AWS::Events::Rule
@@ -185,9 +220,6 @@ INLINE_DEFINITIONS
   WebhookRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties: {ApiId: !Ref Api, RouteKey: 'POST /github', Target: !Sub 'integrations/${Integration}'}
-  TaskRoute:
-    Type: AWS::ApiGatewayV2::Route
-    Properties: {ApiId: !Ref Api, RouteKey: 'POST /task', Target: !Sub 'integrations/${Integration}'}
   Invoke:
     Type: AWS::Lambda::Permission
     Properties:
@@ -198,7 +230,7 @@ INLINE_DEFINITIONS
 Outputs:
   Api: {Value: !GetAtt Api.ApiEndpoint}
   Cluster: {Value: !Ref Cluster}
-  ListenerService: {Value: !Ref ListenerService}
+  Machine: {Value: !Ref Machine}
   Registration: {Value: !Ref Registration}
   GithubKey: {Value: !Ref GithubKey}
   Logs: {Value: !Ref Logs}

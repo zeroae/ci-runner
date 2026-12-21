@@ -9,14 +9,19 @@ url="$(output Api)/github"
 hooks=$(gh api --paginate "repos/$CANARY_REPO/hooks" --jq '.[]|{id,url:.config.url}' | jq -rs --arg url "$url" '.[]|select(.url==$url)|.id')
 for hook in $hooks; do gh api -X DELETE "repos/$CANARY_REPO/hooks/$hook"; done
 cluster=$(output Cluster)
-aws ecs update-service --cluster "$cluster" --service "$(output ListenerService)" --desired-count 0 >/dev/null
+machine=$(output Machine)
+executions=$(aws stepfunctions list-executions --state-machine-arn "$machine" --query executions)
+while read -r execution; do
+  aws stepfunctions stop-execution --execution-arn "$execution" >/dev/null
+done < <(jq -r '.[]|select(.status=="RUNNING")|.executionArn' <<<"$executions")
 tasks=$(aws ecs list-tasks --cluster "$cluster" --query taskArns --output json)
 while read -r task; do
   [[ -n $task ]] || continue
   aws ecs stop-task --cluster "$cluster" --task "$task" --reason 'Prototype teardown' >/dev/null
   aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
 done < <(jq -r '.[]' <<<"$tasks")
-runners=$(gh api --paginate "repos/$CANARY_REPO/actions/runners" --jq '.runners[]|{id,name}' | jq -rs --arg label "$STACK" '.[]|select(.name==($label+"-1") or .name==($label+"-2"))|.id')
+runners=$(gh api --paginate "repos/$CANARY_REPO/actions/runners" --jq '.runners[]|{id,name}' | jq -rs --arg label "$STACK" --argjson runs "$executions" '
+  .[] as $runner | select(any($runs[]; $runner.name == ($label + "-" + .name))) | $runner.id')
 for runner in $runners; do gh api -X DELETE "repos/$CANARY_REPO/actions/runners/$runner"; done
 # CloudFormation deregisters task definitions. Capture their ARNs so teardown can also delete the inactive revisions.
 stacks=$(aws cloudformation list-stacks --query 'StackSummaries[].[StackName,StackId,StackStatus]' --output json)

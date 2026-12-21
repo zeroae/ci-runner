@@ -1,89 +1,53 @@
-# Prototype — one Fargate worker task per Actions job
+# Prototype — a Lambda listener and one Fargate task per Actions job
 
-Can one dispatcher run two GitHub Actions jobs concurrently, then shut down while each job keeps running with its own sidecars? This experiment separates three responsibilities in the upstream runner.
-
-| Responsibility | While connected | After an experimental handoff |
-| --- | --- | --- |
-| Accept a job and evaluate its services | One of two registered listeners in one dispatcher task | New work needs a listener again |
-| Renew the assigned job and report completion | Listener renews, worker reports | Worker does both using its own RunService client |
-| Receive GitHub cancellation | Listener forwards it to the worker | No active receiver |
-
-The worker never receives the listener's registration credentials. A handoff transfers responsibility for one job. The runner session stays with the dispatcher.
-
-## Live results, December 21, 2026
-
-### Two concurrent jobs and a stopped dispatcher
-
-The matrix passed. Both jobs started on a single dispatcher task with two registrations. Each job had its own executor, port 80 and a volume named `shared`. Both listeners handed off at 06:40:37 UTC and the dispatcher reached ECS `STOPPED` at 06:41:12. Neither job restarted.
-
-| Worker | Concurrent step, UTC | Result after handoff |
-| --- | --- | --- |
-| nginx stable | 06:40:17–06:43:47 | Retrieved its own files on loopback. EventBridge triggered stack deletion while the second worker was running. |
-| nginx mainline and Redis | 06:40:19–06:55:49 | Renewed 16 times, retrieved its own files and received `PONG`. GitHub reported success at 06:55:51. |
-
-The last lease issued to the mainline listener expired at 06:50:33. The job ran more than five minutes past that deadline. Later dispatchers could process other jobs while it ran. Replacing a registration using the same name did not free its capacity. GitHub showed both registrations busy and held a third job in the queue until a slot became available.
-
-### Cancellation is incomplete after handoff
-
-A separate worker started a 300-second sleep at 06:49:41. We stopped its dispatcher and requested cancellation at 06:51:16. The worker successfully renewed four more times, including at 06:54:34. The step finished with success at 06:54:41. GitHub recorded the job as cancelled at 06:54:43. We scaled the dispatcher service back to one at 06:52:04 because the queued job had already sent its webhook before the shutdown. The replacement dispatcher started that job on the released registration at 06:54:44.
-
-The queued job passed another detached 210-second check. Its worker returned the Actions success code 100. The executor translated this to 0 for ECS, which also reported 0 for nginx.
-
-**A cancelled workflow can still produce side effects in this mode.** The worker and ECS exit codes describe local execution. GitHub owns the workflow conclusion. Keep the listener connected when cancellation matters.
-
-### Shutdown behavior
-
-Two early shutdowns exposed separate hazards. The first transport called `StopTask` during cleanup even though the worker had renewed the lease. The next run kept the tasks alive, but `run.sh` interrupted the transport with exit code 130. The listener treated that as a worker crash and explicitly reported both jobs as failed. The workers then lost their leases.
-
-In handoff mode, `Runner.Listener` runs as the dispatcher container's main process. On shutdown it stops renewing and closes its local transport without reporting a final job result. The worker's own RunService client is responsible for completion. EventBridge handles cleanup after the worker task stops.
-
-### Earlier connected runs at `8de10e0`
-
-The long job ran for 16 minutes 43 seconds. A single shell step ran for 930 seconds, from 05:47:47 to 06:03:17 UTC. CloudWatch recorded zero Lambda invocations during that step. The dispatcher renewed the GitHub job lease once a minute, including at 06:02:36 UTC. After the sleep, the job fetched files written by shell and JavaScript steps through nginx and received `PONG` from Redis on loopback.
-
-The first shell step walked its process ancestry and found `Runner.Worker` in the executor. It also checked for a fresh workspace and the absence of NFS mounts. ECS reported the same private IPv4 address for the executor and both sidecars. The only declared task volume was the named nginx volume.
-
-One listener handled all four jobs sequentially. The two matrix jobs completed in 48 and 49 seconds, including worker startup. One requested nginx stable, the other nginx mainline and Redis. Each started without the previous job’s workspace marker. For the fourth job, the listener sent a cancellation message during a five-minute sleep and the remote worker logged receipt in the same second. GitHub reported cancellation and ECS stopped all four tasks with the reason `Actions job cleanup`.
+Can the GitHub Actions listener restart in another Lambda invocation while a Fargate worker keeps running, and then cancel the right worker? This isolated experiment uses an ordinary host job with workflow-selected service containers. It requires a patched Actions runner.
 
 ## Execution
 
-1. API Gateway receives a signed `workflow_job.queued` event. Lambda checks the repository and label, sets the ECS listener service’s desired count to one, and returns. The webhook supplies routing information. GitHub supplies the service configuration later when it assigns a job.
-2. One dispatcher task runs two separately registered listeners on ports 9443 and 9444. A patched `Runner.Listener` uses the runner’s template evaluator to resolve the service layout. The listener holds the GitHub registration, renews the job and handles cancellation. It starts a Python transport process in place of the local worker.
-3. The transport requests a per-job CloudFormation stack through short, signed Lambda calls. The stack defines a one-use bootstrap secret and a Fargate task definition. The API starts one task with the Actions worker and the selected sidecars. The task has no IAM task role.
-4. The executor connects to the dispatcher’s private IP over TLS. It trusts a fresh dispatcher certificate for this job. The dispatcher checks the assigned task IP and verifies the ECS-injected bootstrap value against a digest from the task API. The first authenticated connection carries the runner’s native job and cancellation messages. While connected, the worker returns its exit code over that connection.
-5. The worker downloads actions and runs steps locally. The `prepare_job` hook verifies the independently evaluated service layout, checks TCP readiness and populates `job.services`. Named volumes appear at `/mnt/services/<name>` in the executor and at the declared paths in sidecars. ECS owns the workspace lifetime. With default settings the listener requests task and stack cleanup when the worker exits.
-6. With `HANDOFF_ON_DISCONNECT=true`, the executor loads two patched assemblies. On disconnect it closes its local pipe. A worker that already received a complete RunService job can renew the lease immediately and every minute thereafter. A truncated message fails the experiment. The worker cancels on renewal failure or after 20 minutes detached. The executor enforces a 21-minute outer limit.
-7. EventBridge matches stopped job tasks in the prototype cluster. Lambda uses the ECS `startedBy` UUID to delete the corresponding job stack. This covers the case where the listener is gone when the executor exits.
+1. API Gateway invokes a Lambda that checks the webhook signature, repository and label. A queued workflow job starts a Standard Step Functions execution. Its numeric ID names a demand slot and deduplicates webhook deliveries. GitHub may assign a different eligible job to that slot.
+2. The first dispatcher Lambda configures a uniquely named repository runner in temporary storage and starts the patched listener. The listener resolves the service layout from the actual assignment, including matrix expressions. Only the validated public layout enters the CloudFormation template.
+3. Lambda creates a disposable job stack with a task definition and an empty Secrets Manager secret. It writes the compressed assignment directly to that secret and launches one Fargate task. The ECS execution role injects the assignment into the executor. The executor removes the variable and re-execs before starting the worker. This requires no task role, EFS, inbound connection from the dispatcher or separate dispatcher task.
+4. The worker runs the steps locally and renews the job lease once a minute. Each service shares loopback and the declared named volumes with the worker. The worker reports the job result directly to GitHub.
+5. When ECS reports the task running, the listener stops renewing the lease and stays connected for another 60 seconds to catch early cancellations. Step Functions then passes only the slot, assigned job UUID, task ARN and completion flag to the next invocation. Each replacement registers the same runner name with a slot-specific label, opens a fresh GitHub connection, marks itself busy and checks task status for up to two minutes. The worker does not receive runner registration credentials.
+6. On a cancellation matching the assigned job UUID, Lambda requests ECS task shutdown. The executor translates SIGTERM into the native worker cancellation message. An EventBridge rule invokes cleanup when the task stops, using the ECS `startedBy` UUID to delete the job stack.
 
-The earlier implementation in commit `e70a30c` ran the worker beside the listener and sent each step over SSH. Its shared EFS mount carried scripts, actions and file commands across tasks. This version keeps those files on the job task’s ephemeral storage.
+## Live results
+
+The canary ran in an isolated AWS stack on 2026-12-21. The long job started before the final change to the initial listener lifetime. Its worker stayed on the same task through the dispatcher updates. The final build ran the matrix and all three cancellation probes.
+
+| Probe | What happened |
+| --- | --- |
+| Two concurrent matrix jobs | Both used port 80. Each nginx sidecar served its own task ID from files written by shell and JavaScript steps. The mainline job also received a Redis PONG. |
+| One 930-second step | The worker renewed its lease 16 times across nine listener invocations. The step and both service checks passed. |
+| Cancellation on the first connection | The running step ended as cancelled about 14 seconds after the request. |
+| Cancellation on the second connection | The running step ended as cancelled about 15 seconds after the request. |
+| Cancellation while GitHub showed the runner offline | The third listener received the message on reconnect. The worker received it about five seconds after the request and the step ended as cancelled about 18 seconds after the request. |
+
+Two concurrent jobs were assigned to each other's webhook slots. This is why the dispatcher uses the real assignment to select the services and match cancellation. In an earlier build a replacement listener could claim a new job with no worker to run it. Two executions failed during that experiment. Replacements now advertise only their own label and start in the runner's busy, single-job state.
+
+Closing the first connection immediately after startup also missed two early cancellations. GitHub marked both workflows cancelled even though their 300-second sleep steps ran to completion. The 60-second overlap with the worker and a final cancellation check after closing the listener reduced this risk in the probes. They cannot guarantee delivery across a disconnect.
 
 ## Boundaries
 
-This is throwaway infrastructure for one trusted private repository, up to two connected jobs, one subnet and Linux x64. Use public ECR images with explicit tags, distinct same-number TCP mappings and named volumes. The proof covers host jobs with services. Private registry credentials, service environment variables, Docker options, command overrides, container actions, port remapping and DNS aliases are outside its scope. Declare only public service configuration because it becomes part of the ECS task definition.
+This is throwaway infrastructure for one trusted private canary repository on Linux x64. It uses public ECR images with explicit tags, distinct same-number TCP port mappings and named volumes. It supports host jobs with services. Private registry credentials, service environment variables, Docker options, command overrides, container actions, port remapping and DNS aliases are outside the proof. Use only public service configuration because it appears in the task definition.
 
-By default, a broken worker connection ends the job. The optional handoff is a controlled shutdown experiment. It cannot distinguish a network partition from dispatcher loss. A network partition can leave the worker running while the listener reports failure. It does not transfer the GitHub session, reattach a replacement listener, or recover a job that never reached its worker.
-
-Step Functions can [run an ECS task and wait for it to finish](https://docs.aws.amazon.com/step-functions/latest/dg/connect-ecs.html). This would cover task lifetime and cleanup. GitHub still delivers the assignment and [cancellation messages](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation) to a registered runner. This proof uses API Gateway, Lambda and ECS with EventBridge cleanup. It does not deploy Step Functions.
-
-The 300-second runner channel timeout bounds sending a message during startup or cancellation. The 25-second Lambda timeout applies per API call. The canary sets a 30-minute job timeout. The registration token and signed artifact download URL are short-lived, so use a fresh stack for each test session.
-
-The bundle pins the upstream runner source at v2.338.2 and ships the listener patch plus optional worker and common assemblies. NuGet reports high-severity dependency advisories for that release, including System.Text.Json and Microsoft.Bcl.Cryptography. The proof build reports NU1903 as a warning.
+- **Cancellation is best effort.** A control invocation stays active for most of the job. Each replacement runs the runner configuration command again with the same name. Startup takes several seconds, and a new connection does not guarantee delivery. Stopping the whole ECS task can also stop services during post-job cleanup. Do not rely on this prototype for workflows with consequential side effects.
+- **Cost scales with job duration.** Each running job normally occupies one Lambda invocation and polls ECS once per second. Step Functions coordinates replacement. It does not turn GitHub cancellation into a webhook. The state machine's success describes supervision, not the GitHub job conclusion.
+- **The assignment is sensitive.** The first invocation temporarily writes the job in a private directory, then compresses and base64-encodes it for Secrets Manager. The encoded assignment must fit in 65,536 bytes. Only the executor receives this value. The listener's registration token is a separate secret. The dispatcher zip includes the .NET runtime and patched listener. The worker tarball includes the worker patch and service hook.
+- **Startup and teardown have limits.** The initial listener has a four-minute deadline for assignment and startup. Failed launches, missed webhooks and controller failures have no general queue reconciliation. The workflow and worker have 30-minute limits. The dispatcher Lambda has a 450-second timeout and the state machine has a 40-minute timeout. Registrations are removed during teardown. Use a fresh registration token and signed artifact URL for each test session.
+- The bundle pins the upstream runner at v2.338.2. NuGet reports high-severity dependency advisories for that release, including System.Text.Json and Microsoft.Bcl.Cryptography. The proof build treats NU1903 as a warning.
 
 ## Run in an isolated stack
 
-Use Git, Docker, AWS CLI, GitHub CLI, jq, Python and the repository build tools. Configure the repository’s deployment profile and region. Set `CANARY_REPO` to a disposable private repository and `STACK` to a unique name beginning with `ci-runner-dispatch-`. The base stack supplies the subnet, ECR repository and deployment bucket. The deployment defaults to the tested image digest. Set `RUNNER_IMAGE_DIGEST` for a separately built image with the same runner release.
+Use Git, Docker, zip, AWS CLI, GitHub CLI, Node.js, Python and jq. Set the deployment profile and region from the repository runbook, `CANARY_REPO` to a disposable private repository, and `STACK` to a unique name beginning with `ci-runner-dispatch-` (38 characters maximum). The base stack supplies the subnet, ECR repository and deployment bucket. The deployment defaults to the tested image digest.
 
-1. Run `node --test api.test.js`, `python3 -B -m unittest` and `./bundle.sh /tmp/dispatch.tgz` from this directory.
-2. For the handoff test, run `HANDOFF_ON_DISCONNECT=true ./deploy.sh /tmp/dispatch.tgz`. Omit the environment variable to use the stock worker. Review the change set, execute it and wait for stack creation.
-3. Run `./attach.sh` to seed a repository registration token and create the signed webhook. Save each branch name printed by `./queue.sh` for cleanup.
-4. For handoff, run `./queue.sh handoff`. Wait until **both** matrix jobs are executing “Hold both workspaces across dispatcher shutdown”. The stable job holds for 210 seconds and mainline for 930. Scale down only this disposable dispatcher using the commands below.
-5. Check the executor streams for `Worker renewed job` and `Detached worker exited`, the workflow conclusions, and the API log for `Reconciled stopped job`. A new queue webhook starts a fresh dispatcher with the same two registration names. If a job was already queued at shutdown, set the service count back to one manually. This prototype has no queue reconciler.
-6. For a shorter single-worker test use `./queue.sh short`. To reproduce the cancellation gap, run `./queue.sh cancel`, scale down during “Await cancellation” and request cancellation after the dispatcher task reaches `STOPPED`. Compare the step and job conclusions. For the connected control, leave the dispatcher running. The `success` and `long` fixtures also work in connected mode.
-7. Delete the saved canary branches. Run `./destroy.sh` to remove the webhook, tasks, registrations, job stacks, parent stack, task definition revisions and uploaded artifacts.
+1. Run `node --test api.test.js` and `./bundle.sh /tmp/dispatch.tgz`. The latter also writes `/tmp/dispatch.tgz.zip`.
+2. Run `./deploy.sh /tmp/dispatch.tgz`, review and execute the printed change set, then wait for stack creation.
+3. Run `./attach.sh` to seed the registration token and create the signed webhook. Save each branch name printed by `./queue.sh` for cleanup.
+4. Run `./queue.sh success` to vary the nginx tag and add Redis in one matrix entry. Use `./queue.sh long` to hold one step for 930 seconds. Check the `ApiLog` and `Logs` stack outputs for successive listener invocations and worker renewals.
+5. Run `./queue.sh cancel`. Cancel the workflow when “Await cancellation” is running and the second listener is ready. To test a restart gap, wait until GitHub shows the runner offline during a subsequent rollover. Check the step conclusion, worker logs and ECS stop reason in addition to the workflow conclusion.
+6. Wait for executions and tasks to finish. Delete the saved canary branches and run `./destroy.sh` to remove the webhook, registrations, child stacks, parent stack, task definition revisions and deployment artifacts.
 
-```bash
-outputs=$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].Outputs')
-output() { jq -er --arg key "$1" '.[] | select(.OutputKey == $key) | .OutputValue' <<<"$outputs"; }
-aws ecs update-service --cluster "$(output Cluster)" --service "$(output ListenerService)" \
-  --desired-count 0 --query 'service.desiredCount'
-```
+## Previous designs
+
+Commit `6061e41` kept two listeners on one Fargate dispatcher and let the workers take over lease renewal after shutdown. Without a replacement listener, a cancelled workflow continued executing its sleep step. Commit `8de10e0` kept a listener connected throughout execution and forwarded the native job channel over TLS. Commit `e70a30c` ran the worker beside the listener and used SSH and EFS for steps. These remain available as experimental controls.
