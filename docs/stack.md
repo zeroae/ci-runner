@@ -779,7 +779,11 @@ The outputs `ArtifactRoleArn`, `ArtifactBrokerFunctionName` and
   | `too_large` | `size` missing, not a whole number of bytes, or over 5 GiB (the single-PUT limit; there is no multipart) |
   | `exists` | the run attempt already holds that name |
 
-The checks run in that order. GitHub's keys
+The checks run in that order. Checked live on 2026-12-21 from a private
+scratch repo, on an EC2 Spot and a Fargate Spot runner: the README recipe
+saved its file, a second upload of the name got `exists`, of two URLs signed
+for one name before either upload the second PUT got `412`, and a URL used
+from outside the VPC got `403` (an explicit deny in the bucket policy). GitHub's keys
 (`https://token.actions.githubusercontent.com/.well-known/jwks`) are fetched
 once per Lambda instance and kept; a token naming a `kid` not among them
 fetches them once more, then is refused. The existence check lists the
