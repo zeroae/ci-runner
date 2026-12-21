@@ -13,6 +13,10 @@ Parameters:
   GitHubOrg:
     Type: String
     Default: zeroae
+  GitHubOrgId:
+    Type: String
+    Default: "11018406"
+    Description: The org's numeric id (`gh api orgs/<org> --jq .id`). The artifact broker serves only tokens whose repository_owner_id is this.
   AppName:
     Type: String
     Default: zeroae-ci-runner
@@ -940,6 +944,155 @@ Resources:
             "selection": {"tagStatus": "tagged", "tagPatternList": ["*"], "countType": "imageCountMoreThan", "countNumber": 4},
             "action": {"type": "expire"}}]}
 
+  # --- artifacts: the stack's own artifact store (ADR-0005) -----------------
+  # A job trades its GitHub OIDC token at STS for the artifact role, which may
+  # only invoke the broker. The broker checks a second token of the job's and
+  # presigns a PUT; the bytes go to S3 through the VPC's gateway endpoint.
+  # Gateway endpoints are free. Its policy stays the default full access: ECR
+  # layer pulls (S3-backed) and any job's own S3 use go through it too.
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcId: !Ref Vpc
+      RouteTableIds: [!Ref RouteTable]
+
+  # Retained on a stack delete: CloudFormation can't delete a non-empty
+  # bucket (the runbook says how to empty and remove it).
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-artifacts-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-after-7-days
+            Status: Enabled
+            ExpirationInDays: 7
+      Tags:
+        - { Key: ci-runner:stack, Value: !Ref AWS::StackName }
+
+  # A presigned URL is useless outside the stack's VPC. This also refuses the
+  # owner's CLI: read an object through the broker, or from a CI runner.
+  ArtifactBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Principal: "*"
+            Action: [s3:GetObject, s3:PutObject]
+            Resource: !Sub "${ArtifactBucket.Arn}/*"
+            Condition:
+              StringNotEquals:
+                aws:SourceVpce: !Ref S3GatewayEndpoint
+
+  ArtifactBrokerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-artifact-broker"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # A presigned URL carries its signer's rights, so the broker holds the
+  # object rights its URLs grant. ListBucket checks a name before signing.
+  ArtifactBrokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "PowerUserPB-${AWS::StackName}-artifact-broker"
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "PowerUserPB-${AWS::StackName}-artifact-broker"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ArtifactBrokerLogGroup.Arn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub "${ArtifactBucket.Arn}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ArtifactBucket.Arn
+
+  # No Function URL and no resource policy: only the artifact role invokes it.
+  ArtifactBrokerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-artifact-broker"
+      Description: Checks a job's GitHub OIDC token and presigns its artifact's S3 URL.
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt ArtifactBrokerRole.Arn
+      Timeout: 10
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref ArtifactBrokerLogGroup
+      Environment:
+        Variables:
+          GITHUB_ORG_ID: !Ref GitHubOrgId
+          STACK_NAME: !Ref AWS::StackName
+          BUCKET: !Ref ArtifactBucket
+      Code:
+        ZipFile: |
+          //@inline functions/broker.js
+
+  # The one role a job can reach (CODING_STANDARDS.md, IAM): through STS, from
+  # any repo of the org, and it may only invoke the broker, which checks the
+  # rest (private repo, run, attempt). It is attached to no runner.
+  ArtifactRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "PowerUserPB-${AWS::StackName}-artifact"
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # Both of GitHub's subject formats: repo:<org>/<repo>:... and, for a
+          # repo on the immutable subject, repo:<org>@<org id>/<repo>@<id>:...
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub:
+                  - !Sub "repo:${GitHubOrg}/*"
+                  - !Sub "repo:${GitHubOrg}@${GitHubOrgId}/*"
+      Policies:
+        - PolicyName: !Sub "PowerUserPB-${AWS::StackName}-artifact"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt ArtifactBrokerFunction.Arn
+
 Outputs:
   SetupUrl:
     Description: Open in a browser to create the GitHub App (refuses everything once done).
@@ -972,3 +1125,12 @@ Outputs:
     Value: !Ref RunnerTaskDefinition
   Arm64TaskDefinitionArn:
     Value: !Ref Arm64RunnerTaskDefinition
+  ArtifactRoleArn:
+    Description: The role a job assumes (AssumeRoleWithWebIdentity) to invoke the artifact broker.
+    Value: !GetAtt ArtifactRole.Arn
+  ArtifactBrokerFunctionName:
+    Description: The artifact broker, which a job invokes for a presigned URL.
+    Value: !Ref ArtifactBrokerFunction
+  ArtifactBucketName:
+    Description: The artifact store's bucket, reachable only through the stack's VPC.
+    Value: !Ref ArtifactBucket
