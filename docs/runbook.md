@@ -448,7 +448,8 @@ $AWS logs tail /ecs/ci-runner-runner --since 10m --format short   # its stream i
 
 The URL works for 15 minutes from inside the VPC, and anyone who can
 describe the task sees it in its overrides. For a file that must stay
-secret, run the README's download recipe in a job of the repo instead.
+secret, fetch it with `zeroae/actions/download-artifact` in a job of the repo
+instead.
 
 **The broker's log**, `/aws/lambda/ci-runner-artifact-broker`, has one JSON
 line per request; its format, and the refusal codes, are under "The artifact
