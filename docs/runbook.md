@@ -413,6 +413,82 @@ make runners     # the stack's instances that are not terminated
 make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": [...], "removed": [...]}
 ```
 
+## Find an artifact
+
+The artifact store (see "The artifact store" in [stack.md](stack.md)) keeps
+each file at `<repository_id>/<run_id>/<run_attempt>/<name>` in the bucket
+`ArtifactBucketName`, for 7 days. The repo id, not its name, so look it up
+first; the run id is the number in the run's URL:
+
+```bash
+BUCKET=$($AWS cloudformation describe-stacks --stack-name ci-runner \
+  --query "Stacks[0].Outputs[?OutputKey=='ArtifactBucketName'].OutputValue" --output text)
+REPO_ID=$(gh api repos/zeroae/<repo> --jq .id)
+$AWS s3 ls "s3://$BUCKET/$REPO_ID/<run id>/" --recursive    # every attempt's files, with sizes
+```
+
+Listing and deleting work from anywhere. Reading or writing an object does
+not: the bucket policy refuses `s3:GetObject` and `s3:PutObject` from outside
+the stack's VPC, the owner's CLI included (`403`, an explicit deny). To read
+one, presign a GET with your own credentials and fetch it from a runner,
+which is inside the VPC. A task run by hand (see "Run a task by hand", with
+the same `out` and `NET`) needs no runner registration for it:
+
+```bash
+URL=$($AWS s3 presign "s3://$BUCKET/$REPO_ID/<run id>/<attempt>/<name>" --expires-in 900)
+$AWS ecs run-task --cluster ci-runner --task-definition "$(out TaskDefinitionArn)" \
+  --capacity-provider-strategy capacityProvider=FARGATE_SPOT,weight=1 --network-configuration "$NET" \
+  --overrides "$(jq -nc --arg url "$URL" '{containerOverrides: [{name: "runner",
+    command: ["bash", "-c", "curl -sSf \"$URL\" | sha256sum; curl -sSf \"$URL\" | head -c 2000 | od -c | head -40"],
+    environment: [{name: "URL", value: $url}]}]}')" \
+  --tags key=ci-runner:stack,value=ci-runner \
+  --query 'tasks[0].taskArn' --output text
+$AWS logs tail /ecs/ci-runner-runner --since 10m --format short   # its stream is runner/runner/<task id>
+```
+
+The URL lasts 15 minutes and stays in the task's override and its log, so
+don't use it for a file that must stay secret; for those, run the README's
+download recipe in a job of the repo instead.
+
+**The broker's log**, `/aws/lambda/ci-runner-artifact-broker`, has one JSON
+line per request. A grant is `{"grant": "upload", ..., "name", "size"}` or
+`{"grant": "download", ..., "name", "attempt"}`, where `attempt` is the
+attempt the file came from and `run_attempt` the caller's. A refusal is
+`{"refused": "<code>", ..., "why": "<message>"}`; the codes are in the table
+in [stack.md](stack.md). Each line carries `repository_id`, `repository`,
+`run_id` and `run_attempt` once the token verifies (a `bad_token` line may
+lack them):
+
+```bash
+$AWS logs tail /aws/lambda/ci-runner-artifact-broker --since 1h
+$AWS logs filter-log-events --log-group-name /aws/lambda/ci-runner-artifact-broker \
+  --start-time $(( ($(date +%s) - 86400) * 1000 )) \
+  --filter-pattern '"<run id>"' --query 'events[].message' --output text   # the run's lines, last 24 h
+```
+
+- `not_found` on a download: no attempt up to the caller's saved that name.
+  Look for the upload's `grant` line, or its refusal, in the same run; a
+  name saved in a later attempt is never visible to an earlier one, and
+  files expire after 7 days.
+- `exists` on an upload: this attempt already saved the name, from another
+  job (a matrix needs a name each) or the same job run twice.
+- `bad_token` with "audience": the job asked for its token with an audience
+  other than `<stack>-artifacts`. `wrong_org` or `public_repo`: the repo is
+  not a private repo of the org.
+
+**Removing the bucket.** It has `DeletionPolicy: Retain`, so deleting the
+stack (or the bucket's resource) leaves it, with whatever it holds. Emptying
+it needs only list and delete, so it works from outside the VPC:
+
+```bash
+$AWS s3 rm "s3://$BUCKET" --recursive
+$AWS s3api delete-bucket --bucket "$BUCKET"
+```
+
+The bucket isn't versioned, so that empties it. A stack created again with
+the same name and account would try to create the same bucket name and fail
+while the old one remains.
+
 ## Re-register the App
 
 The setup URL refuses everything once the secret holds a key. Re-registering

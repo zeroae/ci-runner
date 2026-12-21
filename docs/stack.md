@@ -713,7 +713,7 @@ a merge commit: a rebase would re-resolve every one of those conflicts.
 ## The artifact store
 
 A job of a private org repo, on a CI runner, saves a file to the stack's
-artifact store
+artifact store, and a later job of the same run fetches it
 ([ADR-0005](adr/0005-artifacts-go-through-a-role-a-job-can-reach.md)); the
 README has the recipe. Nothing of ours is reachable from the internet for it:
 the only public step is AWS STS.
@@ -767,19 +767,28 @@ The outputs `ArtifactRoleArn`, `ArtifactBrokerFunctionName` and
   PUT that expires in 15 minutes, signed over `Content-Length` (fixed to
   `size`) and `If-None-Match: *`, the two `headers` the caller sends with
   it. S3's conditional write refuses a PUT to an existing key with `412`.
+- A download `{op: "download", token, name}` returns `{url, key, attempt,
+  expires_at}`: a presigned GET that expires in 15 minutes, for
+  `<repository_id>/<run_id>/<attempt>/<name>`, where `attempt` is the highest
+  attempt at or below the token's `run_attempt` that holds the name. So a
+  re-run ("Re-run failed jobs") gets what an earlier attempt's passing jobs
+  saved, a re-run that saved its own copy gets that copy, and no attempt
+  sees a later attempt's. The broker lists the bucket once per attempt, from
+  the caller's own down to 1, and stops at the first that holds the name.
 - A refusal returns `{error, message}` and no URL:
 
   | `error` | When |
   |---|---|
-  | `bad_request` | `op` is not `upload` |
+  | `bad_request` | `op` is neither `upload` nor `download` |
   | `bad_token` | not an RS256 JWT, a key GitHub doesn't publish, a bad signature, an issuer other than `https://token.actions.githubusercontent.com`, an audience other than `<stack>-artifacts` (`sts.amazonaws.com` included), expired or not yet valid past a 60 s skew, or no numeric `repository_id`, `run_id` and `run_attempt` |
   | `wrong_org` | `repository_owner_id` is not `GitHubOrgId` |
   | `public_repo` | `repository_visibility` is not `private` |
   | `bad_name` | not 1 to 128 characters of `[A-Za-z0-9._-]`, or starts with `.` |
-  | `too_large` | `size` missing, not a whole number of bytes, or over 5 GiB (the single-PUT limit; there is no multipart) |
-  | `exists` | the run attempt already holds that name |
+  | `too_large` | upload only: `size` missing, not a whole number of bytes, or over 5 GiB (the single-PUT limit; there is no multipart) |
+  | `exists` | upload only: the run attempt already holds that name |
+  | `not_found` | download only: no attempt from 1 to the caller's own holds that name |
 
-The checks run in that order. Checked live on 2026-12-21 from a private
+The checks run in that order; a download skips `too_large` and `exists`. Checked live on 2026-12-21 from a private
 scratch repo, on an EC2 Spot and a Fargate Spot runner: the README recipe
 saved its file, a second upload of the name got `exists`, of two URLs signed
 for one name before either upload the second PUT got `412`, and a URL used
@@ -790,8 +799,9 @@ fetches them once more, then is refused. The existence check lists the
 bucket with the key as prefix rather than heading the object: a
 `HeadObject` needs `s3:GetObject`, which the bucket policy refuses outside the
 VPC, and the broker runs outside it. The broker logs each grant as `{"grant":
-"upload", repository_id, repository, run_id, run_attempt, name, size}` and
-each refusal as `{"refused": <code>, ..., "why": <message>}`, in
+"upload", repository_id, repository, run_id, run_attempt, name, size}` or
+`{"grant": "download", ..., name, attempt}` (`attempt` is the one chosen,
+`run_attempt` the caller's), and each refusal as `{"refused": <code>, ..., "why": <message>}`, in
 `/aws/lambda/${stack}-artifact-broker`.
 
 The presigning uses `@aws-sdk/s3-request-presigner`, which the `nodejs22.x`
