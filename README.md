@@ -183,9 +183,9 @@ jobs:
           NAME: dist.zip
         run: |
           set -euo pipefail
-          # A GitHub OIDC token for an audience. Each is assigned on its own line,
-          # so a failure stops the step there: set -e can't see one inside "$(...)"
-          # passed as an argument, or behind export.
+          # A GitHub OIDC token for an audience. Each command substitution that can
+          # fail is assigned on its own line, so a failure stops the step there:
+          # set -e can't see one inside "$(...)" passed as an argument, or behind export.
           token() { curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$1" | jq -er .value; }
           # 1-2. Trade a token for sts.amazonaws.com for the artifact role (needs no AWS credentials).
@@ -201,7 +201,8 @@ jobs:
           zip -qr "$NAME" dist
           # 3-4. Ask the broker for a presigned PUT, with a token for its own audience.
           broker_token=$(token ci-runner-artifacts)
-          jq -n --arg token "$broker_token" --arg name "$NAME" --argjson size "$(stat -c %s "$NAME")" \
+          size=$(stat -c %s "$NAME")
+          jq -n --arg token "$broker_token" --arg name "$NAME" --argjson size "$size" \
             '{op: "upload", token: $token, name: $name, size: $size}' > "$RUNNER_TEMP/req.json"
           aws lambda invoke --function-name "$ARTIFACT_BROKER" --payload "fileb://$RUNNER_TEMP/req.json" "$RUNNER_TEMP/res.json" >/dev/null
           jq -e .url "$RUNNER_TEMP/res.json" >/dev/null || { cat "$RUNNER_TEMP/res.json"; exit 1; }

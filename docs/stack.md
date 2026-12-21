@@ -826,8 +826,9 @@ line per request. A grant is `{"grant": "upload", repository_id, repository,
 run_id, run_attempt, name, size}` or `{"grant": "download", ..., name,
 attempt}` (`attempt` is the one chosen, `run_attempt` the caller's). A
 refusal is `{"refused": <code>, ..., "why": <message>}`. A `bad_request`
-line, and a `bad_token` line refused before the claims are checked, carry no
-`repository_id`, `repository`, `run_id` or `run_attempt`.
+line, and any refusal before the org check (all but the missing-ids
+`bad_token`), carry no `repository_id`, `repository`, `run_id` or
+`run_attempt`.
 
 The presigning uses `@aws-sdk/s3-request-presigner`, which the `nodejs22.x`
 runtime ships (3.1105.0 in `public.ecr.aws/lambda/nodejs:22` of 2026-12-18,

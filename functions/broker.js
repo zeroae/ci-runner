@@ -29,7 +29,8 @@ function createHandler({ fetch, s3, now, env, log }) {
     return keys.get(kid);
   }
 
-  // Logs its own refusals: those past the claims' checks name the job.
+  // Logs its own refusals. Those before the org check, but for the missing
+  // ids' bad_token, carry no job fields: the claims aren't trusted yet.
   async function verify(token) {
     const parts = typeof token === 'string' ? token.split('.') : [];
     let head, claims;
@@ -38,36 +39,36 @@ function createHandler({ fetch, s3, now, env, log }) {
       head = JSON.parse(Buffer.from(parts[0], 'base64url'));
       claims = JSON.parse(Buffer.from(parts[1], 'base64url'));
     } catch {}
-    const badToken = (message, job) => ({ refusal: refuse(job, 'bad_token', message) });
-    if (parts.length !== 3 || !head || !claims) return badToken('the token is not a JWT');
-    if (head.alg !== 'RS256') return badToken('the token is not signed with RS256');
+    const refused = (job, error, message) => ({ refusal: refuse(job, error, message) });
+    if (parts.length !== 3 || !head || !claims) return refused({}, 'bad_token', 'the token is not a JWT');
+    if (head.alg !== 'RS256') return refused({}, 'bad_token', 'the token is not signed with RS256');
     const jwk = await keyFor(head.kid);
-    if (!jwk) return badToken('the token\'s key is not one of GitHub\'s');
+    if (!jwk) return refused({}, 'bad_token', 'the token\'s key is not one of GitHub\'s');
     const signed = crypto.verify('RSA-SHA256', Buffer.from(`${parts[0]}.${parts[1]}`),
       crypto.createPublicKey({ key: jwk, format: 'jwk' }), Buffer.from(parts[2], 'base64url'));
-    if (!signed) return badToken('the token\'s signature does not verify');
+    if (!signed) return refused({}, 'bad_token', 'the token\'s signature does not verify');
     const seconds = now() / 1000;
-    if (claims.iss !== ISSUER) return badToken(`the token's issuer is not ${ISSUER}`);
+    if (claims.iss !== ISSUER) return refused({}, 'bad_token', `the token's issuer is not ${ISSUER}`);
     // Not sts.amazonaws.com: the token the job gave STS can't be replayed here.
-    if (claims.aud !== audience) return badToken(`the token's audience is not ${audience}`);
-    if (!(claims.exp + SKEW_SECONDS > seconds)) return badToken('the token has expired');
-    if (claims.nbf > seconds + SKEW_SECONDS) return badToken('the token is not valid yet');
+    if (claims.aud !== audience) return refused({}, 'bad_token', `the token's audience is not ${audience}`);
+    if (!(claims.exp + SKEW_SECONDS > seconds)) return refused({}, 'bad_token', 'the token has expired');
+    if (claims.nbf > seconds + SKEW_SECONDS) return refused({}, 'bad_token', 'the token is not valid yet');
     const job = { repository_id: claims.repository_id, repository: claims.repository, run_id: claims.run_id, run_attempt: claims.run_attempt };
     if (String(claims.repository_owner_id) !== env.GITHUB_ORG_ID) {
-      return { refusal: refuse(job, 'wrong_org', 'the token is not from a repo of this org') };
+      return refused(job, 'wrong_org', 'the token is not from a repo of this org');
     }
     if (claims.repository_visibility !== 'private') {
-      return { refusal: refuse(job, 'public_repo', 'only private repos may use the artifact store') };
+      return refused(job, 'public_repo', 'only private repos may use the artifact store');
     }
     // The key is built from these, so each must be a plain number.
     if (![claims.repository_id, claims.run_id, claims.run_attempt].every((id) => /^\d+$/.test(id))) {
-      return badToken('the token lacks the repo, run and attempt ids', job);
+      return refused(job, 'bad_token', 'the token lacks the repo, run and attempt ids');
     }
     return { job };
   }
 
-  // Logs the refusal with the job it names, and returns what the caller sees.
-  function refuse(job = {}, error, message, extra = {}) {
+  // Logged so the owner can see which job was turned away; the caller gets only the code and why.
+  function refuse(job, error, message, extra = {}) {
     log(JSON.stringify({ refused: error, ...job, ...extra, why: message }));
     return { error, message };
   }
