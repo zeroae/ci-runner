@@ -815,10 +815,11 @@ The stack name must be lowercase and at most 36 characters. The bucket name
   print its payload.
 
 Checked live on 2026-12-21 from a private scratch repo, on an EC2 Spot and a
-Fargate Spot runner: the README recipe saved its file, a second upload of the
-name got `exists`, of two URLs signed for one name before either upload the
-second PUT got `412`, and a URL used from outside the VPC got `403` (an
-explicit deny in the bucket policy).
+Fargate Spot runner: the README's earlier hand-copied recipe (since replaced
+by `zeroae/actions`) saved its file, a second upload of the name got
+`exists`, of two URLs signed for one name before either upload the second
+PUT got `412`, and a URL used from outside the VPC got `403` (an explicit
+deny in the bucket policy).
 
 Checked live again on 2026-12-21 through `zeroae/actions` `@v1`, on EC2 Spot:
 a directory and a single file were uploaded and downloaded intact, a second
