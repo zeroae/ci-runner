@@ -1,6 +1,6 @@
 # Artifacts go through a role a job can reach
 
-Status: Proposed
+Status: Accepted
 
 When GitHub stops accepting artifact uploads ("Artifact storage quota has been hit"), a job that passes files to a later job fails, even on our own runners, because GitHub still stores the artifacts. The stack keeps a run's files itself instead, in the **artifact store**, without opening anything an outsider could call to run up our AWS bill.
 
