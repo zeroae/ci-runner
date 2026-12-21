@@ -417,8 +417,8 @@ make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": 
 
 The artifact store (see "The artifact store" in [stack.md](stack.md)) keeps
 each file at `<repository_id>/<run_id>/<run_attempt>/<name>` in the bucket
-`ArtifactBucketName`, for 7 days. The first part is the repo's id, not its name, so look it up
-first; the run id is the number in the run's URL:
+`ArtifactBucketName`, for 7 days. The first part is the repo's id, not its
+name, so look it up first; the run id is the number in the run's URL:
 
 ```bash
 BUCKET=$($AWS cloudformation describe-stacks --stack-name ci-runner \
