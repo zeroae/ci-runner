@@ -66,6 +66,9 @@ jobs:
             if (arn !== meta.TaskARN || process.env.EXECUTION_ARN !== arn) throw Error('execution task changed');
             fs.writeFileSync('/mnt/services/shared/javascript', arn);
             console.log('JavaScript executed in ' + arn);
+      - name: Hold both jobs
+        if: endsWith(github.ref_name, '-mixed')
+        run: sleep 75
       - name: Keep both jobs running across lease renewals
         if: endsWith(github.ref_name, '-handoff') || endsWith(github.ref_name, '-short')
         env:

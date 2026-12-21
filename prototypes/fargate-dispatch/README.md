@@ -57,3 +57,18 @@ Use Git, Docker, zip, AWS CLI, GitHub CLI, Node.js, Python and jq. Follow the re
 4. Run `./queue.sh mixed` for a classic job alongside two service jobs. Each nginx sidecar must serve the task ID written by shell and JavaScript steps. The mainline job also checks Redis. Use `./queue.sh success` for the service matrix alone.
 5. Run `./queue.sh cancel` and cancel the workflow during the sleep. Check the actual step conclusion. Run `./queue.sh long` for a 930-second step. Compare the dispatcher's handoff time in the ApiLog output with the job logs in Logs.
 6. Wait for tasks to finish. Remove the saved branches and run `./destroy.sh` to delete the webhook, leftover registrations, job stacks, parent stack, task definition revisions and deployment artifacts.
+
+## Check the mixed run
+
+Set `RUN_ID` to the mixed workflow run ID. This prints the number of seconds all three test steps ran together and fails on a missing job, a failed job or zero overlap. The step timestamps exclude the time the runner spent waiting for assignment and starting containers.
+
+```bash
+gh api "repos/$CANARY_REPO/actions/runs/$RUN_ID/jobs" | jq -e '
+[.jobs[] | select(.conclusion == "success") | .steps[]
+ | select(.name == "Hold both jobs" or .name == "Verify the standard single-container runner")] as $steps
+| if ($steps | length) != 3 then error("expected three successful jobs") else
+    ($steps | map(.completed_at | fromdateiso8601) | min) -
+    ($steps | map(.started_at | fromdateiso8601) | max)
+  end
+| if . > 0 then . else error("jobs did not overlap") end'
+```
