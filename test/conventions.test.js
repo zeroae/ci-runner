@@ -56,7 +56,7 @@ const OPTIONAL_ENV = new Set(['IDLE_SECONDS']);
 
 test('every env var a function reads is set on that function in the template', () => {
   const fns = resources.filter((r) => r.type === 'AWS::Lambda::Function');
-  assert.equal(fns.length, 5);
+  assert.equal(fns.length, 6);
   for (const fn of fns) {
     const file = fn.body.match(/\/\/@inline (\S+)/)[1];
     const set = new Set([...(fn.body.split(/Variables:\n/)[1] || '').matchAll(/^ {10}([A-Z0-9_]+):/gm)].map((m) => m[1]));

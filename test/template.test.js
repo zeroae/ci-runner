@@ -194,3 +194,88 @@ test('the webhook touches no instance and no task, and knows no cluster', () => 
   assert.deepEqual(statements(resource('WebhookRole')).filter((s) => /ec2:|ecs:/.test(s)), []);
   assert.doesNotMatch(resource('WebhookFunction'), /CLUSTER:/);
 });
+
+// The artifact store (#65, ADR-0005).
+test('the artifact role trusts only org repos\' tokens for STS, through whichever provider', () => {
+  const r = resource('ArtifactRole');
+  assert.match(r, /RoleName: !Sub "PowerUserPB-\$\{AWS::StackName\}-artifact"\n/);
+  assert.match(r, /MaxSessionDuration: 3600\n/);
+  const trust = r.split('AssumeRolePolicyDocument:')[1].split(/\n {6}\w/)[0];
+  assert.equal((trust.match(/- Effect: /g) || []).length, 1, 'one trust statement');
+  assert.match(trust, /- Effect: Allow\n/);
+  assert.match(trust, /Federated: !If \[CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn\]\n/);
+  assert.match(trust, /Action: sts:AssumeRoleWithWebIdentity\n/);
+  assert.match(trust, /StringEquals:\n\s+token\.actions\.githubusercontent\.com:aud: sts\.amazonaws\.com\n/);
+  // Both of GitHub's subject formats: by name, and by name and id.
+  assert.match(trust, /StringLike:\n\s+token\.actions\.githubusercontent\.com:sub:\n\s+- !Sub "repo:\$\{GitHubOrg\}\/\*"\n\s+- !Sub "repo:\$\{GitHubOrg\}@\$\{GitHubOrgId\}\/\*"\n?$/);
+});
+
+test('the artifact role may only invoke the broker', () => {
+  const st = statements(resource('ArtifactRole').split('PolicyDocument:')[2]);
+  assert.deepEqual(st, ['Allow\n                Action: lambda:InvokeFunction\n                Resource: !GetAtt ArtifactBrokerFunction.Arn\n']);
+});
+
+test('the org id is a parameter beside the org, and the broker knows it, the stack and the bucket', () => {
+  assert.match(template, /^ {2}GitHubOrg:\n {4}Type: String\n {4}Default: zeroae\n {2}GitHubOrgId:\n {4}Type: String\n {4}Default: "11018406"\n/m);
+  const fn = resource('ArtifactBrokerFunction');
+  assert.match(fn, /FunctionName: !Sub "\$\{AWS::StackName\}-artifact-broker"\n/);
+  assert.match(fn, /\n {10}GITHUB_ORG_ID: !Ref GitHubOrgId\n/);
+  assert.match(fn, /\n {10}STACK_NAME: !Ref AWS::StackName\n/);
+  assert.match(fn, /\n {10}BUCKET: !Ref ArtifactBucket\n/);
+  assert.doesNotMatch(template, /ArtifactBrokerFunction[\s\S]*AWS::Lambda::Url|TargetFunctionArn: !Ref ArtifactBrokerFunction/, 'no Function URL');
+  assert.doesNotMatch(template, /FunctionName: !Ref ArtifactBrokerFunction/, 'no resource policy: only the artifact role invokes it');
+});
+
+test('the broker\'s role may put, get and list in the artifact bucket, and nothing else but its log', () => {
+  const st = statements(resource('ArtifactBrokerRole').split('PolicyDocument:')[2]);
+  assert.deepEqual(st, [
+    'Allow\n                Action: [logs:CreateLogStream, logs:PutLogEvents]\n                Resource: !GetAtt ArtifactBrokerLogGroup.Arn',
+    'Allow\n                Action: [s3:PutObject, s3:GetObject]\n                Resource: !Sub "${ArtifactBucket.Arn}/*"',
+    'Allow\n                Action: s3:ListBucket\n                Resource: !GetAtt ArtifactBucket.Arn\n',
+  ]);
+});
+
+test('the artifact bucket is private, encrypted, kept on a stack delete, and forgets objects after 7 days', () => {
+  const b = resource('ArtifactBucket');
+  assert.match(b, /^ {4}Type: AWS::S3::Bucket\n {4}DeletionPolicy: Retain\n {4}UpdateReplacePolicy: Retain\n/);
+  assert.match(b, /BucketName: !Sub "\$\{AWS::StackName\}-artifacts-\$\{AWS::AccountId\}"\n/);
+  assert.match(b, /SSEAlgorithm: AES256\n/);
+  assert.match(b, /BlockPublicAcls: true\n\s+BlockPublicPolicy: true\n\s+IgnorePublicAcls: true\n\s+RestrictPublicBuckets: true\n/);
+  assert.match(b, /ObjectOwnership: BucketOwnerEnforced\n/);
+  assert.match(b, /Rules:\n\s+- Id: expire-after-7-days\n\s+Status: Enabled\n\s+ExpirationInDays: 7\n/);
+});
+
+test('the bucket refuses object reads and writes that don\'t come through the stack\'s S3 endpoint', () => {
+  const p = resource('ArtifactBucketPolicy');
+  assert.match(p, /Bucket: !Ref ArtifactBucket\n/);
+  const st = p.split(/\n {10}- Effect: /).slice(1);
+  assert.equal(st.length, 1);
+  assert.equal(st[0], [
+    'Deny',
+    '            Principal: "*"',
+    '            Action: [s3:GetObject, s3:PutObject]',
+    '            Resource: !Sub "${ArtifactBucket.Arn}/*"',
+    '            Condition:',
+    '              StringNotEquals:',
+    '                aws:SourceVpce: !Ref S3GatewayEndpoint',
+    '',
+  ].join('\n'));
+});
+
+test('the S3 gateway endpoint is on the stack\'s route table, with the default full-access policy', () => {
+  const e = resource('S3GatewayEndpoint');
+  assert.match(e, /^ {4}Type: AWS::EC2::VPCEndpoint\n/);
+  assert.match(e, /VpcEndpointType: Gateway\n/);
+  assert.match(e, /ServiceName: !Sub "com\.amazonaws\.\$\{AWS::Region\}\.s3"\n/);
+  assert.match(e, /VpcId: !Ref Vpc\n/);
+  assert.match(e, /RouteTableIds: \[!Ref RouteTable\]\n/);
+  // A narrower policy would break ECR layer pulls and jobs' own S3 use.
+  assert.doesNotMatch(e, /PolicyDocument/);
+});
+
+test('the outputs name the artifact role, the broker and the bucket', () => {
+  const outputs = template.split(/^Outputs:$/m)[1];
+  assert.match(outputs, /\n {2}ArtifactRoleArn:\n[^]*?Value: !GetAtt ArtifactRole\.Arn\n/);
+  assert.match(outputs, /\n {2}ArtifactBrokerFunctionName:\n[^]*?Value: !Ref ArtifactBrokerFunction\n/);
+  assert.match(outputs, /\n {2}ArtifactBucketName:\n[^]*?Value: !Ref ArtifactBucket\n/);
+});
