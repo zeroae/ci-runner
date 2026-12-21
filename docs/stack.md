@@ -715,7 +715,8 @@ a merge commit: a rebase would re-resolve every one of those conflicts.
 A job of a private org repo, on a CI runner, saves a file to the stack's
 artifact store, and a later job of the same run fetches it
 ([ADR-0005](adr/0005-artifacts-go-through-a-role-a-job-can-reach.md)); the
-README has the recipe. Nothing of ours is reachable from the internet for it:
+README shows the `zeroae/actions` upload and download actions that use it.
+Nothing of ours is reachable from the internet for it:
 the only public step is AWS STS.
 
 1. The job requests a GitHub OIDC token for `sts.amazonaws.com` and trades
@@ -758,8 +759,14 @@ The template's resources:
 - **`GitHubOrgId`**, a parameter beside `GitHubOrg`: the org's numeric id
   (`gh api orgs/<org> --jq .id`).
 
-The outputs `ArtifactRoleArn`, `ArtifactBrokerFunctionName` and
-`ArtifactBucketName` are what the recipe names.
+The outputs `ArtifactRoleArn` and `ArtifactBrokerFunctionName` are the
+`role-arn` and `function-name` inputs of the
+[`zeroae/actions`](https://github.com/zeroae/actions) upload and download
+actions, which default to the live `ci-runner` stack's values. Renaming the
+stack, the role or the function breaks every workflow that uses the actions
+with their defaults, until a new release of the actions changes them.
+`ArtifactBucketName` is for finding an artifact (the runbook's "Find an
+artifact").
 
 The stack name must be lowercase and at most 36 characters. The bucket name
 `${stack}-artifacts-<account id>` must be lowercase and caps it at 40 (S3's
@@ -804,14 +811,19 @@ The stack name must be lowercase and at most 36 characters. The bucket name
 
   The checks run in that order; a download skips `too_large` and `exists`.
 - A failure to fetch GitHub's keys is a Lambda function error
-  (`FunctionError` on the invoke), not `{error, message}`; the recipe prints
-  its payload.
+  (`FunctionError` on the invoke), not `{error, message}`; a caller should
+  print its payload.
 
 Checked live on 2026-12-21 from a private scratch repo, on an EC2 Spot and a
 Fargate Spot runner: the README recipe saved its file, a second upload of the
 name got `exists`, of two URLs signed for one name before either upload the
 second PUT got `412`, and a URL used from outside the VPC got `403` (an
 explicit deny in the bucket policy).
+
+Checked live again on 2026-12-21 through `zeroae/actions` `@v1`, on EC2 Spot:
+a directory and a single file were uploaded and downloaded intact, a second
+upload of a name was refused with `exists`, and after "Re-run failed jobs" the
+re-run download job (attempt 2) fetched both artifacts from attempt 1.
 
 GitHub's keys (`https://token.actions.githubusercontent.com/.well-known/jwks`)
 are fetched once per Lambda instance and kept; a token naming a `kid` not
