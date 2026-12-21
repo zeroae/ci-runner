@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Keep all dispatcher secrets off the shared workspace and out of step environments.
+# Only the listener task receives the provisioning and registration secrets.
 umask 077
 printf '%s' "$DISPATCH_KEY" > /tmp/dispatch-key
 unset DISPATCH_KEY
 token=$REGISTRATION_TOKEN
 unset REGISTRATION_TOKEN
-cp /opt/ci-probe/Runner.Worker.dll /home/runner/bin/Runner.Worker.dll
+cp /opt/ci-probe/Runner.Listener.dll /home/runner/bin/Runner.Listener.dll
 ./config.sh --unattended --url "https://github.com/$CANARY_REPO" --token "$token" \
   --name "$RUNNER_LABEL" --labels "$RUNNER_LABEL" --work _work --disableupdate
 unset token

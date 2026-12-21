@@ -30,7 +30,8 @@ function createHandler({ env, readSecret, run, describe, stop, cfn, blueprint, l
     }
     if (p.op === 'start') {
       if (!p.services?.length || p.services.length > 5 ||
-          !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]+)?$/.test(p.publicKey) ||
+          !p.certificate?.startsWith('-----BEGIN CERTIFICATE-----') ||
+          !/^10\.\d+\.\d+\.\d+$/.test(p.listener) ||
           !/^[a-f0-9-]{36}$/.test(p.nonce)) return {statusCode: 422, body:'Invalid job request'};
       const template = jobTemplate(await blueprint(env.BLUEPRINT), p, env.RUNNER_LABEL + '-job');
       const stack = env.RUNNER_LABEL + '-job-' + p.nonce;
@@ -61,7 +62,9 @@ function createHandler({ env, readSecret, run, describe, stop, cfn, blueprint, l
     const {task:arn} = await launch(definition, env.JOB_GROUP, nonce, {});
     const task = (await describe({cluster:env.CLUSTER, tasks:[arn]})).tasks?.[0];
     const ip = task?.containers.find(c=>c.name === 'executor')?.networkInterfaces?.[0]?.privateIpv4Address;
-    return {statusCode:200, body:JSON.stringify({arn, ip, stopped:task?.stoppedReason})};
+    const secret = stack.Outputs.find(o => o.OutputKey === 'Bootstrap').OutputValue;
+    const proof = crypto.createHash('sha256').update(await readSecret(secret)).digest('hex');
+    return {statusCode:200, body:JSON.stringify({arn, ip, proof, stopped:task?.stoppedReason})};
   };
 }
 exports.createHandler = createHandler;
@@ -82,6 +85,9 @@ exports.handler = async event => {
       updateService: p => ecs.send(new ECS.UpdateServiceCommand(p)),
       list: p => ecs.send(new ECS.ListTasksCommand(p)),
       readSecret: async id => {
+        if (id !== process.env.GITHUB_KEY && id !== process.env.HOOK_KEY) {
+          return (await sm.send(new SM.GetSecretValueCommand({SecretId:id}))).SecretString;
+        }
         if (!keys.has(id)) keys.set(id, (await sm.send(new SM.GetSecretValueCommand({SecretId:id}))).SecretString);
         return keys.get(id);
       },

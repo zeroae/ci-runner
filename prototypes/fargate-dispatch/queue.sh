@@ -2,10 +2,10 @@
 # Queue only the specified disposable canary fixture from a fresh orphan branch.
 set -euo pipefail
 : "${CANARY_REPO:?}" "${STACK:?}"
-mode=${1:?provide success or cancel}
+mode=${1:?provide success, long or cancel}
 case $mode in
   success) flavors='[stable, mainline]' ;;
-  cancel) flavors='[mainline]' ;;
+  long|cancel) flavors='[mainline]' ;;
   *) exit 2 ;;
 esac
 branch="${STACK}-$(date -u +%Y%m%d%H%M%S)-$mode"

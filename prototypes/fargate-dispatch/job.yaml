@@ -7,12 +7,6 @@
       Cpu: '1024'
       Memory: '2048'
       ExecutionRoleArn: !GetAtt ExecutionRole.Arn
-      Volumes:
-        - Name: work
-          EFSVolumeConfiguration:
-            FilesystemId: !Ref Workspace
-            TransitEncryption: ENABLED
-            AuthorizationConfig: {AccessPointId: !Ref AccessPoint}
       ContainerDefinitions:
         - Name: executor
           Image: !Ref Image
@@ -20,10 +14,10 @@
           EntryPoint: [/bin/bash, -ec]
           Command: [INLINE_EXECUTOR]
           Environment:
+            - {Name: ACTIONS_RUNNER_CONTAINER_HOOKS, Value: /opt/ci-probe/hook.js}
+            - {Name: RUNNER_LABEL, Value: !Ref 'AWS::StackName'}
             - {Name: ARTIFACT_URL, Value: !Ref ArtifactUrl}
             - {Name: ARTIFACT_SHA, Value: !Ref ArtifactSha}
-          MountPoints:
-            - {SourceVolume: work, ContainerPath: /__w}
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: exec}

@@ -1,0 +1,75 @@
+diff --git a/src/Runner.Listener/JobDispatcher.cs b/src/Runner.Listener/JobDispatcher.cs
+index dcc8966..122e686 100644
+--- a/src/Runner.Listener/JobDispatcher.cs
++++ b/src/Runner.Listener/JobDispatcher.cs
+@@ -8,6 +8,9 @@ using System.Text.RegularExpressions;
+ using System.Threading;
+ using System.Threading.Tasks;
+ using GitHub.DistributedTask.Pipelines;
++using GitHub.DistributedTask.Pipelines.ContextData;
++using GitHub.DistributedTask.Pipelines.ObjectTemplating;
++using GitHub.DistributedTask.ObjectTemplating;
+ using GitHub.DistributedTask.WebApi;
+ using GitHub.Runner.Common;
+ using GitHub.Runner.Common.Util;
+@@ -46,7 +49,39 @@ namespace GitHub.Runner.Listener
+         IConfigurationStore _configurationStore;
+
+         RunnerSettings _runnerSettings;
+-        private static readonly string _workerProcessName = $"Runner.Worker{IOUtil.ExeExtension}";
++        // The bootstrapper needs the public service layout before ECS can start the worker.
++        // Only the worker consumes the normal job channel. Keep workflow data out of the task definition.
++        private static string ServiceLayout(AgentJobRequestMessage message)
++        {
++            var values = new DictionaryContextData();
++            foreach (var pair in message.ContextData)
++            {
++                values[pair.Key] = pair.Value;
++            }
++
++            var evaluator = new PipelineTemplateEvaluator(
++                new EmptyTraceWriter(), PipelineTemplateSchemaFactory.GetSchema(), message.FileTable);
++            var services = evaluator.EvaluateJobServiceContainers(message.JobServiceContainers, values, null);
++            if (services == null || evaluator.EvaluateJobContainer(message.JobContainer, values, null) != null)
++            {
++                throw new NotSupportedException("The prototype takes host jobs with services.");
++            }
++
++            var enabled = services.Select(pair => pair.Value).Where(service => service != null).ToList();
++            if (enabled.Any(service => service.Credentials != null || service.Environment?.Count > 0 ||
++                !string.IsNullOrEmpty(service.Options) || !string.IsNullOrEmpty(service.Command) ||
++                !string.IsNullOrEmpty(service.Entrypoint)))
++            {
++                throw new NotSupportedException("Only public service images, ports and named volumes are supported.");
++            }
++
++            return JsonUtility.ToString(enabled.Select(service => new
++            {
++                image = service.Image,
++                ports = service.Ports ?? new List<string>(),
++                volumes = service.Volumes ?? new List<string>(),
++            }));
++        }
+
+         // this is not thread-safe
+         private readonly Queue<Guid> _jobDispatchedQueue = new();
+@@ -473,12 +508,15 @@ namespace GitHub.Runner.Listener
+                                 // Start the child process.
+                                 HostContext.WritePerfCounter("StartingWorkerProcess");
+                                 var assemblyDirectory = HostContext.GetDirectory(WellKnownDirectory.Bin);
+-                                string workerFileName = Path.Combine(assemblyDirectory, _workerProcessName);
++                                var bootstrap = new Dictionary<string, string>
++                                {
++                                    ["SERVICE_LAYOUT"] = ServiceLayout(message),
++                                };
+                                 workerProcessTask = processInvoker.ExecuteAsync(
+                                     workingDirectory: assemblyDirectory,
+-                                    fileName: workerFileName,
+-                                    arguments: "spawnclient " + pipeHandleOut + " " + pipeHandleIn,
+-                                    environment: null,
++                                    fileName: "/usr/bin/python3",
++                                    arguments: "/opt/ci-probe/dispatch.py " + pipeHandleOut + " " + pipeHandleIn,
++                                    environment: bootstrap,
+                                     requireExitCodeZero: false,
+                                     outputEncoding: null,
+                                     killProcessOnCancel: true,

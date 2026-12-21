@@ -10,41 +10,16 @@ Parameters:
   ArtifactSha: {Type: String}
 Resources:
   Cluster: {Type: 'AWS::ECS::Cluster'}
-  ListenerGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties: {GroupDescription: Outbound listener, VpcId: !Ref Vpc}
   JobGroup:
     Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Private step transport from listener
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - {IpProtocol: tcp, FromPort: 2222, ToPort: 2222, SourceSecurityGroupId: !Ref ListenerGroup}
-  StorageGroup:
+    Properties: {GroupDescription: Outbound worker, VpcId: !Ref Vpc}
+  ListenerGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Private workspace mount
+      GroupDescription: TLS worker connection from job tasks
       VpcId: !Ref Vpc
       SecurityGroupIngress:
-        - {IpProtocol: tcp, FromPort: 2049, ToPort: 2049, SourceSecurityGroupId: !Ref ListenerGroup}
-        - {IpProtocol: tcp, FromPort: 2049, ToPort: 2049, SourceSecurityGroupId: !Ref JobGroup}
-  Workspace:
-    Type: AWS::EFS::FileSystem
-    Properties: {Encrypted: true, BackupPolicy: {Status: DISABLED}}
-  WorkspaceMount:
-    Type: AWS::EFS::MountTarget
-    Properties:
-      FileSystemId: !Ref Workspace
-      SubnetId: !Ref Subnet
-      SecurityGroups: [!Ref StorageGroup]
-  AccessPoint:
-    Type: AWS::EFS::AccessPoint
-    Properties:
-      FileSystemId: !Ref Workspace
-      PosixUser: {Uid: '1001', Gid: '1001'}
-      RootDirectory:
-        Path: /work
-        CreationInfo: {OwnerUid: '1001', OwnerGid: '1001', Permissions: '0755'}
+        - {IpProtocol: tcp, FromPort: 9443, ToPort: 9443, SourceSecurityGroupId: !Ref JobGroup}
   Registration: {Type: 'AWS::SecretsManager::Secret'}
   HookKey:
     Type: AWS::SecretsManager::Secret
@@ -82,6 +57,9 @@ Resources:
               - {Effect: Allow, Action: ['ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchCheckLayerAvailability'], Resource: !Ref RepositoryArn}
               - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt Logs.Arn}
               - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref Registration, !Ref HookKey]}
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
   Listener:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -91,12 +69,6 @@ Resources:
       Cpu: '1024'
       Memory: '2048'
       ExecutionRoleArn: !GetAtt ExecutionRole.Arn
-      Volumes:
-        - Name: work
-          EFSVolumeConfiguration:
-            FilesystemId: !Ref Workspace
-            TransitEncryption: ENABLED
-            AuthorizationConfig: {AccessPointId: !Ref AccessPoint}
       ContainerDefinitions:
         - Name: listener
           Image: !Ref Image
@@ -106,21 +78,18 @@ Resources:
           Environment:
             - {Name: CANARY_REPO, Value: !Ref CanaryRepo}
             - {Name: RUNNER_LABEL, Value: !Ref 'AWS::StackName'}
-            - {Name: CI_RUNNER_EXECUTION_IMAGE, Value: !Ref Image}
-            - {Name: ACTIONS_RUNNER_CONTAINER_HOOKS, Value: /opt/ci-probe/hook.js}
+            - {Name: GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT, Value: '300'}
             - {Name: DISPATCH_URL, Value: !GetAtt Api.ApiEndpoint}
             - {Name: ARTIFACT_URL, Value: !Ref ArtifactUrl}
             - {Name: ARTIFACT_SHA, Value: !Ref ArtifactSha}
           Secrets:
             - {Name: REGISTRATION_TOKEN, ValueFrom: !Ref Registration}
             - {Name: DISPATCH_KEY, ValueFrom: !Ref HookKey}
-          MountPoints: [{SourceVolume: work, ContainerPath: /home/runner/_work}]
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: listener}
   ListenerService:
     Type: AWS::ECS::Service
-    DependsOn: WorkspaceMount
     Properties:
       Cluster: !Ref Cluster
       DesiredCount: 0
@@ -148,6 +117,14 @@ INLINE_DEFINITIONS
             Statement:
               - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref GithubKey, !Ref HookKey]}
               - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt ApiLog.Arn}
+              - Effect: Allow
+                Action: [secretsmanager:CreateSecret, secretsmanager:TagResource, secretsmanager:DescribeSecret, secretsmanager:DeleteSecret]
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
+                Condition: {StringEquals: {'aws:CalledViaLast': cloudformation.amazonaws.com}}
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
+              - {Effect: Allow, Action: 'secretsmanager:GetRandomPassword', Resource: '*'}
               - {Effect: Allow, Action: 'iam:PassRole', Resource: !GetAtt ExecutionRole.Arn, Condition: {StringEquals: {'iam:PassedToService': ecs-tasks.amazonaws.com}}}
               - {Effect: Allow, Action: 'ecs:UpdateService', Resource: !Ref ListenerService}
               - Effect: Allow
