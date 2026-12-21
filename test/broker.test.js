@@ -62,7 +62,12 @@ function fakeFetch(keys = [github]) {
 function fakeS3(existing = []) {
   const s3 = {
     presigned: [],
-    exists: async (key) => existing.includes(key),
+    asked: [],
+    exists: async (key) => { s3.asked.push(key); return existing.includes(key); },
+    presignGet: async ({ key, expiresIn }) => {
+      s3.presigned.push({ key, expiresIn, get: true });
+      return `https://${env.BUCKET}.s3.us-east-1.amazonaws.com/${key}?X-Amz-Expires=${expiresIn}&X-Amz-SignedHeaders=host`;
+    },
     presignPut: async ({ key, headers, expiresIn }) => {
       s3.presigned.push({ key, headers, expiresIn });
       return `https://${env.BUCKET}.s3.us-east-1.amazonaws.com/${key}?X-Amz-Expires=${expiresIn}`
@@ -218,7 +223,7 @@ test('an upload of a name the run attempt already holds is refused before signin
   assert.equal((await handler(upload({ token: sign(claims({ run_attempt: '3' })) }))).key, '777/42/3/dist.zip');
 });
 
-test('a request for any op but upload is a bad request', async () => {
+test('a request with no op, or one the broker lacks, is a bad request', async () => {
   const { handler } = broker();
   for (const op of [undefined, 'delete', 'list']) await refused(handler, upload({ op }), 'bad_request', /op/);
   await refused(handler, undefined, 'bad_request', /op/);
@@ -228,4 +233,62 @@ test('a first token whose key GitHub doesn\'t publish fetches the keys only once
   const { handler, fetch } = broker();
   await refused(handler, upload({ token: sign(claims(), { key: keyPair('unknown') }) }), 'bad_token', /key/);
   assert.deepEqual(fetch.calls, [JWKS_URL]);
+});
+
+const download = (over = {}) => ({ op: 'download', token: sign(claims()), name: 'dist.zip', ...over });
+
+test('a download of a name the caller\'s own attempt holds gets a presigned GET for that attempt', async () => {
+  const { handler, s3, logs } = broker({ s3: fakeS3(['777/42/1/dist.zip', '777/42/2/dist.zip']) });
+  const out = await handler(download());
+  assert.deepEqual(out, {
+    url: 'https://ci-runner-artifacts-123456789012.s3.us-east-1.amazonaws.com/777/42/2/dist.zip?X-Amz-Expires=900&X-Amz-SignedHeaders=host',
+    key: '777/42/2/dist.zip',
+    attempt: 2,
+    expires_at: '2026-12-20T12:15:00.000Z',
+  });
+  assert.deepEqual(s3.presigned, [{ key: '777/42/2/dist.zip', expiresIn: 900, get: true }]);
+  assert.deepEqual(logs, [{ grant: 'download', repository_id: '777', repository: 'zeroae/app', run_id: '42', run_attempt: '2', name: 'dist.zip', attempt: 2 }]);
+});
+
+test('a re-run whose own attempt lacks the name gets the newest earlier attempt that holds it', async () => {
+  const { handler, logs } = broker({ s3: fakeS3(['777/42/1/dist.zip', '777/42/2/dist.zip']) });
+  const out = await handler(download({ token: sign(claims({ run_attempt: '4' })) }));
+  assert.equal(out.key, '777/42/2/dist.zip');
+  assert.equal(out.attempt, 2);
+  assert.match(out.url, /\/777\/42\/2\/dist\.zip\?/);
+  assert.equal(logs[0].attempt, 2);
+  assert.equal(logs[0].run_attempt, '4');
+});
+
+test('a download never gets a later attempt than the caller\'s own', async () => {
+  const { handler, s3 } = broker({ s3: fakeS3(['777/42/1/dist.zip', '777/42/3/dist.zip']) });
+  assert.equal((await handler(download())).key, '777/42/1/dist.zip');
+  assert.ok(!s3.asked.includes('777/42/3/dist.zip'));
+});
+
+test('a name no attempt up to the caller\'s own holds is refused as not found, and logged', async () => {
+  // Only a later attempt, another run, another repo or another name hold it.
+  const { handler, s3, logs } = broker({ s3: fakeS3(['777/42/3/dist.zip', '777/43/1/dist.zip', '778/42/1/dist.zip', '777/42/1/other.zip']) });
+  await refused(handler, download(), 'not_found', /no artifact named dist\.zip in attempts 1 to 2 of this run/);
+  assert.deepEqual(s3.presigned, []);
+  assert.deepEqual(logs, [{ refused: 'not_found', repository_id: '777', repository: 'zeroae/app', run_id: '42', run_attempt: '2', name: 'dist.zip', why: logs[0].why }]);
+});
+
+test('a download goes through the same token, org, visibility and name gates as an upload', async () => {
+  const { handler, s3 } = broker({ s3: fakeS3(['777/42/2/dist.zip', '777/42/2/.hidden']) });
+  await refused(handler, download({ token: sign(claims(), { key: stranger }) }), 'bad_token', /signature/);
+  await refused(handler, download({ token: sign(claims({ aud: 'sts.amazonaws.com' })) }), 'bad_token', /audience/);
+  await refused(handler, download({ token: sign(claims({ exp: NOW / 1000 - 61 })) }), 'bad_token', /expired/);
+  await refused(handler, download({ token: sign(claims({ run_attempt: '../2' })) }), 'bad_token', /repo, run and attempt/);
+  await refused(handler, download({ token: sign(claims({ repository_owner_id: '999' })) }), 'wrong_org', /org/);
+  await refused(handler, download({ token: sign(claims({ repository_visibility: 'public' })) }), 'public_repo', /private/);
+  for (const name of ['../x', 'a/b', '.hidden', '', undefined]) await refused(handler, download({ name }), 'bad_name', /128 characters/);
+  assert.deepEqual(s3.presigned, []);
+});
+
+test('any op but upload and download is a bad request, one the object\'s prototype has included', async () => {
+  const { handler } = broker();
+  for (const op of ['toString', 'constructor', '__proto__', 'Download']) {
+    await refused(handler, download({ op }), 'bad_request', /"upload" or "download"/);
+  }
 });

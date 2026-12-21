@@ -1,8 +1,9 @@
 'use strict';
 // broker: the artifact broker. A job of a private org repo invokes it (through
 // the artifact role) with its own GitHub OIDC token, and gets back a presigned
-// S3 URL for its run attempt's artifact. Inlined into the template by
-// scripts/build-template.js; keep it one dependency-free CommonJS file.
+// S3 URL: a PUT for its run attempt's artifact, or a GET for one its run
+// saved. Inlined into the template by scripts/build-template.js; keep it one
+// dependency-free CommonJS file.
 const crypto = require('node:crypto');
 
 const ISSUER = 'https://token.actions.githubusercontent.com';
@@ -85,14 +86,30 @@ function createHandler({ fetch, s3, now, env, log }) {
     return { url, headers, key, expires_at: new Date(now() + URL_SECONDS * 1000).toISOString() };
   }
 
+  // The newest attempt, up to the caller's own, that holds the name: a re-run
+  // finds what an earlier attempt's jobs saved, and never a later attempt's.
+  async function download(req, job) {
+    const { name } = req;
+    for (let attempt = Number(job.run_attempt); attempt >= 1; attempt--) {
+      const key = `${job.repository_id}/${job.run_id}/${attempt}/${name}`;
+      if (!(await s3.exists(key))) continue;
+      const url = await s3.presignGet({ key, expiresIn: URL_SECONDS });
+      log(JSON.stringify({ grant: 'download', ...job, name, attempt }));
+      return { url, key, attempt, expires_at: new Date(now() + URL_SECONDS * 1000).toISOString() };
+    }
+    return refuse(refusal('not_found', `no artifact named ${name} in attempts 1 to ${job.run_attempt} of this run`, job), { name });
+  }
+
+  const ops = { upload, download };
+
   return async (req) => {
-    if (!req || req.op !== 'upload') return refuse(refusal('bad_request', 'op must be "upload"'), { op: req && req.op });
+    if (!req || !Object.hasOwn(ops, req.op)) return refuse(refusal('bad_request', 'op must be "upload" or "download"'), { op: req && req.op });
     const v = await verify(req.token);
     if (v.refusal) return refuse(v);
     if (typeof req.name !== 'string' || !NAME.test(req.name)) {
       return refuse(refusal('bad_name', 'a name is 1 to 128 characters of [A-Za-z0-9._-], not starting with "."', v.job), { name: req.name });
     }
-    return upload(req, v.job);
+    return ops[req.op](req, v.job);
   };
 }
 
@@ -117,6 +134,7 @@ module.exports.handler = async (event) => {
         presignPut: ({ key, headers, expiresIn }) => getSignedUrl(client,
           new S3.PutObjectCommand({ Bucket, Key: key, ContentLength: Number(headers['Content-Length']), IfNoneMatch: headers['If-None-Match'] }),
           { expiresIn, signableHeaders: new Set(Object.keys(headers).map((h) => h.toLowerCase())) }),
+        presignGet: ({ key, expiresIn }) => getSignedUrl(client, new S3.GetObjectCommand({ Bucket, Key: key }), { expiresIn }),
       },
       fetch: globalThis.fetch,
       now: Date.now,
