@@ -44,10 +44,12 @@ On 2026-12-22 UTC a single isolated deployment served one mixed workflow on Linu
 
 - **Cancellation.** A separate service job reached a 300-second sleep. GitHub marked the step cancelled 14 seconds after the request. Container cleanup succeeded and no runner registrations remained.
 - **Capacity and retries.** During an earlier run, the launcher deferred all three jobs at the shared eight-vCPU budget. SQS delivered them again a minute later and the launcher started all three. Delayed checks for completed jobs dropped those messages without another launch.
-- **Cleanup.** The launcher recorded one task launch per queued job across all 11 deliveries. EventBridge triggered deletion of all eight service job stacks before teardown. The dead-letter queue was empty.
+- **Cleanup.** The launcher recorded one task launch per queued job across the initial 11 deliveries. EventBridge triggered deletion of all eight service job stacks before teardown. The dead-letter queue was empty.
 - **Test correction.** Earlier service probes failed an assertion that expected a JSON boolean in the runner file. The canary now normalizes the field name and value and still requires the ephemeral flag to be true.
 
-The previous prototype at `637bac8` used a separate dispatcher with the same listener handoff. It passed a 930-second step followed by checks on the original task and both services. A cancellation requested during handoff reached the task when it reconnected, before any workflow step ran. These two cases have not been repeated with the shared launcher.
+In a separate run of `./queue.sh long` at `e0e1613`, the shared launcher returned in 17.34 seconds, before the executor started. The five-minute SQS check saw the job in progress and returned in 257 ms. ECS still showed the original task at 907 seconds into the step. GitHub recorded exactly 930 seconds from 04:51:35 to 05:07:05 UTC on 2026-12-22. The job then verified the saved task ID, read both files through nginx and received Redis PONG. All three containers exited with code zero.
+
+Only the previous prototype at `637bac8` tested cancellation during handoff. The cancellation reached the task when it reconnected, before any workflow step ran.
 
 ## Limits
 
