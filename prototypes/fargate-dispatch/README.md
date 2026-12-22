@@ -34,11 +34,21 @@ Replace `ci-runner-dispatch-example` with the service stack name. The service re
 
 ## Live evidence
 
-On 2026-12-21 one GitHub workflow ran three jobs concurrently for 71 seconds. The existing classic Fargate deployment ran one job, which verified its single runner container. Two service jobs ran in local ARM64 containers using the patched listener and stock worker. Each had its own network namespace and named volume. Both nginx instances served the correct matrix value on port 80 from files written by shell and JavaScript steps. Only the mainline job requested Redis and it received PONG. The local harness supplied the container network and volumes and omitted the ECS metadata checks.
+On 2026-12-22 UTC the existing classic deployment and an isolated service stack served the same private repository. The mixed workflow passed on Linux x64 Fargate. The three test steps overlapped for 63 seconds.
 
-A cancellation after startup reached the stock worker about a second after the request. GitHub marked the sleep step cancelled and cleanup succeeded. A second request during the gap reached the listener as it reconnected. GitHub marked that job cancelled, reported container initialization as failed and skipped the workflow's shell steps.
+| Job | Verified in the running task |
+| --- | --- |
+| Classic | The standard runner was the only application container. No service hook or bootstrap was present. |
+| Stable nginx | Shell and JavaScript steps wrote the task ID to a shared volume. nginx served both files over loopback on port 80. |
+| Mainline nginx and Redis | A separate task used the same port and volume name. Both files contained its own task ID. Redis returned PONG. |
 
-The prior AWS experiment at `1624baf` proved the per-job stack and sidecars, including a 930-second step. That revision still used a patched worker and repeated Lambda invocations coordinated by Step Functions. The current handoff still needs an end-to-end run on AWS.
+Across the mixed workflow and three additional probes, five service jobs produced five dispatcher invocations and five Fargate tasks. Each invocation took 16.6–18.8 seconds and ended before the corresponding task started its steps. ECS confirmed that only the executor received the bootstrap and no task had a task role.
+
+- **Duration.** A single step slept for 930 seconds. Afterward it verified the original task ID, read both files through nginx and pinged Redis. The job succeeded without a second Lambda invocation.
+- **Cancellation while running.** GitHub marked the 300-second sleep step cancelled 13 seconds after the request. Container cleanup succeeded.
+- **Cancellation during handoff.** GitHub showed the runner offline when cancellation was requested. The task reconnected 47 seconds later and the job ended as cancelled during setup. No workflow step ran. This one observation does not guarantee cancellation before the first step.
+
+EventBridge triggered cleanup for all five stopped tasks. No ephemeral runner registration remained before teardown. The earlier local ARM64 test used a container network namespace for each service job and measured 71 seconds of overlap with the classic Fargate job.
 
 ## Limits
 
