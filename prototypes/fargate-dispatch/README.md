@@ -28,11 +28,43 @@ Replace `ci-runner-dispatch-example` with the disposable stack name on **both** 
 
 1. The webhook Function URL receives a signed repository delivery. The standard webhook checks the signature, private organization ownership, shape and unique job label. The canary adapter checks the repository and stack label. It supplies the configured installation ID because repository webhooks lack the App delivery's installation field. The webhook returns 202 for a matching queued job only after SQS accepts it.
 2. SQS invokes the launcher with one message at a time per invocation. It reads the job through the existing App, checks for a live runner and available vCPUs, then requests one ephemeral JIT configuration in the existing runner group.
-3. Classic jobs start the ordinary runner task with that JIT configuration. Service jobs run the patched listener in the launcher with the same kind of configuration. It acquires the actual RunService assignment, evaluates the layout and closes its connection.
-4. For a service job the launcher creates a disposable CloudFormation stack containing the task definition and an empty secret. It writes the compressed assignment and ephemeral configuration to Secrets Manager, then launches a single task using the common tags, sizing and network settings. Only the executor receives the bootstrap.
-5. The executor reconnects the listener, deletes the assignment file and starts the stock worker through the native dispatcher. It handles cancellation and renews the lease locally. Steps and services share loopback and named volumes. On task stop, EventBridge invokes the launcher to delete that job stack. The standard delayed queue check still runs for both paths.
+3. Classic jobs start the ordinary runner task with that JIT configuration. Service jobs run the patched listener in the launcher. It acquires the RunService assignment and starts the native job dispatcher. The dispatcher renews the job immediately, then every minute. Only after the first renewal does it write the assignment, evaluated service layout and a readiness marker in Lambda's temporary directory. It never starts a worker in Lambda.
+4. The launcher creates a disposable CloudFormation stack for the task definition and an empty secret. It writes the compressed assignment and ephemeral configuration to Secrets Manager. Before calling ECS it checks that the listener is still active and GitHub still assigns this job to the expected runner. Only the executor receives the bootstrap. If the listener receives a cancellation before release, it reports the cancellation to GitHub itself.
+5. When ECS accepts the task, the launcher signals the listener to release its broker session. The job renewal loop continues independently. The task opens a fresh broker session, removes the assignment file, renews the job and starts the stock worker. The worker and services share loopback and named volumes.
+6. The launcher reads the GitHub job every three seconds. A started step on the matching runner confirms takeover because the dispatcher requires a successful renewal before starting the worker. Lambda then stops its renewal loop and exits. Cancellation and lease renewal for the rest of the job belong to the task. EventBridge routes task stops to the launcher for cleanup. Both job paths still get the ordinary delayed SQS check.
 
 ## Live evidence
+
+### Keeping the assignment alive during startup
+
+On 2026-12-22 UTC the 12-minute delay passed on the first attempt. Lambda renewed the job 13 times, including the initial renewal. The first lock would have expired before the task started. The launcher took 775.5 seconds of the 900 seconds configured for this probe.
+
+| UTC | Observation |
+| --- | --- |
+| 15:55:10 | The first renewal granted a lock through 16:05:10. |
+| 16:07:10 | The last renewal in Lambda extended the lock through 16:17:10. |
+| 16:07:26 | ECS accepted the task. |
+| 16:07:55 | The executor renewed the job. |
+| 16:07:59 | The launcher observed a started step and exited. |
+| 16:08:02 | The job passed, including both reads through nginx and the Redis check. |
+
+After the cancellation fix, the six-minute delay also passed on the first attempt. The executor renewed the job 398 seconds after assignment and completed the same checks. Lambda ran for 406.9 seconds under the default 450-second timeout.
+
+While the launcher held one job for 12 minutes, a second workflow ran a classic job alongside two service jobs. All three passed with 47 seconds of overlap between the test steps. The two service launcher invocations each took about 52 seconds and finished while the workers were running.
+
+### Running past the Lambda timeout
+
+The shared launcher returned after 48.6 seconds. Its five-minute SQS check found the job in progress and returned in 513 ms. At 908 seconds into the long step, ECS still showed the original executor and both sidecars running. GitHub recorded exactly 930 seconds for the step. The task ID still matched, nginx served both files and Redis returned PONG. All three containers exited with code zero.
+
+### Cancellation
+
+| Request timing | Result |
+| --- | --- |
+| Before launch | The first probe left GitHub waiting five minutes and SQS holding a failed record. After the listener started reporting explicit cancellations, GitHub finalized the repeat probe in one second with zero steps. The launcher dropped the completed job without launching a task or requesting a retry. |
+| While ECS reported `PROVISIONING` | The executor reconnected and GitHub cancelled setup 26 seconds after the request. No workflow step ran. |
+| After takeover | The running sleep step stopped within 14 seconds and container cleanup succeeded. |
+
+### Earlier runs without renewal in Lambda
 
 On 2026-12-22 UTC a single isolated deployment served one mixed workflow on Linux x64 Fargate. GitHub recorded three HTTP 202 responses in 80–160 ms. All three jobs passed and their test steps overlapped for 65 seconds.
 
@@ -49,7 +81,7 @@ On 2026-12-22 UTC a single isolated deployment served one mixed workflow on Linu
 
 In a separate run of `./queue.sh long` at `e0e1613`, the shared launcher returned in 17.34 seconds, before the executor started. The five-minute SQS check saw the job in progress and returned in 257 ms. ECS still showed the original task at 907 seconds into the step. GitHub recorded exactly 930 seconds from 04:51:35 to 05:07:05 UTC on 2026-12-22. The job then verified the saved task ID, read both files through nginx and received Redis PONG. All three containers exited with code zero.
 
-### Delayed startup and recovery
+### Baseline without renewal during startup
 
 In a separate canary on 2026-12-22 UTC, the launcher held the first assignment for 360 seconds before creating the job stack and calling ECS. During that interval GitHub showed the job in progress and the runner offline. The job reached setup 401 seconds after assignment. GitHub cancelled setup within one second, before any workflow step ran. Nobody requested cancellation. GitHub marked the attempt cancelled and sent no second queued event for it.
 
@@ -82,14 +114,12 @@ dotnet test Test/Test.csproj -m:1 -c Release -p:Version=2.338.2 -p:PackageRuntim
   --filter FullyQualifiedName~ExpiredInitialRunServiceLease
 ```
 
-The previous prototype at `637bac8` tested an explicit cancellation during handoff. The cancellation reached the task when it reconnected, before any workflow step ran.
-
 ## Limits
 
 - Both functions use one deployment archive containing the patched listener. The launcher uses 1,536 MiB and defaults to a 450-second timeout for both job types. Its eight-vCPU budget is a soft limit because concurrent launches can observe the same free capacity.
 - Use only a trusted private Linux x64 canary. Only the launcher reads the base stack’s GitHub App secret. As in a classic runner, the job container has its own ephemeral runner configuration. It has no task IAM role. The compressed, base64-encoded bootstrap must fit in 65,536 bytes. Only use public service settings as they appear in the task definition.
 - The prototype supports host jobs, tagged public ECR images, distinct same-number TCP mappings and named volumes. It omits container actions, private registry credentials, service environment variables, command overrides, Docker options, port remapping and DNS aliases.
-- No listener renews the assignment between acquisition and task startup. The task must reconnect before the initial lease expires. Cancellation during this interval can race with initialization. A successful launch does not guarantee a job result. Queue retries cover jobs still queued. A failed handoff after GitHub marks the assignment in progress can still strand a job. The canary has a 30-minute job limit and a 32-minute executor timeout.
+- The launcher stays billed through startup. It stops waiting for takeover when fewer than 20 seconds of Lambda time remain. An abrupt launcher failure or an unconfirmed handoff can still strand a job. A failed launch cannot be recovered just by retrying an SQS message if GitHub has already assigned the job. The status check before launch and the ECS call are separate operations, so cancellation can race with launch. The canary has a 30-minute job limit and a 32-minute executor timeout.
 - The listener is pinned to actions/runner v2.338.2. NuGet reports high-severity advisories for dependencies including System.Text.Json and Microsoft.Bcl.Cryptography. The proof build treats NU1903 as a warning.
 
 ## Reproduce in an isolated stack
@@ -101,8 +131,9 @@ Use Git, Docker, zip, AWS CLI, GitHub CLI, Node.js, Python and jq. Follow the re
 3. Run `./attach.sh` to create the signed repository hook. Save the branch printed by each queue command.
 4. Run `./queue.sh mixed` for a classic job alongside two service jobs. Each nginx sidecar must serve the task ID written by shell and JavaScript steps. The mainline job also checks Redis. Use `./queue.sh success` for the service matrix alone.
 5. Run `./queue.sh cancel` and cancel the workflow during the sleep. Check the actual step conclusion. Run `./queue.sh long` for a 930-second step. Compare enqueue events in `ApiLog`, launches in `LauncherLog` and job output in `Logs`.
-6. Run `./queue.sh lease` to delay the first attempt by six minutes. For twelve minutes, set `LEASE_PROBE_SECONDS=720` when running `./deploy.sh` in step 2. That setting also raises the isolated launcher's timeout to 900 seconds and the queue visibility timeout to 5,400 seconds. Check the assignment deadline in `LauncherLog`, the first renewal in `Logs` and the job conclusion in GitHub. If the attempt ends without running workflow steps, use `gh run rerun "$RUN_ID" -R "$CANARY_REPO"` to exercise the same workflow without the delay. Compare job IDs, runners and steps across attempts before removing the branch.
-7. Wait for tasks to finish. Remove the saved branches and run `./destroy.sh` to delete the webhook, leftover registrations, job stacks, parent stack, task definition revisions and deployment artifacts.
+6. Run `./queue.sh lease` to delay the first attempt by six minutes. For twelve minutes, set `LEASE_PROBE_SECONDS=720` when running `./deploy.sh` in step 2. That setting also raises the isolated launcher's timeout to 900 seconds and the queue visibility timeout to 5,400 seconds. Check successive `Launcher renewed through` deadlines in `LauncherLog`, the executor renewal in `Logs`, the `Handoff: worker started` entry and the job conclusion in GitHub. If the attempt ends without running workflow steps, use `gh run rerun "$RUN_ID" -R "$CANARY_REPO"` to exercise the same workflow without the delay. Compare job IDs, runners and steps across attempts before removing the branch.
+7. To test earlier cancellations, cancel a fresh `lease` run during the launch delay and a `short` run while its ECS task is provisioning. Check the GitHub steps and ECS task counts for each run.
+8. Wait for tasks to finish. Remove the saved branches and run `./destroy.sh` to delete the webhook, leftover registrations, job stacks, parent stack, task definition revisions and deployment artifacts.
 
 ## Check the mixed run
 

@@ -6,7 +6,7 @@ const {writeFileSync} = require('node:fs');
 const {gunzipSync} = require('node:zlib');
 const {receiver} = require('./api');
 const {jobTemplate} = require('./job-stack');
-const {serviceRunner, stoppedStack} = require('./index');
+const {serviceRunner, stoppedStack, confirmTakeover} = require('./index');
 
 const {createHandler: classic} = require('../../functions/webhook');
 
@@ -86,12 +86,14 @@ test('invalid signatures, wrong shapes and stale job labels do not reach SQS', a
 test('one ephemeral runner hands off once without putting its bootstrap in the task definition', async () => {
   let dir;
   const handle = serviceRunner({
+    remaining:() => 90000,
     register:async (root,jit) => {
       dir = root;
       assert.equal(jit,'test-jit');
       writeFileSync(root+'/services','[{"image":"public.ecr.aws/nginx/nginx:stable","ports":["80:80"],"volumes":[]}]');
       writeFileSync(root+'/job','private assignment');
       for (const name of ['.runner','.credentials','.credentials_rsaparams']) writeFileSync(root+'/'+name,'test');
+      return {active:() => true,release:() => {},close:async () => {}};
     },
     launch:async (layout,payload) => {
       const bootstrap = JSON.parse(gunzipSync(Buffer.from(payload,'base64')));
@@ -105,35 +107,114 @@ test('one ephemeral runner hands off once without putting its bootstrap in the t
       return 'task';
     },
   });
-  assert.equal(await handle({}, [], 'test-jit'),'task');
+  assert.equal(await handle(request('1-service'), [], 'test-jit', async () => started),'task');
   assert.equal(require('node:fs').existsSync(dir),false);
 });
 
-for (const probeSeconds of [360, 720]) {
-  test(`only the first lease probe attempt waits ${probeSeconds}s before launch`, async () => {
-    await checkLeaseProbe(probeSeconds);
-  });
+function request(key) {
+  return {tags:[
+    {key:'ci-runner:labels',value:'self-hosted ci-services ci-job-123-'+key+'-0'},
+    {key:'ci-runner:runner-id',value:'77'},
+  ]};
 }
+const assigned = {status:'in_progress',runner_id:77};
+const started = {...assigned,steps:[{name:'Set up job',started_at:'2026-12-22T00:00:00Z'}]};
 
-async function checkLeaseProbe(probeSeconds) {
-  const events = [];
-  const handle = serviceRunner({
-    probeSeconds,
+function fakeService(events, {lease, ...options} = {}) {
+  return serviceRunner({
+    remaining:() => 900000,
     register:async root => {
       events.push('assigned');
       writeFileSync(root+'/services','[]');
       writeFileSync(root+'/job','{}');
+      writeFileSync(root+'/renewed','deadline');
       for (const name of ['.runner','.credentials','.credentials_rsaparams']) writeFileSync(root+'/'+name,'test');
+      return {
+        active:() => true,
+        closed:new Promise(() => {}),
+        release:() => events.push('release'),
+        close:async () => events.push('close'),
+        ...lease,
+      };
     },
     delay:async ms => events.push(ms),
-    launch:async () => events.push('launch'),
+    launch:async (layout,payload,req,env,guard) => {
+      await guard();
+      events.push('launch');
+      return 'task';
+    },
+    ...options,
   });
-  for (const key of ['1-lease','2-lease','1-service']) {
-    await handle({tags:[{key:'ci-runner:labels',value:'self-hosted ci-services ci-job-123-'+key+'-0'}]}, [], 'test-jit');
-    assert.deepEqual(events.splice(0), key === '1-lease'
-      ? ['assigned',probeSeconds * 1000,'launch'] : ['assigned','launch']);
-  }
 }
+
+for (const probeSeconds of [360, 720]) {
+  test(`only the first lease probe attempt waits ${probeSeconds}s before launch`, async () => {
+    for (const key of ['1-lease','2-lease','1-service']) {
+      const events = [];
+      const handle = fakeService(events, {probeSeconds});
+      await handle(request(key), [], 'test-jit', async () => events.includes('launch') ? started : assigned);
+      const waits = key === '1-lease' ? Array(probeSeconds / 60).fill(60000) : [];
+      assert.deepEqual(events, ['assigned',...waits,'launch','release','close']);
+    }
+  });
+}
+
+test('a lost, completed or reassigned job cannot launch a late task', async () => {
+  for (const job of [null, {...assigned,status:'completed'}, {...assigned,runner_id:78}]) {
+    const events = [];
+    await assert.rejects(fakeService(events)(request('1-service'), [], 'jit', async () => job), /no longer assigned/);
+    assert.deepEqual(events,['assigned','close']);
+  }
+});
+
+test('listener exit interrupts the launch delay even if GitHub still shows the job assigned', async () => {
+  const events = [];
+  const handle = fakeService(events, {
+    lease:{active:() => false,closed:Promise.resolve()},
+    delay:() => new Promise(() => {}),
+  });
+  await assert.rejects(handle(request('1-lease'), [], 'jit', async () => assigned), /no longer assigned/);
+  assert.deepEqual(events,['assigned','close']);
+});
+
+test('insufficient time for handoff stops the launch before ECS', async () => {
+  const events = [];
+  const handle = fakeService(events, {remaining:() => 29000});
+  await assert.rejects(handle(request('1-service'), [], 'jit', async () => assigned), /Insufficient time/);
+  assert.deepEqual(events,['assigned','close']);
+});
+
+test('keep renewing across session release until the matching executor starts setup', async () => {
+  const events = [];
+  const lease = {active:() => true,release:() => events.push('release')};
+  const jobs = [{...assigned,steps:[{started_at:null}]},started];
+  assert.equal(await confirmTakeover(lease,async () => jobs.shift(),77,() => 40000,
+    async ms => events.push(ms)), 'worker started');
+  assert.deepEqual(events,['release',3000]);
+  assert.equal(await confirmTakeover(lease,async () => started,78,() => 40000),'assignment changed');
+  assert.equal(await confirmTakeover(lease,async () => ({...assigned,status:'completed'}),77,() => 40000),
+    'completed without steps');
+  assert.equal(await confirmTakeover(lease,async () => assigned,77,() => 10000),'takeover unconfirmed');
+});
+
+test('a transient GitHub error preserves the lease while the worker starts', async () => {
+  const events = [];
+  const lease = {active:() => true,release:() => events.push('release')};
+  const result = await confirmTakeover(lease,async () => {
+    if (events.length === 1) throw Error('GitHub unavailable');
+    return started;
+  },77,() => 60000,async ms => events.push(ms));
+  assert.deepEqual(events,['release',5000]);
+  assert.equal(result,'worker started');
+});
+
+test('running out of time after launch still returns the live task and closes the lease', async () => {
+  const events = [];
+  const handle = fakeService(events,{remaining:() => events.includes('launch') ? 15000 : 90000});
+  const result = await handle(request('1-service'), [], 'jit', async () => assigned);
+  assert.equal(result,'task');
+  assert.deepEqual(events,['assigned','launch','release','close']);
+});
 
 test('only a stopped worker in this cluster can trigger cleanup of its own job stack', async () => {
   const env = {CLUSTER_ARN:'test-cluster', STACK_NAME:'probe'};

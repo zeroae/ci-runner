@@ -149,7 +149,7 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
 
   // One Fargate task. The image's entrypoint (ci-runner-idle-exit, named by
   // the task definition) runs the command and gives it the idle exit.
-  async function launchTask(m, name, runnerId, jitConfig) {
+  async function launchTask(m, name, runnerId, jitConfig, readJob) {
     const { vcpus, arch } = shapeOf(m);
     const azs = env.SUBNET_AZ_IDS.split(',');
     // Inside a task nproc can report the host's CPUs, not the task's, so
@@ -176,7 +176,7 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     // Both paths share budgets, networking, tags and the same JIT registration.
     // Only the classic runner receives the JIT config in its task command.
     const r = wantsServices(m)
-      ? await runServiceTask(request, environment, jitConfig)
+      ? await runServiceTask(request, environment, jitConfig, readJob)
       : await ecs.runTask({
         ...request,
         taskDefinition: arch === 'arm64' ? env.ARM64_TASK_DEFINITION : env.TASK_DEFINITION,
@@ -343,11 +343,15 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
 
     try {
       const launch = PROVIDER[m.label] ? launchTask : launchInstance;
-      const machine = await launch(m, name, r.runner.id, r.encoded_jit_config);
+      const machine = await launch(m, name, r.runner.id, r.encoded_jit_config, read);
       log(JSON.stringify({ ...job, launched: machine, runner: name, label: m.label, ...shapeOf(m), ...(swapped.length && { swapped }) }));
     } catch (e) {
       // Unregister now rather than leave it to the sweeper; the retry mints anew.
       await gh('DELETE', `/orgs/${org}/actions/runners/${r.runner.id}`, token).catch(() => {});
+      // A cancellation during service provisioning may already be final on GitHub.
+      if (wantsServices(m) && (await read().catch(() => null))?.status === 'completed') {
+        return log(JSON.stringify({ ...job, dropped: 'completed' }));
+      }
       throw e;
     }
     // After the launch, so a failed send here never removes a live runner: the

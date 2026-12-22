@@ -11,39 +11,99 @@ const {createLiveHandler} = require('../../functions/launcher.js');
 
 async function acquire(root, jitConfig) {
   fs.cpSync(__dirname + '/bin', root + '/bin', {recursive: true});
-  // Use the launcher's ephemeral JIT config. Never forward the Lambda role
-  // environment, or put runner diagnostics in CloudWatch.
+  // The native dispatcher stays busy and renews while Lambda owns the job.
   const child = spawn(root + '/bin/Runner.Listener', ['run', '--jitconfig', jitConfig], {
-    cwd:root, stdio:'ignore', timeout:180000, killSignal:'SIGKILL',
+    cwd:root, stdio:'ignore', killSignal:'SIGKILL',
     env:{PATH:process.env.PATH, HOME:root, CI_PLAN_JOB:root, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT:'1'},
   });
-  if ((await once(child, 'close'))[0] !== 0) throw Error('Listener failed during acquisition');
+  const closed = once(child, 'close').catch(() => {});
+  const active = () => child.pid && child.exitCode === null && child.signalCode === null &&
+    !fs.existsSync(root + '/stopped');
+  const close = async () => {
+    fs.writeFileSync(root + '/done', '');
+    await Promise.race([closed, sleep(5000, undefined, {ref:false})]);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await closed;
+  };
+  const deadline = Date.now() + 180000;
+  while (active() && Date.now() < deadline) {
+    if (fs.existsSync(root + '/ready')) {
+      console.log('Launcher renewed through', fs.readFileSync(root + '/renewed', 'utf8'));
+      return {active, closed, close, release:() => fs.writeFileSync(root + '/release', '')};
+    }
+    await sleep(200);
+  }
+  await close();
+  throw Error('Listener failed before first renewal');
 }
 
-function serviceRunner({register = acquire, launch, delay = sleep, probeSeconds = 360}) {
-  return async (request, environment, jitConfig) => {
-    const root = fs.mkdtempSync('/tmp/probe-');
+// The stock worker cannot start setup until the executor has renewed. Keep
+// renewing across session release, even when ECS is slow to start the task.
+async function confirmTakeover(lease, readJob, runnerId, remaining, pause = sleep) {
+  lease.release();
+  while (lease.active() && remaining() > 20000) {
+    let job;
     try {
-      await register(root, jitConfig);
+      job = await readJob();
+    } catch {
+      await pause(5000);
+      continue;
+    }
+    if (!job || job.runner_id !== runnerId) return 'assignment changed';
+    if (job.steps?.some(step => step.started_at)) return 'worker started';
+    if (job.status === 'completed') return 'completed without steps';
+    await pause(3000);
+  }
+  return 'takeover unconfirmed';
+}
+exports.confirmTakeover = confirmTakeover;
+
+function serviceRunner({register = acquire, launch, delay = sleep, probeSeconds = 360, remaining}) {
+  return async (request, environment, jitConfig, readJob) => {
+    const root = fs.mkdtempSync('/tmp/probe-');
+    let lease;
+    try {
+      lease = await register(root, jitConfig);
       const read = (name, encoding = 'utf8') => fs.readFileSync(root + '/' + name, encoding);
       const bootstrap = {job:read('job')};
       for (const name of ['.runner', '.credentials', '.credentials_rsaparams']) bootstrap[name] = read(name, 'base64');
       const payload = gzipSync(JSON.stringify(bootstrap)).toString('base64');
       if (payload.length > 65536) throw Error('Assignment exceeds secret size limit');
       const layout = {nonce:randomUUID(), services:JSON.parse(read('services'))};
+      const tags = Object.fromEntries(request.tags.map(t => [t.key, t.value]));
+      const runnerId = Number(tags['ci-runner:runner-id']);
+      const guard = async () => {
+        const job = await readJob();
+        if (!lease.active() || job?.status !== 'in_progress' || job.runner_id !== runnerId) {
+          throw Error('Job no longer assigned to this listener');
+        }
+        if (remaining() < 30000) throw Error('Insufficient time for handoff');
+      };
       // Only the first attempt of queue.sh lease simulates a slow ECS launch.
-      // Leave renewal to the native dispatcher, including on the late task.
-      const labels = request.tags?.find(t => t.key === 'ci-runner:labels')?.value || '';
-      if (labels.split(' ').some(l => /^ci-job-\d+-1-lease-0$/.test(l))) {
-        const job = JSON.parse(bootstrap.job);
-        const until = Date.parse(job.lockedUntil ?? job.LockedUntil);
-        console.log(`Lease probe: delaying launch ${probeSeconds}s, assignment deadline`,
-          until > 0 ? new Date(until).toISOString() : 'unavailable');
-        await delay(probeSeconds * 1000);
+      if (tags['ci-runner:labels'].split(' ').some(l => /^ci-job-\d+-1-lease-0$/.test(l))) {
+        console.log(`Lease probe: delaying launch ${probeSeconds}s`);
+        for (let i = 0; i < probeSeconds; i += 60) {
+          if (remaining() < 90000) throw Error('Insufficient time for probe');
+          await Promise.race([delay(60000), lease.closed]);
+          await guard();
+          console.log('Launcher renewed through', read('renewed').trim());
+        }
       }
-      return await launch(layout, payload, request, environment);
+      const result = await launch(layout, payload, request, environment, guard);
+      // Never route a post-launch observation error into the launcher's
+      // failed-launch path, which would unregister the running executor.
+      try {
+        console.log('Handoff:', await confirmTakeover(lease, readJob, runnerId, remaining));
+      } catch {
+        console.warn('Unable to confirm takeover after launch');
+      }
+      return result;
     } finally {
-      fs.rmSync(root, {recursive:true, force:true});
+      try {
+        if (lease) await lease.close();
+      } finally {
+        fs.rmSync(root, {recursive:true, force:true});
+      }
     }
   };
 }
@@ -60,7 +120,7 @@ function stoppedStack(event, env) {
 }
 exports.stoppedStack = stoppedStack;
 
-async function launch(layout, payload, request, environment) {
+async function launch(layout, payload, request, environment, guard) {
   const ECS = require('@aws-sdk/client-ecs');
   const SM = require('@aws-sdk/client-secrets-manager');
   const CF = require('@aws-sdk/client-cloudformation');
@@ -86,6 +146,7 @@ async function launch(layout, payload, request, environment) {
     if (stack.StackStatus !== 'CREATE_COMPLETE') throw Error('Job stack failed');
     const output = key => stack.Outputs.find(o => o.OutputKey === key).OutputValue;
     await sm.send(new SM.PutSecretValueCommand({SecretId:output('Bootstrap'), SecretString:payload}));
+    await guard();
     const result = await ecs.send(new ECS.RunTaskCommand({
       ...request, taskDefinition:output('Definition'), clientToken:token, startedBy:token,
       overrides:{...request.overrides, containerOverrides:[{name:'executor', environment}]},
@@ -98,8 +159,7 @@ async function launch(layout, payload, request, environment) {
   }
 }
 
-let launcher;
-exports.handler = async event => {
+exports.handler = async (event, context) => {
   const StackName = stoppedStack(event, process.env);
   if (StackName) {
     const {CloudFormationClient, DeleteStackCommand} = require('@aws-sdk/client-cloudformation');
@@ -107,6 +167,8 @@ exports.handler = async event => {
     console.log('Reconciled stopped job', StackName);
     return;
   }
-  if (!launcher) launcher = createLiveHandler(serviceRunner({launch, probeSeconds: Number(process.env.LEASE_PROBE_SECONDS)}));
+  const launcher = createLiveHandler(serviceRunner({
+    launch, probeSeconds:Number(process.env.LEASE_PROBE_SECONDS), remaining:() => context.getRemainingTimeInMillis(),
+  }));
   return launcher(event);
 };

@@ -532,7 +532,8 @@ test('one launcher selects the standard runner or the listener after the same JI
   assert.deepEqual(await handler(sqsEvent(SERVICE)), {batchItemFailures: []});
   assert.equal(calls.length, 1);
   assert.equal(ran(ecs), false);
-  const [request, environment, jit] = calls[0];
+  const [request, environment, jit, readJob] = calls[0];
+  assert.equal((await readJob()).id, SERVICE.job_id);
   assert.equal(jit, JIT);
   assert.ok(!JSON.stringify(request).includes(JIT));
   assert.equal(request.tags.find(t => t.key === 'ci-runner:runner-id').value, '77');
@@ -569,6 +570,17 @@ test('a failed service launch unregisters the runner and fails that SQS record',
   const s = setup({runServiceTask: async () => { throw Error('launch failed'); }});
   assert.deepEqual(await s.handler(sqsEvent(SERVICE)), {batchItemFailures: [{itemIdentifier: 'm0'}]});
   assert.ok(s.gh.keys().includes('DELETE /orgs/zeroae/actions/runners/77'));
+  assert.equal(s.sqs.length, 0);
+});
+
+test('a service cancellation confirmed by GitHub unregisters the runner without retry', async () => {
+  const gh = fakeGitHub();
+  const s = setup({gh, runServiceTask: async () => {
+    gh.job.status = 'completed';
+    throw Error('No longer assigned');
+  }});
+  assert.deepEqual(await s.handler(sqsEvent(SERVICE)), {batchItemFailures: []});
+  assert.ok(gh.keys().includes('DELETE /orgs/zeroae/actions/runners/77'));
   assert.equal(s.sqs.length, 0);
 });
 
