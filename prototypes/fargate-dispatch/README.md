@@ -55,6 +55,17 @@ In a separate canary on 2026-12-22 UTC, the launcher held the first assignment f
 
 Manually rerunning that workflow created a new job, job label and runner. It passed in 45 seconds, including the nginx and Redis checks. The workflow steps ran once across the two attempts. This demonstrates manual recovery after a late start. The initial assignment carried no usable lock deadline. Reaching setup means the native dispatcher got through its first renewal, so the cancellation alone cannot establish the expiry time.
 
+The local `ExpiredInitialRunServiceLease` test covers explicit rejection. It uses the pinned runner's dispatcher and a mock RunService that returns job-not-found on the first renewal. The dispatcher made one request, returned `Abandoned` and never started the worker. The test makes no claim about when GitHub expires or requeues a job.
+
+To repeat the local test, apply `listener.patch` to a clean checkout of actions/runner v2.338.2. In its `src` directory, use the .NET SDK version from `bundle.sh` and set `rid` to the host runtime identifier, such as `linux-arm64`.
+
+```bash
+dotnet msbuild dir.proj -t:GenerateConstant -p:PackageRuntime="$rid" -p:RunnerVersion=2.338.2
+dotnet test Test/Test.csproj -m:1 -c Release -p:Version=2.338.2 -p:PackageRuntime="$rid" \
+  -p:RuntimeIdentifiers="$rid" -p:WarningsNotAsErrors=NU1903 -r "$rid" \
+  --filter FullyQualifiedName~ExpiredInitialRunServiceLease
+```
+
 The previous prototype at `637bac8` tested an explicit cancellation during handoff. The cancellation reached the task when it reconnected, before any workflow step ran.
 
 ## Limits

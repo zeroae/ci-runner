@@ -104,3 +104,37 @@ index dcc8966..e89edaa 100644
                      // no need for retry. the job is not valid anymore.
 +                    Console.WriteLine("RunService no longer recognizes this job.");
                      Trace.Info($"TaskAgentJobNotFoundException received when renew job {jobId}, job is no longer valid, stop renew job request.");
+diff --git a/src/Test/L0/Listener/JobDispatcherL0.cs b/src/Test/L0/Listener/JobDispatcherL0.cs
+index a160ffb..b37f75e 100644
+--- a/src/Test/L0/Listener/JobDispatcherL0.cs
++++ b/src/Test/L0/Listener/JobDispatcherL0.cs
+@@ -692,4 +692,29 @@ namespace GitHub.Runner.Common.Tests.Listener
+         }
+
++        [Fact]
++        public async Task ExpiredInitialRunServiceLease()
++        {
++            using var hc = new TestHostContext(this);
++            hc.SetSingleton<IJobNotification>(new Mock<IJobNotification>().Object);
++            hc.SetSingleton<IRunServer>(_runServer.Object);
++            hc.SetSingleton<IConfigurationStore>(_configurationStore.Object);
++            hc.EnqueueInstance<IProcessChannel>(_processChannel.Object);
++            _configurationStore.Setup(x => x.GetSettings()).Returns(new RunnerSettings { PoolId = 1 });
++            _runServer.Setup(x => x.RenewJobAsync(It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
++                .ThrowsAsync(new TaskOrchestrationJobNotFoundException("expired"));
++            var dispatcher = new JobDispatcher();
++            dispatcher.Initialize(hc);
++            EnableRunServiceJobForJobDispatcher(dispatcher);
++            var message = GetAgentJobRequestMessage();
++            var connection = GetServiceEndpoint();
++            connection.Name = WellKnownServiceEndpointNames.SystemVssConnection;
++            message.Resources.Endpoints.Add(connection);
++            var run = typeof(JobDispatcher).GetMethod("RunOnceAsync", BindingFlags.Instance | BindingFlags.NonPublic);
++            await (Task)run.Invoke(dispatcher, new object[] {message, "", null, CancellationToken.None, CancellationToken.None});
++            Assert.Equal(TaskResult.Abandoned, await dispatcher.RunOnceJobCompleted.Task);
++            _runServer.Verify(x => x.RenewJobAsync(message.Plan.PlanId, message.JobId, It.IsAny<CancellationToken>()), Times.Once);
++            _processChannel.Verify(x => x.StartServer(It.IsAny<StartProcessDelegate>()), Times.Never);
++        }
++
+         [Fact]
+         [Trait("Level", "L0")]
