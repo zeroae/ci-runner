@@ -5,7 +5,7 @@ set -euo pipefail
 export AWS_PROFILE=${AWS_PROFILE:-zeroae-code/ZAEPowerUserAccess} AWS_REGION=${AWS_REGION:-us-east-1}
 outputs=$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].Outputs')
 output() { jq -er --arg key "$1" '.[]|select(.OutputKey==$key)|.OutputValue' <<<"$outputs"; }
-url="$(output Api)/github"
+url="$(output Api)"
 hooks=$(gh api --paginate "repos/$CANARY_REPO/hooks" --jq '.[]|{id,url:.config.url}' | jq -rs --arg url "$url" '.[]|select(.url==$url)|.id')
 for hook in $hooks; do gh api -X DELETE "repos/$CANARY_REPO/hooks/$hook"; done
 cluster=$(output Cluster)
@@ -15,9 +15,9 @@ while read -r task; do
   aws ecs stop-task --cluster "$cluster" --task "$task" --reason 'Prototype teardown' >/dev/null
   aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
 done < <(jq -r '.[]' <<<"$tasks")
-runners=$(gh api --paginate "repos/$CANARY_REPO/actions/runners" --jq '.runners[]|{id,name}' | jq -rs --arg label "$STACK" '
-  .[] | select(.name | startswith($label + "-")) | select(.name | ltrimstr($label + "-") | test("^[0-9]+$")) | .id')
-for runner in $runners; do gh api -X DELETE "repos/$CANARY_REPO/actions/runners/$runner"; done
+runners=$(gh api --paginate "orgs/${CANARY_REPO%%/*}/actions/runners" --jq '.runners[]|{id,name}' | jq -rs --arg label "$STACK" '
+  .[] | select(.name | startswith($label + "-")) | select(.name | ltrimstr($label + "-") | test("^[0-9]{14}-[0-9]+$")) | .id')
+for runner in $runners; do gh api -X DELETE "orgs/${CANARY_REPO%%/*}/actions/runners/$runner"; done
 # CloudFormation deregisters task definitions. Capture their ARNs so teardown can also delete the inactive revisions.
 stacks=$(aws cloudformation list-stacks --query 'StackSummaries[].[StackName,StackId,StackStatus]' --output json)
 revisions=$(mktemp)

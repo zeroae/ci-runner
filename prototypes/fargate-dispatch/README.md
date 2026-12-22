@@ -1,19 +1,19 @@
-# Prototype — one listener handoff per Fargate service job
+# Prototype — one webhook, queue and launcher for both Fargate paths
 
-Can Lambda finish after launching a task while GitHub still controls the job? This experiment puts the listener, stock worker, steps and workflow-selected services in one Fargate task. Only the listener is patched. The classic deployment, runner image and GitHub App are unchanged.
+The prototype packages the repository's webhook and launcher with a service adapter. It deploys an isolated copy of the two functions and SQS queue. Both job types use the same URL, signature verification, job label contract, capacity budget and GitHub App installation. The shared stack stays unchanged. The service path needs no additional Lambda function, API Gateway or Step Functions.
 
-## Run both deployments
+## Select a job path
 
-Both receivers can see the same private repository's queued jobs. Select the deployment with `runs-on`. The queued webhook does not contain the resolved service layout.
+Use the existing Fargate labels. Add `ci-services` for a host job with services. GitHub sends the resolved service layout only after assignment, so the webhook needs this explicit signal.
 
 ```yaml
 jobs:
   classic:
-    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-classic-0"]
+    runs-on: [self-hosted, ci-runner-dispatch-example, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-classic-0"]
     steps:
       - run: echo "Standard runner"
   service:
-    runs-on: [self-hosted, ci-runner-dispatch-example, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-service-0"]
+    runs-on: [self-hosted, ci-runner-dispatch-example, ci-fargate, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-service-0"]
     services:
       web:
         image: public.ecr.aws/nginx/nginx:stable-alpine
@@ -22,19 +22,19 @@ jobs:
       - run: curl -fsS http://127.0.0.1/
 ```
 
-Replace `ci-runner-dispatch-example` with the service stack name. The service receiver accepts exactly three labels, including that name and a unique job label following ADR 0004. Use `${{ strategy.job-index }}` for the last component in a matrix. The classic receiver accepts its existing EC2 and Fargate shapes and ignores the service label. A job combining both shapes is ignored by both receivers.
+Replace `ci-runner-dispatch-example` with the disposable stack name on **both** jobs. That extra label isolates the test from the live webhook. The canary accepts only x64 Fargate On-Demand jobs from one trusted private repository. Both labels remain on the JIT registration. Follow ADR 0004 for the unique job label, including `${{ strategy.job-index }}` in a matrix.
 
-## Handoff
+## Execution
 
-1. API Gateway sends the signed webhook to a Lambda. After checking the signature, repository and labels, it asynchronously invokes the dispatcher Lambda with only the job ID and job label.
-2. Lambda registers an ephemeral runner with those labels. The patched listener acquires the actual RunService assignment, resolves service expressions and exits through normal message and session cleanup before starting a worker.
-3. Lambda creates a per-job CloudFormation stack with a task definition and an empty Secrets Manager secret. It writes the compressed job and single-use runner configuration directly to the secret, calls ECS RunTask once and returns. No task polling, Step Functions or persistent dispatcher is involved.
-4. ECS injects the secret into the executor only. The executor restores the ephemeral configuration and starts the listener with a fresh connection. The listener deletes the assignment file and passes the job to its normal dispatcher. That dispatcher renews the lease, handles cancellation and starts the unmodified worker. The service hook checks the layout and waits for the declared ports.
-5. Steps and sidecars use loopback and task-local named volumes. The worker reports completion to GitHub. ECS stops the sidecars when the executor exits. EventBridge triggers deletion of the job stack.
+1. The webhook Function URL receives a signed repository delivery. The standard webhook checks the signature, private organization ownership, shape and unique job label. The canary adapter checks the repository and stack label. It supplies the configured installation ID because repository webhooks lack the App delivery's installation field. The webhook returns 202 for a matching queued job only after SQS accepts it.
+2. SQS invokes the launcher with one message at a time per invocation. It reads the job through the existing App, checks for a live runner and available vCPUs, then requests one ephemeral JIT configuration in the existing runner group.
+3. Classic jobs start the ordinary runner task with that JIT configuration. Service jobs run the patched listener in the launcher with the same kind of configuration. It acquires the actual RunService assignment, evaluates the layout and closes its connection.
+4. For a service job the launcher creates a disposable CloudFormation stack containing the task definition and an empty secret. It writes the compressed assignment and ephemeral configuration to Secrets Manager, then launches a single task using the common tags, sizing and network settings. Only the executor receives the bootstrap.
+5. The executor reconnects the listener, deletes the assignment file and starts the stock worker through the native dispatcher. It handles cancellation and renews the lease locally. Steps and services share loopback and named volumes. On task stop, EventBridge invokes the launcher to delete that job stack. The standard delayed queue check still runs for both paths.
 
 ## Live evidence
 
-On 2026-12-22 UTC the existing classic deployment and an isolated service stack served the same private repository. The mixed workflow passed on Linux x64 Fargate. The three test steps overlapped for 63 seconds.
+On 2026-12-22 UTC a single isolated deployment served one mixed workflow on Linux x64 Fargate. GitHub recorded three HTTP 202 responses in 80–160 ms. All three jobs passed and their test steps overlapped for 65 seconds.
 
 | Job | Verified in the running task |
 | --- | --- |
@@ -42,30 +42,30 @@ On 2026-12-22 UTC the existing classic deployment and an isolated service stack 
 | Stable nginx | Shell and JavaScript steps wrote the task ID to a shared volume. nginx served both files over loopback on port 80. |
 | Mainline nginx and Redis | A separate task used the same port and volume name. Both files contained its own task ID. Redis returned PONG. |
 
-Across the mixed workflow and three additional probes, five service jobs produced five dispatcher invocations and five Fargate tasks. Each invocation took 16.6–18.8 seconds and ended before the corresponding task started its steps. ECS confirmed that only the executor received the bootstrap and no task had a task role.
+- **Cancellation.** A separate service job reached a 300-second sleep. GitHub marked the step cancelled 14 seconds after the request. Container cleanup succeeded and no runner registrations remained.
+- **Capacity and retries.** During an earlier run, the launcher deferred all three jobs at the shared eight-vCPU budget. SQS delivered them again a minute later and the launcher started all three. Delayed checks for completed jobs dropped those messages without another launch.
+- **Cleanup.** The launcher recorded one task launch per queued job across all 11 deliveries. EventBridge triggered deletion of all eight service job stacks before teardown. The dead-letter queue was empty.
+- **Test correction.** Earlier service probes failed an assertion that expected a JSON boolean in the runner file. The canary now normalizes the field name and value and still requires the ephemeral flag to be true.
 
-- **Duration.** A single step slept for 930 seconds. Afterward it verified the original task ID, read both files through nginx and pinged Redis. The job succeeded without a second Lambda invocation.
-- **Cancellation while running.** GitHub marked the 300-second sleep step cancelled 13 seconds after the request. Container cleanup succeeded.
-- **Cancellation during handoff.** GitHub showed the runner offline when cancellation was requested. The task reconnected 47 seconds later and the job ended as cancelled during setup. No workflow step ran. This one observation does not guarantee cancellation before the first step.
-
-EventBridge triggered cleanup for all five stopped tasks. No ephemeral runner registration remained before teardown. The earlier local ARM64 test used a container network namespace for each service job and measured 71 seconds of overlap with the classic Fargate job.
+The previous prototype at `637bac8` used a separate dispatcher with the same listener handoff. It passed a 930-second step followed by checks on the original task and both services. A cancellation requested during handoff reached the task when it reconnected, before any workflow step ran. These two cases have not been repeated with the shared launcher.
 
 ## Limits
 
-- Use only a trusted private Linux x64 canary. The repository registration token stays in Lambda. As in a classic runner, the job container has its own ephemeral runner configuration. It has no task IAM role. The compressed, base64-encoded bootstrap must fit in 65,536 bytes. Only use public service settings as they appear in the task definition.
+- Both functions use one deployment archive containing the patched listener. The launcher uses 1,536 MiB and a 450-second timeout for both job types. Its eight-vCPU budget is a soft limit because concurrent launches can observe the same free capacity.
+- Use only a trusted private Linux x64 canary. Only the launcher reads the base stack’s GitHub App secret. As in a classic runner, the job container has its own ephemeral runner configuration. It has no task IAM role. The compressed, base64-encoded bootstrap must fit in 65,536 bytes. Only use public service settings as they appear in the task definition.
 - The prototype supports host jobs, tagged public ECR images, distinct same-number TCP mappings and named volumes. It omits container actions, private registry credentials, service environment variables, command overrides, Docker options, port remapping and DNS aliases.
-- No listener renews the assignment between acquisition and task startup. The task must reconnect before the initial lease expires. Cancellation during this interval can race with initialization. A successful launch does not guarantee a job result. There is no durable deduplication or recovery after a failed handoff. The canary has a 30-minute job limit and a 32-minute executor timeout.
+- No listener renews the assignment between acquisition and task startup. The task must reconnect before the initial lease expires. Cancellation during this interval can race with initialization. A successful launch does not guarantee a job result. Queue retries cover jobs still queued. A failed handoff after GitHub marks the assignment in progress can still strand a job. The canary has a 30-minute job limit and a 32-minute executor timeout.
 - The listener is pinned to actions/runner v2.338.2. NuGet reports high-severity advisories for dependencies including System.Text.Json and Microsoft.Bcl.Cryptography. The proof build treats NU1903 as a warning.
 
 ## Reproduce in an isolated stack
 
-Use Git, Docker, zip, AWS CLI, GitHub CLI, Node.js, Python and jq. Follow the repository runbook for the deployment profile and region. Set `CANARY_REPO` to a disposable private repository and `STACK` to a unique name beginning with `ci-runner-dispatch-` (38 characters maximum). The base stack supplies the subnet, ECR image and deployment bucket. The mixed test also needs the classic deployment enabled for the repository.
+Use Git, Docker, zip, AWS CLI, GitHub CLI, Node.js, Python and jq. Follow the repository runbook for the deployment profile and region. Set `CANARY_REPO` to a disposable private repository and `STACK` to a unique name beginning with `ci-runner-dispatch-` (38 characters maximum). The base stack supplies the subnet, ECR image and deployment bucket. The existing App and runner group must serve the repository. The deployment user needs access to list organization installations and runners and manage repository hooks.
 
 1. Run `node --test api.test.js` here and `./bundle.sh /tmp/dispatch.tgz`. The build also writes `/tmp/dispatch.tgz.zip`.
 2. Run `./deploy.sh /tmp/dispatch.tgz`, review and execute the printed change set and wait for creation.
-3. Run `./attach.sh` to seed the short-lived registration token and create the signed webhook. Save the branch printed by each queue command.
+3. Run `./attach.sh` to create the signed repository hook. Save the branch printed by each queue command.
 4. Run `./queue.sh mixed` for a classic job alongside two service jobs. Each nginx sidecar must serve the task ID written by shell and JavaScript steps. The mainline job also checks Redis. Use `./queue.sh success` for the service matrix alone.
-5. Run `./queue.sh cancel` and cancel the workflow during the sleep. Check the actual step conclusion. Run `./queue.sh long` for a 930-second step. Compare the dispatcher's handoff time in the ApiLog output with the job logs in Logs.
+5. Run `./queue.sh cancel` and cancel the workflow during the sleep. Check the actual step conclusion. Run `./queue.sh long` for a 930-second step. Compare enqueue events in `ApiLog`, launches in `LauncherLog` and job output in `Logs`.
 6. Wait for tasks to finish. Remove the saved branches and run `./destroy.sh` to delete the webhook, leftover registrations, job stacks, parent stack, task definition revisions and deployment artifacts.
 
 ## Check the mixed run

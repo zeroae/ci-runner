@@ -18,10 +18,12 @@ docker run --rm -v "$scratch/runner:/build" -w /build/src mcr.microsoft.com/dotn
 bin="$scratch/runner/src/Runner.Listener/bin/Release/net8.0/linux-x64"
 tar czf "$out" -C "$bin" Runner.Listener.dll \
   -C "$here" hook.js executor.py
-mkdir "$scratch/package"
-mv "$bin" "$scratch/package/bin"
-cp "$scratch/runner/src/Misc/layoutbin/systemd.svc.sh.template" "$scratch/package/bin/"
-cp "$here"/{index.js,job-stack.js} "$scratch/package/"
+dispatch="$scratch/package/prototypes/fargate-dispatch"
+mkdir -p "$scratch/package/functions" "$dispatch"
+cp "$here"/../../functions/{launcher,cloud-config,webhook}.js "$scratch/package/functions/"
+mv "$bin" "$dispatch/bin"
+cp "$scratch/runner/src/Misc/layoutbin/systemd.svc.sh.template" "$dispatch/bin/"
+cp "$here"/{api,index,job-stack}.js "$dispatch/"
 cd "$scratch/package"
 zip -qr "$scratch/listener.zip" .
 mv "$scratch/listener.zip" "$out.zip"

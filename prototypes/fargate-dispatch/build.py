@@ -12,5 +12,4 @@ sudo tar xzf /tmp/artifact.tgz -C /opt/ci-probe
 unset ARTIFACT_URL ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT
 exec /usr/bin/python3 /opt/ci-probe/executor.py"""
 print(template.replace('INLINE_DEFINITIONS', jobs.replace('JOB_RESOURCE', 'Blueprint'))
-    .replace('INLINE_LAMBDA', json.dumps((root / 'api.js').read_text()))
     .replace('INLINE_EXECUTOR', json.dumps(bootstrap)))

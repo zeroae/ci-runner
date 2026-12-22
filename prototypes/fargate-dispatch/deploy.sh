@@ -9,6 +9,12 @@ account=$(aws sts get-caller-identity --query Account --output text)
 bucket=${BUCKET:-ci-runner-deploy-$account}
 outputs=$(aws cloudformation describe-stacks --stack-name "${BASE_STACK:-ci-runner}" --query 'Stacks[0].Outputs')
 output() { jq -er --arg key "$1" '.[]|select(.OutputKey==$key)|.OutputValue' <<<"$outputs"; }
+params=$(aws cloudformation describe-stacks --stack-name "${BASE_STACK:-ci-runner}" --query 'Stacks[0].Parameters')
+param() { jq -er --arg key "$1" '.[]|select(.ParameterKey==$key)|.ParameterValue' <<<"$params"; }
+org=$(param GitHubOrg)
+[[ "${CANARY_REPO%%/*}" == "$org" ]]
+gh api "repos/$CANARY_REPO" | jq -e '.private and .permissions.admin' >/dev/null
+installation=$(gh api --paginate "orgs/$org/installations" | jq -ers --arg slug "$(param AppName)" '[.[].installations[]|select(.app_slug==$slug)|.id]|if length==1 then first else error("expected one runner App installation") end')
 image=$(output ImageRepositoryUri)
 repository=${image#*/}
 subnets=$(output SubnetIds)
@@ -30,4 +36,5 @@ aws cloudformation validate-template --template-body "file://$tmp" >/dev/null
 aws cloudformation deploy --stack-name "$STACK" --template-file "$tmp" --s3-bucket "$bucket" --s3-prefix "$STACK" \
   --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset --parameter-overrides \
   "Subnet=$subnet" "Vpc=$vpc" "Image=$image@$digest" "RepositoryArn=$repoArn" "CanaryRepo=$CANARY_REPO" \
+  "AppSecretArn=$(output AppSecretArn)" "RunnerGroup=$(param RunnerGroup)" "GitHubOrg=$org" "InstallationId=$installation" \
   "CodeBucket=$bucket" "CodeKey=$key" "ArtifactUrl=$url" "ArtifactSha=$sha"

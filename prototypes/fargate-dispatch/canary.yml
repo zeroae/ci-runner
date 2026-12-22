@@ -8,7 +8,7 @@ jobs:
       fail-fast: false
       matrix:
         flavor: MATRIX_VALUES
-    runs-on: [self-hosted, PROBE_LABEL, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-service-${{ strategy.job-index }}"]
+    runs-on: [self-hosted, PROBE_LABEL, ci-fargate, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-service-${{ strategy.job-index }}"]
     timeout-minutes: 30
     services:
       web:
@@ -28,7 +28,7 @@ jobs:
           test -z "${WORKER_BOOTSTRAP:-}"
           test ! -e /home/runner/.assigned-job
           test -z "${CI_RESUME_JOB:-}"
-          jq -e '.ephemeral == true' /home/runner/.runner
+          jq -e 'to_entries | any(.[]; (.key | ascii_downcase) == "ephemeral" and (.value | tostring | ascii_downcase) == "true")' /home/runner/.runner
           if grep -Eq " nfs4? " /proc/mounts; then exit 1; fi
           python3 - <<'PYTHON'
           import os
@@ -101,7 +101,7 @@ jobs:
 
   classic:
     if: endsWith(github.ref_name, '-mixed')
-    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-classic-0"]
+    runs-on: [self-hosted, PROBE_LABEL, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-classic-0"]
     timeout-minutes: 5
     steps:
       - name: Verify the standard single-container runner

@@ -6,8 +6,8 @@ import os
 from pathlib import Path
 import shutil
 
-# Restore only this job's ephemeral runner configuration. The repository
-# registration token stays in Lambda. No assignment or config on argv.
+# Restore only this job's ephemeral runner configuration. The GitHub App
+# credentials stay in Lambda. No assignment or config on argv.
 bootstrap = json.loads(gzip.decompress(base64.b64decode(os.environ.pop('WORKER_BOOTSTRAP'))))
 mask = os.umask(0o077)
 for name in ('.runner', '.credentials', '.credentials_rsaparams'):

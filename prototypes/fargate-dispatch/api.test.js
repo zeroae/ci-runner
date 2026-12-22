@@ -4,19 +4,19 @@ const assert = require('node:assert/strict');
 const {createHmac, randomUUID} = require('node:crypto');
 const {writeFileSync} = require('node:fs');
 const {gunzipSync} = require('node:zlib');
-const {createHandler} = require('./api');
+const {receiver} = require('./api');
 const {jobTemplate} = require('./job-stack');
-const {createHandler: dispatcher} = require('./index');
+const {serviceRunner, stoppedStack} = require('./index');
 
 const {createHandler: classic} = require('../../functions/webhook');
 
-function setup() {
+function setup(send) {
   const calls = [];
-  const handler = createHandler({
-    env: {RUNNER_LABEL: 'probe', CLUSTER_ARN: 'test-cluster', CANARY_REPO:'example/repo'},
+  const handler = receiver({
+    env: {STACK_NAME:'probe', GITHUB_ORG:'example', CANARY_REPO:'example/repo', INSTALLATION_ID:'13'},
     readKey: async () => 'test-key',
-    start: async job => calls.push(job),
-    remove: async params => calls.push(['DeleteStack',params]),
+    send: send || (async job => calls.push(job)),
+    log: () => {},
   });
   const regular = classic({
     env: {GITHUB_ORG:'example', STACK_NAME:'ci-runner'},
@@ -37,35 +37,58 @@ function queued(labels) {
 
 const label = 'ci-job-12-3-service-0';
 
-test('the same delivery reaches exactly one deployment for each supported shape', async () => {
+const shape = ['probe','ci-fargate','ci-cpu-2','x64'];
+
+test('the isolated stack leaves unscoped jobs to their existing deployment', async () => {
   const {handler,regular,calls} = setup();
-  const events = [queued(['probe',label])];
-  for (const capacity of ['ci-fargate','ci-fargate-spot','ci-ondemand','ci-spot']) {
-    events.push(queued([capacity,'ci-cpu-2','x64','ci-job-12-3-classic-0']));
+  for (const capacity of ['ci-spot','ci-ondemand','ci-fargate-spot','ci-fargate']) {
+    const labels = [capacity,'ci-cpu-2','x64',label];
+    assert.equal((await handler(queued(labels))).statusCode,200);
+    assert.equal((await regular(queued(labels))).statusCode,202);
+    assert.deepEqual(calls.splice(0),[{capacity}]);
+    const service = queued([...labels,'ci-services']);
+    assert.equal((await regular(service)).statusCode,200);
+    assert.equal((await handler(service)).statusCode,200);
+    assert.deepEqual(calls,[]);
   }
-  for (const event of events) await Promise.all([handler(event), regular(event)]);
-  assert.deepEqual(calls,[{slot:'42',label},{capacity:'ci-fargate'},{capacity:'ci-fargate-spot'},
-    {capacity:'ci-ondemand'},{capacity:'ci-spot'}]);
 });
 
-test('unsigned, ambiguous and stale deliveries cannot start a service runner', async () => {
+test('classic and service jobs share a queue and keep all labels for JIT registration', async () => {
   const {handler,regular,calls} = setup();
-  const event = queued(['probe',label]);
-  assert.equal((await handler({...event,body:event.body+' '})).statusCode,403);
-  for (const labels of [['probe'],['probe','ci-fargate','ci-cpu-2','x64',label],
-      ['probe','ci-job-12-2-service-0'],['probe',label,label],['probe',label+',extra']]) {
-    await Promise.all([handler(queued(labels)), regular(queued(labels))]);
+  for (const extra of [[], ['ci-services']]) {
+    const labels = [...shape, ...extra, label];
+    const event = queued(labels);
+    assert.equal((await regular(event)).statusCode,200);
+    assert.equal((await handler(event)).statusCode,202);
+    assert.equal(calls.at(-1).installation_id,13);
+    assert.deepEqual(calls.at(-1).labels,['self-hosted',...labels]);
+  }
+  assert.equal(calls.length,2);
+  assert.ok(calls.every(m => m.vcpus === 2 && m.arch === 'x64' && m.label === 'ci-fargate'));
+});
+
+test('an SQS failure cannot produce an accepted response', async () => {
+  const {handler} = setup(async () => { throw Error('queue unavailable'); });
+  await assert.rejects(handler(queued([...shape,'ci-services',label])), /queue unavailable/);
+});
+
+test('invalid signatures, wrong shapes and stale job labels do not reach SQS', async () => {
+  const {handler,calls} = setup();
+  const event = queued([...shape,'ci-services',label]);
+  assert.equal((await handler({...event,body:event.body+' '})).statusCode,401);
+  for (const labels of [shape,shape.slice(1).concat(label),[...shape,'ci-services','ci-services',label],
+      [...shape,'ci-job-12-2-service-0'],[...shape,label,label],['probe','ci-fargate','ci-cpu-2','arm64',label]]) {
+    assert.equal((await handler(queued(labels))).statusCode,200);
   }
   assert.deepEqual(calls,[]);
 });
 
 test('one ephemeral runner hands off once without putting its bootstrap in the task definition', async () => {
   let dir;
-  const handle = dispatcher({
-    env:{RUNNER_LABEL:'probe'},
-    register:async (root,name,labels) => {
+  const handle = serviceRunner({
+    register:async (root,jit) => {
       dir = root;
-      assert.deepEqual([name,labels],['probe-42','probe,'+label]);
+      assert.equal(jit,'test-jit');
       writeFileSync(root+'/services','[{"image":"public.ecr.aws/nginx/nginx:stable","ports":["80:80"],"volumes":[]}]');
       writeFileSync(root+'/job','private assignment');
       for (const name of ['.runner','.credentials','.credentials_rsaparams']) writeFileSync(root+'/'+name,'test');
@@ -82,27 +105,24 @@ test('one ephemeral runner hands off once without putting its bootstrap in the t
       return 'task';
     },
   });
-  assert.equal(await handle({slot:'42',label}),undefined);
+  assert.equal(await handle({}, [], 'test-jit'),'task');
   assert.equal(require('node:fs').existsSync(dir),false);
 });
 
 test('only a stopped worker in this cluster can trigger cleanup of its own job stack', async () => {
-  const {handler, calls} = setup();
+  const env = {CLUSTER_ARN:'test-cluster', STACK_NAME:'probe'};
   const startedBy = randomUUID();
   const stopped = {clusterArn: 'test-cluster', lastStatus: 'STOPPED', group: 'family:probe-job', startedBy};
-  const notify = detail => handler({source: 'aws.ecs', 'detail-type': 'ECS Task State Change', detail});
+  const notify = detail => stoppedStack({source: 'aws.ecs', 'detail-type': 'ECS Task State Change', detail}, env);
   for (const override of [
     {clusterArn: 'other'}, {group: 'service:dispatcher'}, {lastStatus: 'RUNNING'}, {startedBy: 'other'},
-  ]) await notify({...stopped, ...override});
-  assert.deepEqual(calls, []);
-  await notify(stopped);
-  assert.deepEqual(calls, [['DeleteStack', {StackName: 'probe-job-' + startedBy}]]);
+  ]) assert.equal(notify({...stopped, ...override}), undefined);
+  assert.equal(notify(stopped),'probe-job-' + startedBy);
 });
 
 test('a failed handoff still removes the local runner configuration', async () => {
   let dir;
-  const handler = dispatcher({
-    env:{RUNNER_LABEL:'probe'},
+  const handler = serviceRunner({
     register:async root => {
       dir = root;
       writeFileSync(root+'/.runner','test');
@@ -110,6 +130,6 @@ test('a failed handoff still removes the local runner configuration', async () =
     },
     launch:async () => assert.fail('no job to launch'),
   });
-  await assert.rejects(handler({slot:'42',label}),/No assignment/);
+  await assert.rejects(handler({}, [], 'test-jit'),/No assignment/);
   assert.equal(require('node:fs').existsSync(dir),false);
 });

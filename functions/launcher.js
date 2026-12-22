@@ -55,6 +55,8 @@ function appJwt(appId, pem, nowMs) {
 const DEFAULT_SHAPE = { vcpus: 4, arch: 'x64' };
 const shapeOf = (m) => ({ vcpus: m.vcpus === undefined ? DEFAULT_SHAPE.vcpus : m.vcpus, arch: m.arch === undefined ? DEFAULT_SHAPE.arch : m.arch });
 
+const wantsServices = (m) => m.labels.some((l) => String(l).toLowerCase() === 'ci-services');
+
 function valid(m, org) {
   return m && typeof m.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(m.repo) && m.repo.split('/')[0] === org
     && Number.isInteger(m.job_id) && Number.isInteger(m.installation_id) && m.label in CAPACITY
@@ -62,7 +64,7 @@ function valid(m, org) {
     && Object.hasOwn(FAMILIES, shapeOf(m).arch);
 }
 
-function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.log }) {
+function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.log, runServiceTask }) {
   const org = env.GITHUB_ORG;
   const subnets = env.SUBNET_IDS.split(',');
   const budgets = { spot: env.SPOT_VCPU_CAP, 'on-demand': env.ONDEMAND_VCPU_CAP, 'fargate-spot': env.FARGATE_SPOT_VCPU_CAP, fargate: env.FARGATE_VCPU_CAP };
@@ -158,9 +160,8 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     // CI_RUNNER_VCPUS into cargo's jobs in ~/.cargo/config.toml instead.
     const environment = [['CI_RUNNER_VCPUS', vcpus], ['MAKEFLAGS', `-j${vcpus}`],
       ...(env.IDLE_SECONDS ? [['IDLE_SECONDS', env.IDLE_SECONDS]] : [])].map(([n, v]) => ({ name: n, value: String(v) }));
-    const r = await ecs.runTask({
+    const request = {
       cluster: env.CLUSTER, count: 1,
-      taskDefinition: arch === 'arm64' ? env.ARM64_TASK_DEFINITION : env.TASK_DEFINITION,
       capacityProviderStrategy: [{ capacityProvider: PROVIDER[m.label], weight: 1 }],
       networkConfiguration: { awsvpcConfiguration: {
         subnets: subnets.filter((s, i) => arch !== 'arm64' || azs[i] !== NO_ARM64_AZ),
@@ -168,11 +169,19 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
       } },
       overrides: {
         cpu: String(vcpus * 1024), memory: String(vcpus * 4096),
-        containerOverrides: [{ name: 'runner', command: ['./run.sh', '--jitconfig', jitConfig], environment }],
       },
       // Labels joined by spaces: ECS refuses a comma in a tag.
       tags: [['ci-runner:stack', env.STACK_NAME], ...jobTags(m, name, runnerId, ' ')].map(ecsTag),
-    });
+    };
+    // Both paths share budgets, networking, tags and the same JIT registration.
+    // Only the classic runner receives the JIT config in its task command.
+    const r = wantsServices(m)
+      ? await runServiceTask(request, environment, jitConfig)
+      : await ecs.runTask({
+        ...request,
+        taskDefinition: arch === 'arm64' ? env.ARM64_TASK_DEFINITION : env.TASK_DEFINITION,
+        overrides: { ...request.overrides, containerOverrides: [{ name: 'runner', command: ['./run.sh', '--jitconfig', jitConfig], environment }] },
+      });
     const arn = r.tasks && r.tasks[0] && r.tasks[0].taskArn;
     if (!arn) {
       const errs = [...new Set((r.failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`))];
@@ -352,7 +361,10 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     for (const rec of event.Records || []) {
       let m;
       try { m = JSON.parse(rec.body); } catch { m = null; }
-      if (!valid(m, org)) { log(JSON.stringify({ dropped: 'malformed message', messageId: rec.messageId })); continue; }
+      if (!valid(m, org) || (wantsServices(m) && (!runServiceTask || m.label !== 'ci-fargate' || m.arch !== 'x64'))) {
+        log(JSON.stringify({ dropped: 'malformed message', messageId: rec.messageId }));
+        continue;
+      }
       try {
         await handle(m);
       } catch (e) {
@@ -364,37 +376,40 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
   };
 }
 
-module.exports = { createHandler };
+function createLiveHandler(runServiceTask) {
+  const sm = require('@aws-sdk/client-secrets-manager');
+  const EC2 = require('@aws-sdk/client-ec2');
+  const SQS = require('@aws-sdk/client-sqs');
+  const ECS = require('@aws-sdk/client-ecs');
+  const sqsc = new SQS.SQSClient({});
+  const ecsc = new ECS.ECSClient({});
+  const smc = new sm.SecretsManagerClient({});
+  const ec2c = new EC2.EC2Client({});
+  return createHandler({
+    runServiceTask,
+    secret: { get: async () => JSON.parse((await smc.send(new sm.GetSecretValueCommand({ SecretId: process.env.SECRET_ARN }))).SecretString) },
+    fetch: globalThis.fetch,
+    ec2: {
+      createLaunchTemplateVersion: (i) => ec2c.send(new EC2.CreateLaunchTemplateVersionCommand(i)),
+      createFleet: (i) => ec2c.send(new EC2.CreateFleetCommand(i)),
+      deleteLaunchTemplateVersions: (i) => ec2c.send(new EC2.DeleteLaunchTemplateVersionsCommand(i)),
+      describeInstances: (i) => ec2c.send(new EC2.DescribeInstancesCommand(i)),
+    },
+    ecs: {
+      runTask: (i) => ecsc.send(new ECS.RunTaskCommand(i)),
+      listTasks: (i) => ecsc.send(new ECS.ListTasksCommand(i)),
+      describeTasks: (i) => ecsc.send(new ECS.DescribeTasksCommand(i)),
+    },
+    sqs: { sendMessage: (i) => sqsc.send(new SQS.SendMessageCommand(i)) },
+    now: Date.now,
+    env: process.env,
+  });
+}
+
+module.exports = { createHandler, createLiveHandler };
 
 let live;
 module.exports.handler = async (event) => {
-  if (!live) {
-    const sm = require('@aws-sdk/client-secrets-manager');
-    const EC2 = require('@aws-sdk/client-ec2');
-    const SQS = require('@aws-sdk/client-sqs');
-    const ECS = require('@aws-sdk/client-ecs');
-    const sqsc = new SQS.SQSClient({});
-    const ecsc = new ECS.ECSClient({});
-    const smc = new sm.SecretsManagerClient({});
-    const ec2c = new EC2.EC2Client({});
-    live = createHandler({
-      secret: { get: async () => JSON.parse((await smc.send(new sm.GetSecretValueCommand({ SecretId: process.env.SECRET_ARN }))).SecretString) },
-      fetch: globalThis.fetch,
-      ec2: {
-        createLaunchTemplateVersion: (i) => ec2c.send(new EC2.CreateLaunchTemplateVersionCommand(i)),
-        createFleet: (i) => ec2c.send(new EC2.CreateFleetCommand(i)),
-        deleteLaunchTemplateVersions: (i) => ec2c.send(new EC2.DeleteLaunchTemplateVersionsCommand(i)),
-        describeInstances: (i) => ec2c.send(new EC2.DescribeInstancesCommand(i)),
-      },
-      ecs: {
-        runTask: (i) => ecsc.send(new ECS.RunTaskCommand(i)),
-        listTasks: (i) => ecsc.send(new ECS.ListTasksCommand(i)),
-        describeTasks: (i) => ecsc.send(new ECS.DescribeTasksCommand(i)),
-      },
-      sqs: { sendMessage: (i) => sqsc.send(new SQS.SendMessageCommand(i)) },
-      now: Date.now,
-      env: process.env,
-    });
-  }
+  if (!live) live = createLiveHandler();
   return live(event);
 };

@@ -121,13 +121,13 @@ function fakeEcs({ tasks = [], run } = {}) {
   };
 }
 
-function setup({ gh = fakeGitHub(), ec2 = fakeEc2(), ecs = fakeEcs(), env = ENV, now = () => T0 } = {}) {
+function setup({ gh = fakeGitHub(), ec2 = fakeEc2(), ecs = fakeEcs(), runServiceTask, env = ENV, now = () => T0 } = {}) {
   const logs = [];
   const sent = [];
   const sqs = { sendMessage: async (input) => { sent.push(input); return {}; } };
   const handler = createHandler({
     secret: { get: async () => ({ app_id: 42, private_key: PEM, webhook_secret: 'w' }) },
-    fetch: gh.fetch, ec2, ecs, sqs, now, env, log: (l) => logs.push(l),
+    fetch: gh.fetch, ec2, ecs, sqs, now, env, runServiceTask, log: (l) => logs.push(l),
   });
   return { handler, gh, ec2, ecs, sqs: sent, logs };
 }
@@ -518,6 +518,59 @@ const fgSpot = (vcpus) => ({ capacity: 'ci-fargate-spot', vcpus });
 const fg = (vcpus) => ({ capacity: 'ci-fargate', vcpus });
 const FGOD_MSG = { ...FG_MSG, label: 'ci-fargate', labels: ['self-hosted', 'ci-fargate', 'ci-cpu-4', 'x64'] };
 const ran = (ecs) => ecs.calls.some((c) => c[0] === 'runTask');
+
+const SERVICE = { ...FGOD_MSG, labels: [...FGOD_MSG.labels, 'ci-services', 'ci-job-444-2-service-0'] };
+
+test('one launcher selects the standard runner or the listener after the same JIT and budget checks', async () => {
+  const calls = [];
+  const {handler, ecs, gh, sqs, logs} = setup({
+    runServiceTask: async (...args) => {
+      calls.push(args);
+      return {tasks: [{taskArn: 'arn:service'}]};
+    },
+  });
+  assert.deepEqual(await handler(sqsEvent(SERVICE)), {batchItemFailures: []});
+  assert.equal(calls.length, 1);
+  assert.equal(ran(ecs), false);
+  const [request, environment, jit] = calls[0];
+  assert.equal(jit, JIT);
+  assert.ok(!JSON.stringify(request).includes(JIT));
+  assert.equal(request.tags.find(t => t.key === 'ci-runner:runner-id').value, '77');
+  assert.deepEqual(gh.calls.find(c => c.key.endsWith('generate-jitconfig')).body.labels, SERVICE.labels);
+  assert.deepEqual(JSON.parse(sqs[0].MessageBody).labels, SERVICE.labels);
+  assert.ok(!JSON.stringify({sqs, logs}).includes(JIT));
+
+  assert.deepEqual(await handler(sqsEvent(FGOD_MSG)), {batchItemFailures: []});
+  assert.equal(calls.length, 1);
+  const classic = runTaskInput(ecs);
+  assert.deepEqual(classic.networkConfiguration, request.networkConfiguration);
+  assert.deepEqual(classic.capacityProviderStrategy, request.capacityProviderStrategy);
+  assert.deepEqual(classic.overrides.containerOverrides[0].command, ['./run.sh', '--jitconfig', JIT]);
+  assert.deepEqual(classic.overrides.containerOverrides[0].environment, environment);
+  assert.equal(classic.overrides.cpu, request.overrides.cpu);
+});
+
+test('a service job waits behind the shared Fargate budget before runner registration', async () => {
+  const s = setup({ecs: fakeEcs({tasks: [fg(8)]}), runServiceTask: async () => assert.fail('over budget')});
+  assert.deepEqual(await s.handler(sqsEvent(SERVICE)), {batchItemFailures: []});
+  assert.ok(!s.gh.keys().some(k => k.endsWith('generate-jitconfig')));
+  assert.equal(s.sqs[0].DelaySeconds, 60);
+  assert.deepEqual(JSON.parse(s.sqs[0].MessageBody).labels, SERVICE.labels);
+});
+
+test('a service job cannot fall through to an ordinary runner', async () => {
+  const s = setup();
+  await s.handler(sqsEvent(SERVICE));
+  assert.deepEqual(s.gh.calls, []);
+  assert.equal(ran(s.ecs), false);
+});
+
+test('a failed service launch unregisters the runner and fails that SQS record', async () => {
+  const s = setup({runServiceTask: async () => { throw Error('launch failed'); }});
+  assert.deepEqual(await s.handler(sqsEvent(SERVICE)), {batchItemFailures: [{itemIdentifier: 'm0'}]});
+  assert.ok(s.gh.keys().includes('DELETE /orgs/zeroae/actions/runners/77'));
+  assert.equal(s.sqs.length, 0);
+});
 
 test('the Fargate budget lists the cluster\'s tasks, running and told to stop, and reads their tags', async () => {
   const ecs = fakeEcs({ tasks: [fgSpot(4), fgSpot(2), { ...fgSpot(2), desired: 'STOPPED' }] });
