@@ -70,7 +70,7 @@ function jobLabelFault(labels, job) {
   return null;
 }
 
-function createHandler({ secret, queue, notifier, env, log = console.log }) {
+function createHandler({ secret, queue, notifier, env, log = console.log, routingLabels = (repo, job) => job.labels }) {
   let key; // the webhook secret, cached once the App exists
 
   // The job id a runner of this stack was launched for, from its name
@@ -128,7 +128,9 @@ function createHandler({ secret, queue, notifier, env, log = console.log }) {
     if (p.action === 'in_progress') return logSwap(repo, job);
     if (p.action === 'completed') return reportSuccess(p, repo, job);
     if (p.action !== 'queued') return reply(200, 'ignored: action');
-    const shape = shapeOf(job.labels);
+    // A scoped deployment can consume its routing labels here. Keep every
+    // original label on the message for JIT registration and job matching.
+    const shape = shapeOf(routingLabels(repo, job));
     if (!shape) return reply(200, 'ignored: labels');
     // A job with no job label breaks the label contract, as one with no size
     // does, but unlike a job outside our shape it is ours: the log says why.

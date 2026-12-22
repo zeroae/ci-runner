@@ -1,0 +1,254 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One isolated webhook, queue and launcher for classic and service jobs
+Parameters:
+  CodeBucket: {Type: String}
+  CodeKey: {Type: String}
+  Vpc: {Type: 'AWS::EC2::VPC::Id'}
+  Subnet: {Type: 'AWS::EC2::Subnet::Id'}
+  Image: {Type: String}
+  RepositoryArn: {Type: String}
+  CanaryRepo: {Type: String}
+  GitHubOrg: {Type: String}
+  AppSecretArn: {Type: String}
+  InstallationId: {Type: String, AllowedPattern: '[0-9]+'}
+  RunnerGroup: {Type: String}
+  ArtifactUrl: {Type: String, NoEcho: true}
+  ArtifactSha: {Type: String}
+  LeaseProbeSeconds: {Type: String, Default: '360', AllowedValues: ['360', '720']}
+Conditions:
+  LongLeaseProbe: !Equals [!Ref LeaseProbeSeconds, '720']
+Resources:
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties: {CapacityProviders: [FARGATE]}
+  JobGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties: {GroupDescription: Outbound worker, VpcId: !Ref Vpc}
+  JobQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: !If [LongLeaseProbe, 5400, 2700]
+      SqsManagedSseEnabled: true
+      RedrivePolicy: {deadLetterTargetArn: !GetAtt DeadLetters.Arn, maxReceiveCount: 5}
+  DeadLetters:
+    Type: AWS::SQS::Queue
+    Properties: {SqsManagedSseEnabled: true}
+  GithubKey:
+    Type: AWS::SecretsManager::Secret
+    Properties: {GenerateSecretString: {ExcludePunctuation: true, PasswordLength: 48}}
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 1}
+  ApiLog:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 1}
+  LauncherLog:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 1}
+  Classic:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${AWS::StackName}-runner'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '2048'
+      Memory: '8192'
+      EphemeralStorage: {SizeInGiB: 50}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: runner
+          Image: !Ref Image
+          Essential: true
+          EntryPoint: [/usr/local/bin/ci-runner-idle-exit]
+          Command: [./run.sh]
+          LinuxParameters: {InitProcessEnabled: true}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: runner}
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-exec'
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole', Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}}
+      Policies:
+        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-exec'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'ecr:GetAuthorizationToken', Resource: '*'}
+              - {Effect: Allow, Action: ['ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchCheckLayerAvailability'], Resource: !Ref RepositoryArn}
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt Logs.Arn}
+              - Effect: Allow
+                Action: 'secretsmanager:GetSecretValue'
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
+INLINE_DEFINITIONS
+  LauncherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-launcher'
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/ZAEPowerUserBoundary'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-launcher'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !Ref AppSecretArn}
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:SendMessage]
+                Resource: !GetAtt JobQueue.Arn
+              - Effect: Allow
+                Action: ecs:ListTasks
+                Resource: '*'
+                Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
+              - Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*'
+              - Effect: Allow
+                Action: ecs:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*'
+                Condition: {StringEquals: {'ecs:CreateAction': RunTask}}
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt LauncherLog.Arn}
+              - Effect: Allow
+                Action: [secretsmanager:CreateSecret, secretsmanager:TagResource, secretsmanager:DescribeSecret, secretsmanager:DeleteSecret]
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
+                Condition: {StringEquals: {'aws:CalledViaLast': cloudformation.amazonaws.com}}
+              - Effect: Allow
+                Action: secretsmanager:PutSecretValue
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*'
+              - {Effect: Allow, Action: 'iam:PassRole', Resource: !GetAtt ExecutionRole.Arn, Condition: {StringEquals: {'iam:PassedToService': ecs-tasks.amazonaws.com}}}
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource:
+                  - !Ref Classic
+                  - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-job:*'
+                Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
+              - Effect: Allow
+                Action: [cloudformation:CreateStack, cloudformation:DescribeStacks, cloudformation:DeleteStack, cloudformation:DescribeStackEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*'
+              - Effect: Allow
+                Action: ecs:RegisterTaskDefinition
+                Resource: '*'
+                Condition: {StringEquals: {'aws:RequestTag/ci-runner:stack': !Ref 'AWS::StackName'}}
+              - Effect: Allow
+                Action: ecs:DeregisterTaskDefinition
+                Resource: '*'
+                # ECS accepts deregistration only on "*". Restrict it to the stack-scoped CloudFormation path.
+                Condition: {StringEquals: {'aws:CalledViaLast': cloudformation.amazonaws.com, 'aws:RequestedRegion': !Ref 'AWS::Region'}}
+              - Effect: Allow
+                Action: [ecs:TagResource, ecs:UntagResource, ecs:ListTagsForResource]
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-job:*'
+              - Effect: Allow
+                Action: ecs:DescribeTaskDefinition
+                Resource: '*'
+  Launcher:
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: prototypes/fargate-dispatch/index.handler
+      Runtime: nodejs22.x
+      Timeout: !If [LongLeaseProbe, 900, 450]
+      MemorySize: 1536
+      Role: !GetAtt LauncherRole.Arn
+      LoggingConfig: {LogGroup: !Ref LauncherLog}
+      Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref CodeKey}
+      Environment:
+        Variables:
+          CLUSTER: !Ref Cluster
+          CLUSTER_ARN: !GetAtt Cluster.Arn
+          BLUEPRINT: !Ref Blueprint
+          LEASE_PROBE_SECONDS: !Ref LeaseProbeSeconds
+          TASK_DEFINITION: !Ref Classic
+          SUBNET_IDS: !Ref Subnet
+          SUBNET_AZ_IDS: 'unused-for-x64'
+          SECURITY_GROUP_ID: !Ref JobGroup
+          STACK_NAME: !Ref 'AWS::StackName'
+          QUEUE_URL: !Ref JobQueue
+          SECRET_ARN: !Ref AppSecretArn
+          GITHUB_ORG: !Ref GitHubOrg
+          RUNNER_GROUP: !Ref RunnerGroup
+          FARGATE_VCPU_CAP: '8'
+  QueueSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref Launcher
+      EventSourceArn: !GetAtt JobQueue.Arn
+      BatchSize: 1
+      FunctionResponseTypes: [ReportBatchItemFailures]
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'PowerUserPB-${AWS::StackName}-api'
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: !Sub 'PowerUserPB-${AWS::StackName}-api'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !Ref GithubKey}
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt ApiLog.Arn}
+              - {Effect: Allow, Action: 'sqs:SendMessage', Resource: !GetAtt JobQueue.Arn}
+  Webhook:
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: prototypes/fargate-dispatch/api.handler
+      Runtime: nodejs22.x
+      Timeout: 10
+      MemorySize: 512
+      Role: !GetAtt ApiRole.Arn
+      LoggingConfig: {LogGroup: !Ref ApiLog}
+      Environment:
+        Variables:
+          GITHUB_ORG: !Ref GitHubOrg
+          CANARY_REPO: !Ref CanaryRepo
+          INSTALLATION_ID: !Ref InstallationId
+          STACK_NAME: !Ref 'AWS::StackName'
+          GITHUB_KEY: !Ref GithubKey
+          QUEUE_URL: !Ref JobQueue
+      Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref CodeKey}
+  WebhookUrl:
+    Type: AWS::Lambda::Url
+    Properties: {TargetFunctionArn: !Ref Webhook, AuthType: NONE}
+  UrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties: {FunctionName: !Ref Webhook, Action: 'lambda:InvokeFunctionUrl', Principal: '*', FunctionUrlAuthType: NONE}
+  UrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    # Serialize the two writes to the function policy on creation and teardown.
+    DependsOn: UrlPermission
+    Properties: {FunctionName: !Ref Webhook, Action: 'lambda:InvokeFunction', Principal: '*', InvokedViaFunctionUrl: true}
+  JobStopped:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: [ECS Task State Change]
+        detail:
+          clusterArn: [!GetAtt Cluster.Arn]
+          group: [!Sub 'family:${AWS::StackName}-job']
+          lastStatus: [STOPPED]
+      Targets: [{Id: Cleanup, Arn: !GetAtt Launcher.Arn}]
+  InvokeCleanup:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Launcher
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt JobStopped.Arn
+Outputs:
+  Api: {Value: !GetAtt WebhookUrl.FunctionUrl}
+  Cluster: {Value: !Ref Cluster}
+  Queue: {Value: !Ref JobQueue}
+  DeadLetters: {Value: !Ref DeadLetters}
+  GithubKey: {Value: !Ref GithubKey}
+  Logs: {Value: !Ref Logs}
+  ApiLog: {Value: !Ref ApiLog}
+  LauncherLog: {Value: !Ref LauncherLog}

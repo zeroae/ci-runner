@@ -1,0 +1,15 @@
+import json
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+template = (root / 'template.yaml').read_text()
+jobs = (root / 'job.yaml').read_text()
+bootstrap = """set -eu
+curl -fsSL --retry 3 "$ARTIFACT_URL" -o /tmp/artifact.tgz
+echo "$ARTIFACT_SHA  /tmp/artifact.tgz" | sha256sum -c -
+sudo mkdir -p /opt/ci-probe
+sudo tar xzf /tmp/artifact.tgz -C /opt/ci-probe
+unset ARTIFACT_URL ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT
+exec /usr/bin/python3 /opt/ci-probe/executor.py"""
+print(template.replace('INLINE_DEFINITIONS', jobs.replace('JOB_RESOURCE', 'Blueprint'))
+    .replace('INLINE_EXECUTOR', json.dumps(bootstrap)))

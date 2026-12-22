@@ -1,0 +1,233 @@
+diff --git a/src/Runner.Listener/JobDispatcher.cs b/src/Runner.Listener/JobDispatcher.cs
+index dcc8966..e983188 100644
+--- a/src/Runner.Listener/JobDispatcher.cs
++++ b/src/Runner.Listener/JobDispatcher.cs
+@@ -62,4 +62,5 @@ namespace GitHub.Runner.Listener
+
+         private bool _isRunServiceJob;
++        private bool _handoffCancelled;
+
+         public override void Initialize(IHostContext hostContext)
+@@ -150,4 +151,6 @@ namespace GitHub.Runner.Listener
+             else
+             {
++                // Only an explicit server cancellation can finish a pending handoff.
++                _handoffCancelled = Environment.GetEnvironmentVariable("CI_PLAN_JOB") != null;
+                 if (workerDispatcher.Cancel(jobCancelMessage.Timeout))
+                 {
+@@ -403,4 +406,5 @@ namespace GitHub.Runner.Listener
+                         // renew job request task complete means we run out of retry for the first job request renew.
+                         Trace.Info($"Unable to renew job request for job {message.JobId} for the first time, stop dispatching job to worker.");
++                        term.WriteLine("Initial lease renewal failed. No worker started.");
+                         return TaskResult.Abandoned;
+                     }
+@@ -421,4 +425,42 @@ namespace GitHub.Runner.Listener
+                     HostContext.WritePerfCounter($"JobRequestRenewed_{requestId.ToString()}");
+
++                    var handoff = Environment.GetEnvironmentVariable("CI_PLAN_JOB");
++                    if (handoff != null)
++                    {
++                        // Lambda only maintains the assignment. Never start a worker here.
++                        try
++                        {
++                            File.WriteAllText(Path.Combine(handoff, "services"), Runner.ServiceLayout(message));
++                            File.WriteAllText(Path.Combine(handoff, "job"), JsonUtility.ToString(message));
++                            File.WriteAllText(Path.Combine(handoff, "ready"), "");
++                            while (!renewJobRequest.IsCompleted && !jobRequestCancellationToken.IsCancellationRequested)
++                            {
++                                if (File.Exists(Path.Combine(handoff, "done")))
++                                {
++                                    return TaskResult.Succeeded;
++                                }
++                                await Task.Delay(200);
++                            }
++                            if (_handoffCancelled && !File.Exists(Path.Combine(handoff, "release")))
++                            {
++                                // No worker exists yet to report the cancellation.
++                                var server = await GetRunServerAsync(systemConnection);
++                                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
++                                await server.CompleteJobAsync(message.Plan.PlanId, message.JobId, TaskResult.Canceled,
++                                    outputs: null, stepResults: null, jobAnnotations: null, environmentUrl: null,
++                                    telemetry: null, billingOwnerId: message.BillingOwnerId,
++                                    infrastructureFailureCategory: null, token: timeout.Token);
++                                return TaskResult.Canceled;
++                            }
++                            return TaskResult.Abandoned;
++                        }
++                        finally
++                        {
++                            File.WriteAllText(Path.Combine(handoff, "stopped"), "");
++                            lockRenewalTokenSource.Cancel();
++                            await renewJobRequest;
++                        }
++                    }
++
+                     Task<int> workerProcessTask = null;
+                     object _outputLock = new();
+@@ -759,8 +801,14 @@ namespace GitHub.Runner.Listener
+                 {
+                     var renewResponse = await runServer.RenewJobAsync(planId, jobId, token);
++                    var handoff = Environment.GetEnvironmentVariable("CI_PLAN_JOB");
++                    if (handoff != null)
++                    {
++                        File.WriteAllText(Path.Combine(handoff, "renewed"), renewResponse.LockedUntil.ToString("O"));
++                    }
+                     Trace.Info($"Successfully renew job {jobId}, job is valid till {renewResponse.LockedUntil}");
+
+                     if (!firstJobRequestRenewed.Task.IsCompleted)
+                     {
++                        Console.WriteLine($"Initial lease renewal succeeded until {renewResponse.LockedUntil:O}.");
+                         // fire first renew succeed event.
+                         firstJobRequestRenewed.TrySetResult(0);
+@@ -779,4 +827,5 @@ namespace GitHub.Runner.Listener
+                 {
+                     // no need for retry. the job is not valid anymore.
++                    Console.WriteLine("RunService no longer recognizes this job.");
+                     Trace.Info($"TaskAgentJobNotFoundException received when renew job {jobId}, job is no longer valid, stop renew job request.");
+                     return;
+diff --git a/src/Runner.Listener/Runner.cs b/src/Runner.Listener/Runner.cs
+index 31c8713..cbe306d 100644
+--- a/src/Runner.Listener/Runner.cs
++++ b/src/Runner.Listener/Runner.cs
+@@ -11,4 +11,7 @@ using System.Text;
+ using System.Threading;
+ using System.Threading.Tasks;
++using GitHub.DistributedTask.Pipelines.ContextData;
++using GitHub.DistributedTask.Pipelines.ObjectTemplating;
++using GitHub.DistributedTask.ObjectTemplating;
+ using GitHub.DistributedTask.WebApi;
+ using GitHub.Runner.Common;
+@@ -32,4 +35,46 @@ namespace GitHub.Runner.Listener
+     public sealed class Runner : RunnerService, IRunner
+     {
++        // The bootstrapper needs the public service layout before ECS can start the worker.
++        // Only public layout data belongs in the task definition.
++        internal static string ServiceLayout(Pipelines.AgentJobRequestMessage message)
++        {
++            var values = new DictionaryContextData();
++            foreach (var pair in message.ContextData)
++            {
++                values[pair.Key] = pair.Value;
++            }
++
++            var evaluator = new PipelineTemplateEvaluator(
++                new EmptyTraceWriter(), PipelineTemplateSchemaFactory.GetSchema(), message.FileTable);
++            var services = evaluator.EvaluateJobServiceContainers(message.JobServiceContainers, values, null);
++            if (services == null || evaluator.EvaluateJobContainer(message.JobContainer, values, null) != null)
++            {
++                throw new NotSupportedException("The prototype takes host jobs with services.");
++            }
++
++            var enabled = services.Select(pair => pair.Value).Where(service => service != null).ToList();
++            if (enabled.Any(service => service.Credentials != null || service.Environment?.Count > 0 ||
++                !string.IsNullOrEmpty(service.Options) || !string.IsNullOrEmpty(service.Command) ||
++                !string.IsNullOrEmpty(service.Entrypoint)))
++            {
++                throw new NotSupportedException("Only public service images, ports and named volumes are supported.");
++            }
++
++            return JsonUtility.ToString(enabled.Select(service => new
++            {
++                image = service.Image,
++                ports = service.Ports ?? new List<string>(),
++                volumes = service.Volumes ?? new List<string>(),
++            }));
++        }
++
++        private static async Task WaitForRelease(string root, CancellationToken token)
++        {
++            while (!File.Exists(Path.Combine(root, "release")))
++            {
++                await Task.Delay(200, token);
++            }
++        }
++
+         private IMessageListener _listener;
+         private ITerminal _term;
+@@ -509,8 +554,22 @@ namespace GitHub.Runner.Listener
+                     Task<bool> selfUpdateTask = null;
+                     bool runOnceJobReceived = false;
++                    var handoff = Environment.GetEnvironmentVariable("CI_PLAN_JOB");
++                    Task release = handoff == null ? null : WaitForRelease(handoff, messageQueueLoopTokenSource.Token);
+                     jobDispatcher = HostContext.CreateService<IJobDispatcher>();
+
+                     jobDispatcher.JobStatus += _listener.OnJobStatus;
+
++                    // The task has a fresh connection for the same ephemeral runner.
++                    // Dispatch the assignment once, before polling for cancellation.
++                    if (Environment.GetEnvironmentVariable("CI_RESUME_JOB") == "1")
++                    {
++                        Environment.SetEnvironmentVariable("CI_RESUME_JOB", null);
++                        var path = Path.Combine(HostContext.GetDirectory(WellKnownDirectory.Root), ".assigned-job");
++                        var job = StringUtil.ConvertFromJson<Pipelines.AgentJobRequestMessage>(File.ReadAllText(path));
++                        File.Delete(path);
++                        runOnceJobReceived = true;
++                        jobDispatcher.Run(job, runOnce: true);
++                    }
++
+                     while (!HostContext.RunnerShutdownToken.IsCancellationRequested)
+                     {
+@@ -569,5 +628,19 @@ namespace GitHub.Runner.Listener
+                             {
+                                 Trace.Verbose("One time used runner has start running its job, waiting for getNextMessage or the job to finish.");
+-                                Task completeTask = await Task.WhenAny(getNextMessage, jobDispatcher.RunOnceJobCompleted.Task);
++                                Task completeTask = release == null
++                                    ? await Task.WhenAny(getNextMessage, jobDispatcher.RunOnceJobCompleted.Task)
++                                    : await Task.WhenAny(getNextMessage, jobDispatcher.RunOnceJobCompleted.Task, release);
++                                if (completeTask == release)
++                                {
++                                    // Free the broker session for ECS. Keep the independent job
++                                    // renewal loop running until the launcher observes takeover.
++                                    messageQueueLoopTokenSource.Cancel();
++                                    try { await getNextMessage; }
++                                    catch (OperationCanceledException) { }
++                                    await _listener.DeleteSessionAsync();
++                                    skipSessionDeletion = true;
++                                    await jobDispatcher.RunOnceJobCompleted.Task;
++                                    return Constants.Runner.ReturnCode.Success;
++                                }
+                                 if (completeTask == jobDispatcher.RunOnceJobCompleted.Task)
+                                 {
+@@ -760,4 +833,8 @@ namespace GitHub.Runner.Listener
+
+                                     // Dispatch
++                                    if (handoff != null && (!settings.Ephemeral || !runOnce))
++                                    {
++                                        throw new InvalidOperationException("Handoff requires an ephemeral runner.");
++                                    }
+                                     jobDispatcher.Run(jobRequestMessage, runOnce);
+
+diff --git a/src/Test/L0/Listener/JobDispatcherL0.cs b/src/Test/L0/Listener/JobDispatcherL0.cs
+index a160ffb..b37f75e 100644
+--- a/src/Test/L0/Listener/JobDispatcherL0.cs
++++ b/src/Test/L0/Listener/JobDispatcherL0.cs
+@@ -692,4 +692,29 @@ namespace GitHub.Runner.Common.Tests.Listener
+         }
+
++        [Fact]
++        public async Task ExpiredInitialRunServiceLease()
++        {
++            using var hc = new TestHostContext(this);
++            hc.SetSingleton<IJobNotification>(new Mock<IJobNotification>().Object);
++            hc.SetSingleton<IRunServer>(_runServer.Object);
++            hc.SetSingleton<IConfigurationStore>(_configurationStore.Object);
++            hc.EnqueueInstance<IProcessChannel>(_processChannel.Object);
++            _configurationStore.Setup(x => x.GetSettings()).Returns(new RunnerSettings { PoolId = 1 });
++            _runServer.Setup(x => x.RenewJobAsync(It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
++                .ThrowsAsync(new TaskOrchestrationJobNotFoundException("expired"));
++            var dispatcher = new JobDispatcher();
++            dispatcher.Initialize(hc);
++            EnableRunServiceJobForJobDispatcher(dispatcher);
++            var message = GetAgentJobRequestMessage();
++            var connection = GetServiceEndpoint();
++            connection.Name = WellKnownServiceEndpointNames.SystemVssConnection;
++            message.Resources.Endpoints.Add(connection);
++            var run = typeof(JobDispatcher).GetMethod("RunOnceAsync", BindingFlags.Instance | BindingFlags.NonPublic);
++            await (Task)run.Invoke(dispatcher, new object[] {message, "", null, CancellationToken.None, CancellationToken.None});
++            Assert.Equal(TaskResult.Abandoned, await dispatcher.RunOnceJobCompleted.Task);
++            _runServer.Verify(x => x.RenewJobAsync(message.Plan.PlanId, message.JobId, It.IsAny<CancellationToken>()), Times.Once);
++            _processChannel.Verify(x => x.StartServer(It.IsAny<StartProcessDelegate>()), Times.Never);
++        }
++
+         [Fact]
+         [Trait("Level", "L0")]
