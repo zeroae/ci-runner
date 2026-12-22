@@ -218,6 +218,8 @@ INLINE_DEFINITIONS
     Properties: {FunctionName: !Ref Webhook, Action: 'lambda:InvokeFunctionUrl', Principal: '*', FunctionUrlAuthType: NONE}
   UrlInvokePermission:
     Type: AWS::Lambda::Permission
+    # Serialize the two writes to the function policy on creation and teardown.
+    DependsOn: UrlPermission
     Properties: {FunctionName: !Ref Webhook, Action: 'lambda:InvokeFunction', Principal: '*', InvokedViaFunctionUrl: true}
   JobStopped:
     Type: AWS::Events::Rule

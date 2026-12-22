@@ -8,7 +8,7 @@ jobs:
       fail-fast: false
       matrix:
         flavor: MATRIX_VALUES
-    runs-on: [self-hosted, PROBE_LABEL, ci-fargate, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-service-${{ strategy.job-index }}"]
+    runs-on: [self-hosted, PROBE_LABEL, ci-fargate, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-SERVICE_KEY-${{ strategy.job-index }}"]
     timeout-minutes: 30
     services:
       web:

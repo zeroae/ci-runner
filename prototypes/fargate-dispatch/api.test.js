@@ -109,6 +109,25 @@ test('one ephemeral runner hands off once without putting its bootstrap in the t
   assert.equal(require('node:fs').existsSync(dir),false);
 });
 
+test('only the first lease probe attempt waits before launching the task', async () => {
+  const events = [];
+  const handle = serviceRunner({
+    register:async root => {
+      events.push('assigned');
+      writeFileSync(root+'/services','[]');
+      writeFileSync(root+'/job','{}');
+      for (const name of ['.runner','.credentials','.credentials_rsaparams']) writeFileSync(root+'/'+name,'test');
+    },
+    delay:async ms => events.push(ms),
+    launch:async () => events.push('launch'),
+  });
+  for (const key of ['1-lease','2-lease','1-service']) {
+    await handle({tags:[{key:'ci-runner:labels',value:'self-hosted ci-services ci-job-123-'+key+'-0'}]}, [], 'test-jit');
+    assert.deepEqual(events.splice(0), key === '1-lease'
+      ? ['assigned',360000,'launch'] : ['assigned','launch']);
+  }
+});
+
 test('only a stopped worker in this cluster can trigger cleanup of its own job stack', async () => {
   const env = {CLUSTER_ARN:'test-cluster', STACK_NAME:'probe'};
   const startedBy = randomUUID();

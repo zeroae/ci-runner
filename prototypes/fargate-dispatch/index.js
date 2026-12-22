@@ -20,7 +20,7 @@ async function acquire(root, jitConfig) {
   if ((await once(child, 'close'))[0] !== 0) throw Error('Listener failed during acquisition');
 }
 
-function serviceRunner({register = acquire, launch}) {
+function serviceRunner({register = acquire, launch, delay = sleep}) {
   return async (request, environment, jitConfig) => {
     const root = fs.mkdtempSync('/tmp/probe-');
     try {
@@ -31,6 +31,16 @@ function serviceRunner({register = acquire, launch}) {
       const payload = gzipSync(JSON.stringify(bootstrap)).toString('base64');
       if (payload.length > 65536) throw Error('Assignment exceeds secret size limit');
       const layout = {nonce:randomUUID(), services:JSON.parse(read('services'))};
+      // Only the first attempt of queue.sh lease simulates a slow ECS launch.
+      // Leave renewal to the native dispatcher, including on the late task.
+      const labels = request.tags?.find(t => t.key === 'ci-runner:labels')?.value || '';
+      if (labels.split(' ').some(l => /^ci-job-\d+-1-lease-0$/.test(l))) {
+        const job = JSON.parse(bootstrap.job);
+        const until = Date.parse(job.lockedUntil ?? job.LockedUntil);
+        console.log('Lease probe: delaying launch 360s, assignment deadline',
+          until > 0 ? new Date(until).toISOString() : 'unavailable');
+        await delay(360000);
+      }
       return await launch(layout, payload, request, environment);
     } finally {
       fs.rmSync(root, {recursive:true, force:true});

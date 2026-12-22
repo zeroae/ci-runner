@@ -88,3 +88,19 @@ index 31c8713..067cb81 100644
                                      jobDispatcher.Run(jobRequestMessage, runOnce);
 
                                      // Run once?
+diff --git a/src/Runner.Listener/JobDispatcher.cs b/src/Runner.Listener/JobDispatcher.cs
+index dcc8966..e89edaa 100644
+--- a/src/Runner.Listener/JobDispatcher.cs
++++ b/src/Runner.Listener/JobDispatcher.cs
+@@ -404,2 +404,3 @@ namespace GitHub.Runner.Listener
+                         Trace.Info($"Unable to renew job request for job {message.JobId} for the first time, stop dispatching job to worker.");
++                        term.WriteLine("Initial lease renewal failed. No worker started.");
+                         return TaskResult.Abandoned;
+@@ -764,2 +765,3 @@ namespace GitHub.Runner.Listener
+                     {
++                        Console.WriteLine($"Initial lease renewal succeeded until {renewResponse.LockedUntil:O}.");
+                         // fire first renew succeed event.
+@@ -780,2 +782,3 @@ namespace GitHub.Runner.Listener
+                     // no need for retry. the job is not valid anymore.
++                    Console.WriteLine("RunService no longer recognizes this job.");
+                     Trace.Info($"TaskAgentJobNotFoundException received when renew job {jobId}, job is no longer valid, stop renew job request.");

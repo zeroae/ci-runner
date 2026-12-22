@@ -49,7 +49,13 @@ On 2026-12-22 UTC a single isolated deployment served one mixed workflow on Linu
 
 In a separate run of `./queue.sh long` at `e0e1613`, the shared launcher returned in 17.34 seconds, before the executor started. The five-minute SQS check saw the job in progress and returned in 257 ms. ECS still showed the original task at 907 seconds into the step. GitHub recorded exactly 930 seconds from 04:51:35 to 05:07:05 UTC on 2026-12-22. The job then verified the saved task ID, read both files through nginx and received Redis PONG. All three containers exited with code zero.
 
-Only the previous prototype at `637bac8` tested cancellation during handoff. The cancellation reached the task when it reconnected, before any workflow step ran.
+### Delayed startup and recovery
+
+In a separate canary on 2026-12-22 UTC, the launcher held the first assignment for 360 seconds before creating the job stack and calling ECS. During that interval GitHub showed the job in progress and the runner offline. The job reached setup 401 seconds after assignment. GitHub cancelled setup within one second, before any workflow step ran. Nobody requested cancellation. GitHub marked the attempt cancelled and sent no second queued event for it.
+
+Manually rerunning that workflow created a new job, job label and runner. It passed in 45 seconds, including the nginx and Redis checks. The workflow steps ran once across the two attempts. This demonstrates manual recovery after a late start. The initial assignment carried no usable lock deadline. Reaching setup means the native dispatcher got through its first renewal, so the cancellation alone cannot establish the expiry time.
+
+The previous prototype at `637bac8` tested an explicit cancellation during handoff. The cancellation reached the task when it reconnected, before any workflow step ran.
 
 ## Limits
 
@@ -68,7 +74,8 @@ Use Git, Docker, zip, AWS CLI, GitHub CLI, Node.js, Python and jq. Follow the re
 3. Run `./attach.sh` to create the signed repository hook. Save the branch printed by each queue command.
 4. Run `./queue.sh mixed` for a classic job alongside two service jobs. Each nginx sidecar must serve the task ID written by shell and JavaScript steps. The mainline job also checks Redis. Use `./queue.sh success` for the service matrix alone.
 5. Run `./queue.sh cancel` and cancel the workflow during the sleep. Check the actual step conclusion. Run `./queue.sh long` for a 930-second step. Compare enqueue events in `ApiLog`, launches in `LauncherLog` and job output in `Logs`.
-6. Wait for tasks to finish. Remove the saved branches and run `./destroy.sh` to delete the webhook, leftover registrations, job stacks, parent stack, task definition revisions and deployment artifacts.
+6. Run `./queue.sh lease` to delay the first attempt by six minutes. Check the assignment deadline in `LauncherLog`, the first renewal in `Logs` and the job conclusion in GitHub. If the attempt ends without running workflow steps, use `gh run rerun "$RUN_ID" -R "$CANARY_REPO"` to exercise the same workflow without the delay. Compare job IDs, runners and steps across attempts before removing the branch.
+7. Wait for tasks to finish. Remove the saved branches and run `./destroy.sh` to delete the webhook, leftover registrations, job stacks, parent stack, task definition revisions and deployment artifacts.
 
 ## Check the mixed run
 
