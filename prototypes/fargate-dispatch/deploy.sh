@@ -37,4 +37,5 @@ aws cloudformation deploy --stack-name "$STACK" --template-file "$tmp" --s3-buck
   --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset --parameter-overrides \
   "Subnet=$subnet" "Vpc=$vpc" "Image=$image@$digest" "RepositoryArn=$repoArn" "CanaryRepo=$CANARY_REPO" \
   "AppSecretArn=$(output AppSecretArn)" "RunnerGroup=$(param RunnerGroup)" "GitHubOrg=$org" "InstallationId=$installation" \
+  "LeaseProbeSeconds=${LEASE_PROBE_SECONDS:-360}" \
   "CodeBucket=$bucket" "CodeKey=$key" "ArtifactUrl=$url" "ArtifactSha=$sha"

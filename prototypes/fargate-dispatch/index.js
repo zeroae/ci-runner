@@ -20,7 +20,7 @@ async function acquire(root, jitConfig) {
   if ((await once(child, 'close'))[0] !== 0) throw Error('Listener failed during acquisition');
 }
 
-function serviceRunner({register = acquire, launch, delay = sleep}) {
+function serviceRunner({register = acquire, launch, delay = sleep, probeSeconds = 360}) {
   return async (request, environment, jitConfig) => {
     const root = fs.mkdtempSync('/tmp/probe-');
     try {
@@ -37,9 +37,9 @@ function serviceRunner({register = acquire, launch, delay = sleep}) {
       if (labels.split(' ').some(l => /^ci-job-\d+-1-lease-0$/.test(l))) {
         const job = JSON.parse(bootstrap.job);
         const until = Date.parse(job.lockedUntil ?? job.LockedUntil);
-        console.log('Lease probe: delaying launch 360s, assignment deadline',
+        console.log(`Lease probe: delaying launch ${probeSeconds}s, assignment deadline`,
           until > 0 ? new Date(until).toISOString() : 'unavailable');
-        await delay(360000);
+        await delay(probeSeconds * 1000);
       }
       return await launch(layout, payload, request, environment);
     } finally {
@@ -107,6 +107,6 @@ exports.handler = async event => {
     console.log('Reconciled stopped job', StackName);
     return;
   }
-  if (!launcher) launcher = createLiveHandler(serviceRunner({launch}));
+  if (!launcher) launcher = createLiveHandler(serviceRunner({launch, probeSeconds: Number(process.env.LEASE_PROBE_SECONDS)}));
   return launcher(event);
 };

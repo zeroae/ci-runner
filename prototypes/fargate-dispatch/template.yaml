@@ -14,6 +14,9 @@ Parameters:
   RunnerGroup: {Type: String}
   ArtifactUrl: {Type: String, NoEcho: true}
   ArtifactSha: {Type: String}
+  LeaseProbeSeconds: {Type: String, Default: '360', AllowedValues: ['360', '720']}
+Conditions:
+  LongLeaseProbe: !Equals [!Ref LeaseProbeSeconds, '720']
 Resources:
   Cluster:
     Type: AWS::ECS::Cluster
@@ -24,7 +27,7 @@ Resources:
   JobQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 2700
+      VisibilityTimeout: !If [LongLeaseProbe, 5400, 2700]
       SqsManagedSseEnabled: true
       RedrivePolicy: {deadLetterTargetArn: !GetAtt DeadLetters.Arn, maxReceiveCount: 5}
   DeadLetters:
@@ -149,7 +152,7 @@ INLINE_DEFINITIONS
     Properties:
       Handler: prototypes/fargate-dispatch/index.handler
       Runtime: nodejs22.x
-      Timeout: 450
+      Timeout: !If [LongLeaseProbe, 900, 450]
       MemorySize: 1536
       Role: !GetAtt LauncherRole.Arn
       LoggingConfig: {LogGroup: !Ref LauncherLog}
@@ -159,6 +162,7 @@ INLINE_DEFINITIONS
           CLUSTER: !Ref Cluster
           CLUSTER_ARN: !GetAtt Cluster.Arn
           BLUEPRINT: !Ref Blueprint
+          LEASE_PROBE_SECONDS: !Ref LeaseProbeSeconds
           TASK_DEFINITION: !Ref Classic
           SUBNET_IDS: !Ref Subnet
           SUBNET_AZ_IDS: 'unused-for-x64'
