@@ -26,7 +26,7 @@ The `runs-on` label that picks a CI runner's CPU architecture: `x64` or `arm64`.
 A CI runner's capacity, size and architecture together. Runners of the same shape are interchangeable.
 
 **Label contract**:
-The labels a job must carry to be served: `self-hosted`, exactly one capacity label, exactly one size label and exactly one architecture label, plus `linux` if the job wants it, and a job label. Nothing else is allowed. It holds on every capacity.
+The labels a job must carry to be served: `self-hosted`, exactly one capacity label, exactly one size label and exactly one architecture label, plus `linux` if the job wants it, the **service label** if it declares **service containers**, and a job label. Nothing else is allowed. It holds on every capacity.
 
 **Job label**:
 The `runs-on` label unique to one job: `ci-job-<run_id>-<run_attempt>-<job key>-<matrix index>`. The CI runner launched for the job registers with it, so it can take no job with another job label. The job key is written by hand, since `github.job` is empty inside `runs-on`.
@@ -45,6 +45,9 @@ _Avoid_: container job (that is `container:`, where the steps themselves run ins
 
 **Service job**:
 A job on a **Fargate capacity** that declares **service containers**. On an EC2 capacity, a job with services is an ordinary job.
+
+**Service label**:
+The `runs-on` label `ci-services`, which says a job declares **service containers**. A **service job** must carry it; on an EC2 capacity it changes nothing.
 
 **Handoff**:
 Passing a **service job** that GitHub has already assigned from the launcher to the job's own task, without GitHub seeing a change of **CI runner**.
