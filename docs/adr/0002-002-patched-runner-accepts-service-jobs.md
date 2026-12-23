@@ -4,7 +4,7 @@ Status: Proposed
 
 ECS fixes a task's containers when it starts, but GitHub sends a job's evaluated `services:` only to the runner that accepts the job. So for a service job, the launcher runs GitHub's runner with a patch of ours: it accepts the job, reads its services and keeps the job alive while the task starts, then the same runner carries on inside the task. We take on a patch to GitHub's internals because GitHub's own evaluation then covers every expression, secrets and earlier jobs' outputs included.
 
-Only a job that carries the `ci-services` label goes through the patched runner, because GitHub's queued event says nothing about services. The label is temporary: once the patched runner has proved itself and follows GitHub's releases on its own, every Fargate job can go through it and the label goes away.
+Only a job that carries the `ci-services` label goes through the patched runner, because GitHub's queued event says nothing about services. The label is temporary: it goes away, and every Fargate job goes through the patched runner, once two GitHub runner releases in a row have reached service jobs with no manual fix and service jobs have run for a month without one lost to the handoff.
 
 ## Considered Options
 
@@ -13,4 +13,4 @@ Only a job that carries the `ci-services` label goes through the patched runner,
 
 ## Consequences
 
-GitHub stops giving jobs to a runner 63 days after a newer version is available, or sooner for a critical security fix, so the weekly image build also patches, tests and publishes the patched runner, with no stack deploy. When the patch no longer applies, ordinary runners still update, service jobs stay on the last good version, and the build opens an issue. Once a job is accepted, GitHub does not queue it again: if the handoff fails, the job fails and must be re-run.
+GitHub stops giving jobs to a runner 63 days after a newer version is available, or sooner for a critical security fix, so the weekly image build also patches, tests and publishes the patched runner to S3, where the launcher fetches the live version, so an update or a rollback needs no stack deploy. A version goes live only after a real service job in the canary repo passes on it. When the patch no longer applies, or that job fails, ordinary runners still update, service jobs stay on the last good version, and the build opens an issue. Once a job is accepted, GitHub does not queue it again: if the handoff fails, the job fails and must be re-run.

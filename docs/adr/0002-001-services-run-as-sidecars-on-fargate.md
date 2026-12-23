@@ -9,6 +9,7 @@ A job on a Fargate capacity may declare `services:`. Its steps and its service c
 - **No services on Fargate** ([0001](0001-fargate-capacities-have-no-docker.md)): what we do today. It makes a job that needs only a database wait for an EC2 machine. This ADR replaces 0001, which is deleted with the change that builds this.
 - **Services in a second Fargate task**: they would have their own IP address and could not share a volume with the job.
 - **A rootless Docker daemon, or a remote builder**: a moving part in every job, for Docker features these jobs don't use.
+- **A CloudFormation stack per job** for its task definition and secret: the prototype did this, and it added about 10 s to a 50 s start. The launcher creates both directly, and the sweeper removes what is left behind.
 
 ## Consequences
 
