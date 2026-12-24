@@ -332,6 +332,28 @@ test('a GitHub call that hangs is given up long before the run\'s 60 s, and the 
   assert.deepEqual(terminated, ['i-old']);
 });
 
+test('a registration that GitHub refuses to remove doesn\'t keep the others, and fails the run', async () => {
+  const logs = [];
+  const gh = fakeGitHub([runner(40, 'ci-runner-a'), runner(41, 'ci-runner-b'), runner(42, 'ci-runner-c')]);
+  const refusing = (status) => (url, opts) => (url.endsWith('/runners/40') ? json(status, { message: 'no' }) : gh.fetch(url, opts));
+  const sweep = (status) => createHandler({ ec2: fakeEc2([]), secret: app, fetch: refusing(status), now: () => NOW, env, log: (l) => logs.push(l) })({});
+  await assert.rejects(sweep(422), /runners\/40: 422/);
+  assert.deepEqual(gh.deleted, [41, 42]);
+  assert.match(logs.join('\n'), /runner ci-runner-a \(id 40\) not removed: .*422 no/);
+  // One that is already gone is no failure.
+  assert.deepEqual((await sweep(404)).removed, [41, 42]);
+});
+
+test('a GitHub that hardly answers is not asked for every registration, so the job stacks still go in time', async () => {
+  const gh = fakeGitHub([40, 41, 42, 43].map((id) => runner(id, `ci-runner-${id}`)));
+  const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
+  let clock = NOW;
+  const fetch = async (url, opts) => { if (opts.method !== 'DELETE') return gh.fetch(url, opts); clock += 10e3; throw new Error('timed out'); };
+  await assert.rejects(sweepStacks({ cloudformation, secret: app, fetch, now: () => clock }), /timed out/);
+  assert.equal(clock - NOW, 20e3, 'of the run\'s 60 s');
+  assert.deepEqual(cloudformation.deleted, [stackOf(1)]);
+});
+
 // --- the stacks of service jobs ----------------------------------------------
 const sweepStacks = (deps) => createHandler({ ec2: fakeEc2([]), secret: noApp, fetch: assert.fail, now: () => NOW, env, log: () => {}, ...deps })({});
 const stackOf = (job) => `ci-runner-job-20261112100000-${job}`;

@@ -20,6 +20,8 @@ const RUNNER_ID_TAG = 'ci-runner:runner-id';
 // the launcher can run, so a launch is over by then.
 const GRACE_MS = 10 * 60 * 1000;
 const STAMP = /(?:^|-)(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:-|$)/;
+// How long a run goes on removing registrations, of its 60 s.
+const REMOVALS_MS = 20e3;
 const API = 'https://api.github.com';
 
 const b64u = (s) => Buffer.from(s).toString('base64url');
@@ -158,11 +160,26 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     const young = (r) => { const t = minted(r.name); return t !== undefined && now() - t < GRACE_MS; };
     const orphans = runners.filter((r) => r.status === 'offline' && !r.busy
       && !names.has(r.name) && !ids.has(String(r.id)) && !young(r));
+    const removed = [];
+    let failure;
+    // If GitHub is slow, the rest wait for the next run, so that this one still
+    // deletes the job stacks.
+    const end = now() + REMOVALS_MS;
     for (const r of orphans) {
-      await gh('DELETE', `/orgs/${org}/actions/runners/${r.id}`, token);
-      log(`sweeper: removed runner ${r.name} (id ${r.id})`);
+      if (now() >= end) break;
+      try {
+        await gh('DELETE', `/orgs/${org}/actions/runners/${r.id}`, token);
+        log(`sweeper: removed runner ${r.name} (id ${r.id})`);
+        removed.push(r.id);
+      } catch (err) {
+        // Already gone: an ephemeral runner's registration ends with its job.
+        if (err.status === 404) continue;
+        log(`sweeper: runner ${r.name} (id ${r.id}) not removed: ${err.message}`);
+        failure ??= err;
+      }
     }
-    return orphans.map((r) => r.id);
+    if (failure) throw failure;
+    return removed;
   }
 
   return async function handler() {
