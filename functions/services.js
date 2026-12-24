@@ -212,17 +212,16 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       fs.writeFileSync(path.join(files, `${name}.tmp`), text);
       fs.renameSync(path.join(files, `${name}.tmp`), path.join(files, name));
     };
-    const holds = () => !exited && !has('stopped');
+    // It runs, and has not reported how its job ended.
+    const running = () => !exited && !has('stopped');
     const lastWords = () => output.trim().split('\n').slice(-3).join(' | ');
     return {
-      holds,
+      running,
       lastWords,
-      // The job is accepted and renewed; false when GitHub gave it none by then.
-      async accepted(ms) {
-        await until(() => has('ready') || !holds(), ms);
-        if (has('ready')) return true;
-        if (holds()) return false;
-        throw new Error(`the patched runner stopped before it held the job: ${lastWords()}`);
+      // Whether it holds a job by then: one it has accepted, and renews.
+      async holdsWithin(ms) {
+        await until(() => has('ready') || !running(), ms);
+        return has('ready');
       },
       services: () => JSON.parse(fs.readFileSync(path.join(files, 'services'), 'utf8')),
       // The job's secret, as start.py reads it, with the task's archive.
@@ -233,9 +232,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       release: () => tell('release'),
       // Has the job reported failed on GitHub. A job no longer held can't be.
       async fail(message, ms) {
-        if (!holds()) return;
+        if (!running()) return;
         tell('failed', message);
-        await until(() => !holds(), ms);
+        await until(() => !running(), ms);
       },
       // Ends it at once, so that GitHub can't give it a job any more.
       async stop() {
@@ -322,7 +321,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // `unreported` unless GitHub shows the job as ended once it was told.
   async function giveUp(held, why, { runnerId, readJob, remaining }) {
     // If the patched runner has stopped, it may have just reported a cancellation.
-    let job = held.holds() ? await readJob().catch(() => undefined) : await readUntil(readJob, completed, remaining);
+    let job = held.running() ? await readJob().catch(() => undefined) : await readUntil(readJob, completed, remaining);
     // GitHub never moves an accepted job, so if ours is another runner's, ended
     // with none, or is still queued after a while, then this runner holds a job
     // without a job label: a swap.
@@ -330,7 +329,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     let swapped = elsewhere(job);
     if (!swapped && cancelled(job)) return { handoff: 'cancelled' };
     if (!swapped && started(job)) return { handoff: 'taken over' };
-    const told = held.holds() && (swapped || !completed(job));
+    const told = held.running() && (swapped || !completed(job));
     if (told) {
       await held.fail(swapped ? SWAPPED : why, Math.max(EXIT_MS, Math.min(REPORT_MS, remaining() - REPORTED_MARGIN_MS))).catch(() => {});
       // It may have been reporting a cancellation already, so what GitHub says counts.
@@ -340,6 +339,34 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     if (swapped) return { failure: 'GitHub gave the runner another job', unassigned: true };
     if (cancelled(job)) return { handoff: 'cancelled' };
     return { handoff: 'failed', why, ...(!(told && completed(job)) && { unreported: true }) };
+  }
+
+  // Waits for the runner to hold a job. `given` is whether it does, or GitHub
+  // shows ours as given to it all the same: that one never queues again, so it
+  // must end as a failed one, with the reason `why` it isn't held. Without
+  // `given`, `why` says what went wrong, and `unassigned` that GitHub gave none.
+  async function waitForJob(held, latest, runnerId) {
+    // Whatever its status: one cancelled since keeps the runner's id.
+    const isGiven = (job) => Boolean(job && job.runner_id === runnerId);
+    if (await held.holdsWithin(ACCEPT_MS)) return { given: true };
+    let given = false;
+    if (held.running()) {
+      // A job that arrives just as the wait ends is seen on GitHub, and waited
+      // for, or has arrived by the time GitHub has answered.
+      given = isGiven(await latest().catch(() => undefined));
+      if (await held.holdsWithin(given ? REPORT_MS : 0)) return { given: true };
+    }
+    const crash = held.running() ? undefined : `the patched runner stopped before it held the job: ${held.lastWords()}`;
+    const notHeld = { given: true, why: crash || 'the patched runner did not take the job GitHub gave it' };
+    if (given) return notHeld;
+    const notGiven = { given: false, why: crash || `GitHub gave the runner no job in ${ACCEPT_MS / 1000} s`, unassigned: !crash };
+    // Only a runner that is stopped can't be given the job any more.
+    await held.stop();
+    try {
+      return isGiven(await latest()) ? notHeld : notGiven;
+    } catch (e) {
+      return { given: false, why: `${notGiven.why}, and GitHub doesn't say whether it has one: ${e.message}` };
+    }
   }
 
   // Launches one service job: { name, runnerId, jitConfig } is its registration,
@@ -352,7 +379,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   return async function launchServiceJob(launch) {
     const { name, runnerId, jitConfig, arch, request, readJob, remaining } = launch;
     let held;
-    let accepted = false;
+    let given = false;
     let version;
     let task;
     try {
@@ -365,34 +392,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         const j = await readThroughErrors(readJob, remaining);
         return ours(j) || completed(j) ? j : readUntil(readJob, ours, remaining);
       };
-      // Whatever its status: one cancelled since keeps the runner's id.
-      const given = (j) => Boolean(j && j.runner_id === runnerId);
-      const notTaken = 'the patched runner did not take the job GitHub gave it';
-      let died;
-      try {
-        accepted = await held.accepted(ACCEPT_MS);
-        if (!accepted) {
-          // A job that arrives just as the wait ends is seen on GitHub, and waited
-          // for, or has arrived by the time GitHub has answered.
-          accepted = given(await latest().catch(() => undefined));
-          if (!accepted) accepted = await held.accepted(0);
-          else if (!(await held.accepted(REPORT_MS))) throw new Error(notTaken);
-        }
-      } catch (e) {
-        if (accepted) throw e;
-        died = e.message;
-      }
-      if (!accepted) {
-        // A job GitHub has given the runner never queues again, so it must end as
-        // a failed one. Only a runner that is stopped can't be given it any more.
-        const none = died || `GitHub gave the runner no job in ${ACCEPT_MS / 1000} s`;
-        await held.stop();
-        try {
-          accepted = given(await latest());
-        } catch (e) { throw new Error(`${none}, and GitHub doesn't say whether it has one: ${e.message}`); }
-        if (accepted) throw new Error(died || notTaken);
-        return { failure: none, unassigned: !died };
-      }
+      const wait = await waitForJob(held, latest, runnerId);
+      given = wait.given;
+      if (!given) return { failure: wait.why, unassigned: wait.unassigned };
+      if (wait.why) throw new Error(wait.why);
 
       const report = held.services();
       const refused = refusal(report, arch);
@@ -407,14 +410,14 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
       // A job cancelled or lost meanwhile gets no task.
       const job = await latest();
-      if (!held.holds()) throw new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
+      if (!held.running()) throw new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
       if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
       task = startedTask(await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }));
       return { ...await takeover(held, task, launch), task, version };
     } catch (e) {
       const why = String(e.message || e);
-      return accepted ? { ...await giveUp(held, why, launch), task, version } : { failure: why };
+      return given ? { ...await giveUp(held, why, launch), task, version } : { failure: why };
     } finally {
       if (held) await held.close().catch(() => {});
     }
