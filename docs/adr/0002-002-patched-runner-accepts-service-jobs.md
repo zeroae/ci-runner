@@ -1,6 +1,6 @@
 # A patched GitHub runner accepts a service job before its task exists
 
-Status: Proposed
+Status: Accepted
 
 ECS fixes a task's containers when it starts, but GitHub sends a job's evaluated `services:` only to the runner that accepts the job. So for a service job, the launcher runs GitHub's runner with a patch of ours: it accepts the job, reads its services and keeps the job alive while the task starts, then the same runner carries on inside the task. We take on a patch to GitHub's internals because GitHub's own evaluation then covers every expression, secrets and earlier jobs' outputs included.
 
