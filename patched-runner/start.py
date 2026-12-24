@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Resume a service job in its own task: the task's start script.
+
+It sits in handoff/ of an unpacked version, beside the runner's bin/. The job
+comes in WORKER_BOOTSTRAP, the job's secret: base64 of gzip of a JSON object
+with `job` (the assignment, as text) and the runner's three configuration
+files, each base64. Other keys are ignored.
+"""
+import base64
+import gzip
+import json
+import os
+from pathlib import Path
+
+CONFIGURATION = ('.runner', '.credentials', '.credentials_rsaparams')
+
+here = Path(__file__).resolve().parent
+os.chdir(here.parent)
+
+# Popped, so that neither the runner nor a step inherits it.
+bootstrap = json.loads(gzip.decompress(base64.b64decode(os.environ.pop('WORKER_BOOTSTRAP'))))
+files = {name: base64.b64decode(bootstrap[name]) for name in CONFIGURATION}
+files['.assigned-job'] = bootstrap['job'].encode()
+mask = os.umask(0o077)
+for name, content in files.items():
+    with open(name, 'xb') as f:
+        f.write(content)
+os.umask(mask)
+
+os.environ['CI_RESUME_JOB'] = '1'
+os.environ['ACTIONS_RUNNER_CONTAINER_HOOKS'] = str(here / 'hook.js')
+os.execv('bin/Runner.Listener', ['bin/Runner.Listener', 'run'])

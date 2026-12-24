@@ -273,6 +273,28 @@ test('the S3 gateway endpoint is on the stack\'s route table, with the default f
   assert.doesNotMatch(e, /PolicyDocument/);
 });
 
+// The published versions of the patched runner (patched-runner/).
+test('the runner bucket is private, encrypted, the stack\'s, kept on a stack delete, and never expires its objects', () => {
+  const b = resource('RunnerBucket');
+  assert.match(b, /^ {4}Type: AWS::S3::Bucket\n {4}DeletionPolicy: Retain\n {4}UpdateReplacePolicy: Retain\n/);
+  assert.match(b, /BucketName: !Sub "\$\{AWS::StackName\}-runners-\$\{AWS::AccountId\}"\n/);
+  assert.match(b, /SSEAlgorithm: AES256\n/);
+  for (const k of ['BlockPublicAcls', 'BlockPublicPolicy', 'IgnorePublicAcls', 'RestrictPublicBuckets']) assert.match(b, new RegExp(`${k}: true\\n`));
+  assert.match(b, /ObjectOwnership: BucketOwnerEnforced\n/);
+  assert.match(b, /Key: ci-runner:stack, Value: !Ref AWS::StackName/);
+  assert.doesNotMatch(b, /Lifecycle|Expiration/);
+  assert.match(template, /\n {2}RunnerBucketName:\n(?: {4}Description: .*\n)? {4}Value: !Ref RunnerBucket\n/);
+});
+
+test('the runner bucket refuses to overwrite a published version, whoever writes', () => {
+  const p = resource('RunnerBucketPolicy');
+  assert.match(p, /Bucket: !Ref RunnerBucket\n/);
+  const [deny, ...rest] = p.split(/\n {10}- Effect: /).slice(1);
+  assert.equal(rest.length, 0, 'one statement');
+  assert.match(deny, /^Deny\n {12}Principal: "\*"\n {12}Action: s3:PutObject\n {12}Resource: !Sub "\$\{RunnerBucket\.Arn\}\/versions\/\*"\n/);
+  assert.match(deny, /Condition:\n {14}"Null":\n {16}s3:if-none-match: "true"\n {14}Bool:\n {16}s3:ObjectCreationOperation: "true"\n$/);
+});
+
 test('the outputs name the artifact role, the broker and the bucket', () => {
   const outputs = template.split(/^Outputs:$/m)[1];
   assert.match(outputs, /\n {2}ArtifactRoleArn:\n[^]*?Value: !GetAtt ArtifactRole\.Arn\n/);

@@ -9,6 +9,8 @@ template.yaml               source template (valid YAML, with inline markers)
 functions/<name>.js         one Lambda each: one CommonJS file, no npm deps
 test/<name>.test.js         node --test tests, run against functions/<name>.js
 scripts/build-template.js   template.yaml -> build/template.yaml (git-ignored)
+patched-runner/             GitHub's runner with our patch, for service jobs: the patch, the
+                            task's start script and hook, their tests, build and publish
 ```
 
 ## Adding a Lambda
@@ -709,6 +711,91 @@ it is on `main`. Make an `image/` change its own commit, and land it on
 `main` before anything that needs it live. An integration branch that
 carries such commits (cherry-picked to `main`, then merged back) lands with
 a merge commit: a rebase would re-resolve every one of those conflicts.
+
+## The patched runner
+
+`patched-runner/` builds GitHub's runner with a patch of ours, so that a job
+can be accepted in one place and run in a task that starts later
+([ADR-0002-002](adr/0002-002-patched-runner-accepts-service-jobs.md)). No
+function uses it yet. The runbook's "Publish or roll back the patched runner"
+has the commands.
+
+- **`release.env`** names the GitHub release: version, commit and the x64
+  archive's SHA-256. The build checks all three.
+- **`listener.patch`** touches only the listener. Its logic is in the new file
+  `Handoff.cs`, called from `Runner.cs` and `JobDispatcher.cs`; its tests are
+  `HandoffL0.cs`, inside GitHub's own suite.
+- **`start.py`** and **`hook.js`** run in the task (below).
+- **`build.sh`** makes a version, **`publish.sh`** publishes it.
+  `.github/workflows/patched-runner.yml` tests and builds it on the pull
+  requests that touch it.
+
+**A version** is two files, because the listener runs without the worker and
+is a quarter of the size. Everything in them is GitHub's own build, but for
+our `Runner.Listener.dll` and `handoff/`:
+
+| Object in `RunnerBucketName` | Holds |
+|---|---|
+| `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
+| `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
+| `live` | the live version's name and a newline, such as `2.339.1-0123456789ab` |
+
+`functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
+`tar` or `gzip`.
+
+**Holding a job.** Run `<root>/bin/Runner.Listener run --jitconfig <config>`
+with `CI_HANDOFF_DIR` naming an empty folder, and with
+`DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` where there is no ICU, as in Lambda.
+The runner's root is the folder that holds `bin/`: it writes `.runner`,
+`.credentials` and `.credentials_rsaparams` there, so each job needs its own
+root. It never starts a worker. The two sides talk through files in the folder:
+
+| File | Written by | Meaning |
+|---|---|---|
+| `ready` | runner | the job is accepted and renewed once; `services` and `job` can be read |
+| `services` | runner | JSON: `{container, services: [{id, image, ports, settings}], error}` |
+| `job` | runner | the assignment, for the task. It holds the job's secrets |
+| `renewed` | runner | the time the assignment now lasts until, ISO 8601 in UTC; rewritten every minute |
+| `release` | launcher | the task was accepted by ECS: close the GitHub session, keep renewing |
+| `failed` | launcher | give up: report the job failed with this file's text |
+| `done` | launcher | the task has taken over: stop renewing and exit |
+| `stopped` | runner | the job is no longer held here |
+
+Write `failed` under another name and rename it, so the runner never reads
+half a message; the runner writes its own files that way.
+
+In `services`, GitHub's evaluator has run, with the contexts the worker gives
+it. `container` says whether the job declares `container:`. `ports` are as
+declared (`6379:6379` or `6379`). `settings` names the other settings a service
+uses (`command`, `credentials`, `entrypoint`, `env`, `options`, `volumes`) and
+never gives a value. A service whose image is empty is left out, as GitHub
+does. If the services don't evaluate, `error` is GitHub's message, with the
+job's secrets masked. The runner refuses nothing itself: what is unsupported is
+the launcher's to decide.
+
+A job cancelled on GitHub before `release` is reported cancelled by the runner.
+After it, the session is the task's, and so is the cancellation.
+
+**Resuming it in the task.** Unpack `task.tar.gz` and run `handoff/start.py`,
+with two variables:
+
+- `WORKER_BOOTSTRAP`, the job's secret: base64 of gzip of a JSON object with
+  `job` (the file's text) and `.runner`, `.credentials` and
+  `.credentials_rsaparams` (each file's base64). Other keys are ignored. The
+  script removes it from the environment, so no step inherits it.
+- `SERVICE_LAYOUT`, the `services` array the task was built from.
+
+The start script puts the files back, then becomes the runner, whose exit
+status is the task's. Before the first step the worker runs `hook.js` in place
+of Docker. It fails the job unless the services the worker evaluated have the
+same images and ports, in the same order, as `SERVICE_LAYOUT`; otherwise it
+tells the worker their ports, so `job.services.<id>.ports['6379']` works for
+both forms. It doesn't wait for a port to answer.
+
+**The bucket**, `RunnerBucket` (`${stack}-runners-<account id>`): SSE-S3, all
+public access blocked, no expiry, `DeletionPolicy: Retain`. Its policy refuses
+a write under `versions/` that carries no `If-None-Match`, so nobody can
+overwrite a published file.
 
 ## The artifact store
 

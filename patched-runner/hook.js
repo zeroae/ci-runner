@@ -1,0 +1,45 @@
+'use strict';
+// The container hook of a service job's task: the runner's worker runs it in
+// place of Docker, with a request on its input. The task already holds the
+// services, as sidecars, so this only checks that they are the ones the worker
+// evaluated, and tells it their ports. SERVICE_LAYOUT is the `services` the
+// task was built from: [{id, image, ports}].
+const fs = require('node:fs');
+
+const NO_DOCKER = 'A Fargate runner has no Docker: it runs services: only. Use ci-spot or ci-ondemand for container: jobs and Docker actions.';
+
+// A service listens on its container port, whichever form declared it.
+const portsOf = (mappings) => Object.fromEntries(mappings.map((m) => m.split(':').pop()).map((p) => [p, p]));
+
+function check(expected, { image, portMappings }) {
+  const compare = (what, worker, task) => {
+    if (JSON.stringify(worker) !== JSON.stringify(task)) {
+      throw new Error(`The service ${expected.id} differs from the task's: its ${what} is ${JSON.stringify(worker)}, the task has ${JSON.stringify(task)}.`);
+    }
+  };
+  compare('image', image, expected.image);
+  compare('ports', portMappings ?? [], expected.ports);
+}
+
+function main({ command, responseFile, args }) {
+  // ECS stops the services with the task.
+  if (command === 'cleanup_job') return;
+  if (command !== 'prepare_job' || args.container) throw new Error(NO_DOCKER);
+  const layout = JSON.parse(process.env.SERVICE_LAYOUT);
+  if (args.services.length !== layout.length) {
+    throw new Error(`The job declares ${args.services.length} service(s), the task has ${layout.length}.`);
+  }
+  layout.forEach((expected, i) => check(expected, args.services[i]));
+  const services = layout.map(({ id, ports }) => ({ id, network: 'task', ports: portsOf(ports) }));
+  fs.writeFileSync(responseFile, JSON.stringify({ context: { services } }));
+}
+
+let input = '';
+process.stdin.setEncoding('utf8').on('data', (chunk) => { input += chunk; }).on('end', () => {
+  try {
+    main(JSON.parse(input));
+  } catch (e) {
+    console.error(e.message);
+    process.exitCode = 1;
+  }
+});

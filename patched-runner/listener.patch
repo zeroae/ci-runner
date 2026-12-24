@@ -1,0 +1,773 @@
+diff --git a/src/Runner.Listener/Handoff.cs b/src/Runner.Listener/Handoff.cs
+new file mode 100644
+index 0000000..a1005f3
+--- /dev/null
++++ b/src/Runner.Listener/Handoff.cs
+@@ -0,0 +1,164 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Threading;
++using System.Threading.Tasks;
++using GitHub.DistributedTask.Logging;
++using GitHub.DistributedTask.ObjectTemplating;
++using GitHub.DistributedTask.Pipelines.ContextData;
++using GitHub.DistributedTask.Pipelines.ObjectTemplating;
++using GitHub.Runner.Common;
++using GitHub.Runner.Common.Util;
++using GitHub.Runner.Sdk;
++using GitHub.Services.WebApi;
++using Pipelines = GitHub.DistributedTask.Pipelines;
++
++namespace GitHub.Runner.Listener
++{
++    // zeroae/ci-runner: accept a job here, and run it in a task that starts later.
++    //
++    // With CI_HANDOFF_DIR set, the runner starts no worker for the job it accepts. It keeps the
++    // job alive, and talks with the launcher through files in that directory:
++    //   ready    (ours)   the job is accepted and renewed once; `services` and `job` can be read
++    //   renewed  (ours)   the time the assignment now lasts until
++    //   release  (theirs) close the session with GitHub, keep renewing
++    //   failed   (theirs) report the job failed with this file's text; written elsewhere, then renamed
++    //   done     (theirs) the task has taken over: stop renewing and exit
++    //   stopped  (ours)   the job is no longer held here
++    // With CI_RESUME_JOB=1, the runner takes the job in .assigned-job as if GitHub had just sent it.
++    internal sealed class Handoff
++    {
++        private readonly string _dir;
++
++        private Handoff(string dir) => _dir = dir;
++
++        public static Handoff FromEnvironment()
++        {
++            var dir = Environment.GetEnvironmentVariable("CI_HANDOFF_DIR");
++            return string.IsNullOrEmpty(dir) ? null : new Handoff(dir);
++        }
++
++        public bool Has(string name) => File.Exists(Path.Combine(_dir, name));
++
++        public string Read(string name) => File.ReadAllText(Path.Combine(_dir, name));
++
++        // The launcher never sees half a file.
++        public void Write(string name, string content)
++        {
++            var path = Path.Combine(_dir, name);
++            File.WriteAllText(path + ".tmp", content);
++            File.Move(path + ".tmp", path, overwrite: true);
++        }
++
++        public async Task WaitForAsync(string name, CancellationToken token)
++        {
++            while (!Has(name))
++            {
++                await Task.Delay(200, token);
++            }
++        }
++
++        // The job the launcher accepted, once; null when this runner isn't resuming one.
++        public static Pipelines.AgentJobRequestMessage TakeAssignedJob(IHostContext hostContext)
++        {
++            if (Environment.GetEnvironmentVariable("CI_RESUME_JOB") != "1")
++            {
++                return null;
++            }
++
++            Environment.SetEnvironmentVariable("CI_RESUME_JOB", null);
++            var path = Path.Combine(hostContext.GetDirectory(WellKnownDirectory.Root), ".assigned-job");
++            var job = StringUtil.ConvertFromJson<Pipelines.AgentJobRequestMessage>(File.ReadAllText(path));
++            File.Delete(path);
++            return job;
++        }
++
++        // What the launcher needs to know of the job's containers, as the worker will evaluate them.
++        // Settings other than image and ports go by name only: their values can be secret.
++        public static string DescribeServices(Pipelines.AgentJobRequestMessage message, ISecretMasker masker)
++        {
++            foreach (var secret in message.Variables.Values.Where(x => x.IsSecret && !string.IsNullOrEmpty(x.Value)))
++            {
++                masker.AddValue(secret.Value);
++            }
++
++            try
++            {
++                var evaluator = new PipelineTemplateEvaluator(new EmptyTraceWriter(), PipelineTemplateSchemaFactory.GetSchema(), message.FileTable)
++                {
++                    AllowServiceContainerCommand = true,
++                };
++                var contexts = Contexts(message, evaluator);
++                var container = evaluator.EvaluateJobContainer(message.JobContainer, contexts, null) != null;
++                var services = evaluator.EvaluateJobServiceContainers(message.JobServiceContainers, contexts, null)
++                    ?? new List<KeyValuePair<string, Pipelines.JobContainer>>();
++                return Report(container, services.Where(x => x.Value != null).Select(x => (object)new
++                {
++                    id = x.Key,
++                    image = x.Value.Image,
++                    ports = (x.Value.Ports ?? new List<string>()).Distinct(),
++                    settings = OtherSettings(x.Value),
++                }), null);
++            }
++            catch (Exception ex)
++            {
++                // The launcher fails the job with this.
++                return Report(false, Enumerable.Empty<object>(), masker.MaskSecrets(ex.Message));
++            }
++        }
++
++        private static string Report(bool container, IEnumerable<object> services, string error) =>
++            JsonUtility.ToString(new { container, services, error });
++
++        private static IEnumerable<string> OtherSettings(Pipelines.JobContainer service)
++        {
++            if (!string.IsNullOrEmpty(service.Command)) { yield return "command"; }
++            if (service.Credentials != null) { yield return "credentials"; }
++            if (!string.IsNullOrEmpty(service.Entrypoint)) { yield return "entrypoint"; }
++            if (service.Environment?.Count > 0) { yield return "env"; }
++            if (!string.IsNullOrEmpty(service.Options)) { yield return "options"; }
++            if (service.Volumes?.Count > 0) { yield return "volumes"; }
++        }
++
++        // The contexts the worker evaluates containers with (Runner.Worker's ExecutionContext.InitializeJob
++        // and JobExtension.InitializeJob). Without `secrets`, a service's credentials don't evaluate.
++        private static DictionaryContextData Contexts(Pipelines.AgentJobRequestMessage message, PipelineTemplateEvaluator evaluator)
++        {
++            var result = new DictionaryContextData();
++            foreach (var pair in message.ContextData)
++            {
++                result[pair.Key] = pair.Value;
++            }
++
++            var secrets = new DictionaryContextData();
++            foreach (var pair in message.Variables.Where(x => x.Value.IsSecret))
++            {
++                secrets[pair.Key] = new StringContextData(pair.Value.Value);
++            }
++            result["secrets"] = secrets;
++
++            // A copy: the message itself goes on to the task.
++            var github = new DictionaryContextData();
++            message.Variables.TryGetValue("system.github.token", out var token);
++            github["token"] = new StringContextData(token?.Value);
++            foreach (var pair in message.ContextData["github"].AssertDictionary("github"))
++            {
++                github[pair.Key] = pair.Value;
++            }
++            result["github"] = github;
++
++            var env = new CaseSensitiveDictionaryContextData();
++            result["env"] = env;
++            foreach (var variables in message.EnvironmentVariables)
++            {
++                foreach (var pair in evaluator.EvaluateStepEnvironment(variables, result, null, VarUtil.EnvironmentVariableKeyComparer))
++                {
++                    env[pair.Key] = new StringContextData(pair.Value ?? string.Empty);
++                }
++            }
++
++            return result;
++        }
++    }
++}
+diff --git a/src/Runner.Listener/JobDispatcher.cs b/src/Runner.Listener/JobDispatcher.cs
+index dcc8966..6511ba8 100644
+--- a/src/Runner.Listener/JobDispatcher.cs
++++ b/src/Runner.Listener/JobDispatcher.cs
+@@ -61,6 +61,7 @@ namespace GitHub.Runner.Listener
+         public event EventHandler<JobStatusEventArgs> JobStatus;
+ 
+         private bool _isRunServiceJob;
++        private bool _cancelledByServer;
+ 
+         public override void Initialize(IHostContext hostContext)
+         {
+@@ -149,6 +150,7 @@ namespace GitHub.Runner.Listener
+             }
+             else
+             {
++                _cancelledByServer = true;
+                 if (workerDispatcher.Cancel(jobCancelMessage.Timeout))
+                 {
+                     Trace.Verbose($"Fired cancellation token for job request {workerDispatcher.JobId}.");
+@@ -402,6 +404,7 @@ namespace GitHub.Runner.Listener
+                     {
+                         // renew job request task complete means we run out of retry for the first job request renew.
+                         Trace.Info($"Unable to renew job request for job {message.JobId} for the first time, stop dispatching job to worker.");
++                        term.WriteLine($"{DateTime.UtcNow:u}: Job {message.JobDisplayName} is no longer assigned to this runner. No step ran.");
+                         return TaskResult.Abandoned;
+                     }
+ 
+@@ -420,6 +423,21 @@ namespace GitHub.Runner.Listener
+ 
+                     HostContext.WritePerfCounter($"JobRequestRenewed_{requestId.ToString()}");
+ 
++                    var handoff = Handoff.FromEnvironment();
++                    if (handoff != null)
++                    {
++                        try
++                        {
++                            return await HoldJobAsync(handoff, message, systemConnection, renewJobRequest, jobRequestCancellationToken);
++                        }
++                        finally
++                        {
++                            lockRenewalTokenSource.Cancel();
++                            await renewJobRequest;
++                            handoff.Write("stopped", "");
++                        }
++                    }
++
+                     Task<int> workerProcessTask = null;
+                     object _outputLock = new();
+                     List<string> workerOutput = new();
+@@ -731,6 +749,41 @@ namespace GitHub.Runner.Listener
+             }
+         }
+ 
++        // Keeps an accepted job alive, with no worker, until its task takes over or it ends here (see Handoff.cs).
++        private async Task<TaskResult> HoldJobAsync(Handoff handoff, Pipelines.AgentJobRequestMessage message, ServiceEndpoint systemConnection, Task renewJobRequest, CancellationToken jobRequestCancellationToken)
++        {
++            handoff.Write("services", Handoff.DescribeServices(message, HostContext.SecretMasker));
++            handoff.Write("job", JsonUtility.ToString(message));
++            handoff.Write("ready", "");
++            while (!renewJobRequest.IsCompleted && !jobRequestCancellationToken.IsCancellationRequested)
++            {
++                if (handoff.Has("done"))
++                {
++                    return TaskResult.Succeeded;
++                }
++
++                if (handoff.Has("failed"))
++                {
++                    var issue = new Issue() { Type = IssueType.Error, Message = handoff.Read("failed") };
++                    await ForceFailJob(await GetRunServerAsync(systemConnection), message, issue);
++                    return TaskResult.Failed;
++                }
++
++                await Task.Delay(200);
++            }
++
++            // Only GitHub's own cancellation ends the job, and only while its session is here: no worker exists to report it.
++            if (_cancelledByServer && !handoff.Has("release"))
++            {
++                var runServer = await GetRunServerAsync(systemConnection);
++                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
++                await runServer.CompleteJobAsync(message.Plan.PlanId, message.JobId, TaskResult.Canceled, outputs: null, stepResults: null, jobAnnotations: null, environmentUrl: null, telemetry: null, billingOwnerId: message.BillingOwnerId, infrastructureFailureCategory: null, timeout.Token);
++                return TaskResult.Canceled;
++            }
++
++            return TaskResult.Abandoned;
++        }
++
+         internal async Task RenewJobRequestAsync(Pipelines.AgentJobRequestMessage message, ServiceEndpoint systemConnection, int poolId, long requestId, Guid lockToken, string orchestrationId, TaskCompletionSource<int> firstJobRequestRenewed, CancellationToken token)
+         {
+             if (this._isRunServiceJob)
+@@ -759,6 +812,7 @@ namespace GitHub.Runner.Listener
+                 {
+                     var renewResponse = await runServer.RenewJobAsync(planId, jobId, token);
+                     Trace.Info($"Successfully renew job {jobId}, job is valid till {renewResponse.LockedUntil}");
++                    Handoff.FromEnvironment()?.Write("renewed", renewResponse.LockedUntil.ToUniversalTime().ToString("O"));
+ 
+                     if (!firstJobRequestRenewed.Task.IsCompleted)
+                     {
+diff --git a/src/Runner.Listener/Runner.cs b/src/Runner.Listener/Runner.cs
+index a3693f8..5cf9cc6 100644
+--- a/src/Runner.Listener/Runner.cs
++++ b/src/Runner.Listener/Runner.cs
+@@ -530,6 +530,20 @@ namespace GitHub.Runner.Listener
+ 
+                     jobDispatcher.JobStatus += _listener.OnJobStatus;
+ 
++                    // zeroae/ci-runner: hold a job for a task that starts later, or resume one (see Handoff.cs).
++                    var handoff = Handoff.FromEnvironment();
++                    if (handoff != null && !runOnce)
++                    {
++                        throw new InvalidOperationException("CI_HANDOFF_DIR needs an ephemeral runner.");
++                    }
++                    var released = handoff?.WaitForAsync("release", messageQueueLoopTokenSource.Token);
++                    var assignedJob = Handoff.TakeAssignedJob(HostContext);
++                    if (assignedJob != null)
++                    {
++                        runOnceJobReceived = true;
++                        jobDispatcher.Run(assignedJob, runOnce: true);
++                    }
++
+                     while (!HostContext.RunnerShutdownToken.IsCancellationRequested)
+                     {
+                         // Check if we need to restart the session and can do so (job dispatcher not busy)
+@@ -586,7 +600,34 @@ namespace GitHub.Runner.Listener
+                             if (runOnceJobReceived)
+                             {
+                                 Trace.Verbose("One time used runner has start running its job, waiting for getNextMessage or the job to finish.");
+-                                Task completeTask = await Task.WhenAny(getNextMessage, jobDispatcher.RunOnceJobCompleted.Task);
++                                Task completeTask = await Task.WhenAny(getNextMessage, jobDispatcher.RunOnceJobCompleted.Task, released ?? getNextMessage);
++                                if (completeTask == released && released.IsCompletedSuccessfully)
++                                {
++                                    // Free the session for the task. The dispatcher goes on holding the job.
++                                    messageQueueLoopTokenSource.Cancel();
++                                    skipSessionDeletion = true;
++                                    try
++                                    {
++                                        await getNextMessage;
++                                    }
++                                    catch (Exception ex)
++                                    {
++                                        Trace.Info($"Ignore any exception after cancel message loop. {ex}");
++                                    }
++
++                                    try
++                                    {
++                                        await _listener.DeleteSessionAsync();
++                                    }
++                                    catch (Exception ex)
++                                    {
++                                        Trace.Info($"Ignore any exception during DeleteSession for a held job. {ex}");
++                                    }
++
++                                    await jobDispatcher.RunOnceJobCompleted.Task;
++                                    return Constants.Runner.ReturnCode.Success;
++                                }
++
+                                 if (completeTask == jobDispatcher.RunOnceJobCompleted.Task)
+                                 {
+                                     runOnceJobCompleted = true;
+diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
+new file mode 100644
+index 0000000..3c4a7d2
+--- /dev/null
++++ b/src/Test/L0/Listener/HandoffL0.cs
+@@ -0,0 +1,436 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Threading;
++using System.Threading.Tasks;
++using GitHub.Actions.RunService.WebApi;
++using GitHub.DistributedTask.ObjectTemplating.Tokens;
++using GitHub.DistributedTask.Pipelines.ContextData;
++using GitHub.DistributedTask.WebApi;
++using GitHub.Runner.Listener;
++using GitHub.Runner.Listener.Configuration;
++using GitHub.Runner.Sdk;
++using GitHub.Services.WebApi;
++using Moq;
++using Newtonsoft.Json.Linq;
++using Sdk.RSWebApi.Contracts;
++using Xunit;
++using Pipelines = GitHub.DistributedTask.Pipelines;
++
++namespace GitHub.Runner.Common.Tests.Listener
++{
++    // zeroae/ci-runner: the handoff (Runner.Listener/Handoff.cs), seen as the launcher and the task
++    // see it: files in the handoff directory, and calls to GitHub's run service.
++    public sealed class HandoffL0 : IDisposable
++    {
++        private static readonly DateTime _lockedUntil = new(2026, 12, 24, 10, 30, 0, DateTimeKind.Utc);
++        private readonly string _dir = Path.Combine(Path.GetTempPath(), "handoff-" + Guid.NewGuid());
++        private readonly Mock<IRunServer> _runServer = new();
++        private readonly Mock<IProcessChannel> _processChannel = new();
++        private readonly Mock<IConfigurationStore> _configurationStore = new();
++        private readonly Mock<IMessageListener> _messageListener = new();
++        private readonly Mock<IJobDispatcher> _jobDispatcher = new();
++        private readonly List<(TaskResult Result, IList<Annotation> Annotations)> _completed = new();
++
++        public HandoffL0()
++        {
++            Directory.CreateDirectory(_dir);
++            Environment.SetEnvironmentVariable("CI_HANDOFF_DIR", _dir);
++            _configurationStore.Setup(x => x.GetSettings()).Returns(new RunnerSettings { PoolId = 1 });
++            _runServer.Setup(x => x.RenewJobAsync(It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
++                .ReturnsAsync(new RenewJobResponse { LockedUntil = _lockedUntil });
++            _runServer.Setup(x => x.CompleteJobAsync(It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<TaskResult>(),
++                    It.IsAny<Dictionary<string, VariableValue>>(), It.IsAny<IList<StepResult>>(), It.IsAny<IList<Annotation>>(),
++                    It.IsAny<string>(), It.IsAny<IList<Telemetry>>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
++                .Callback(new InvocationAction(call => _completed.Add(((TaskResult)call.Arguments[2], (IList<Annotation>)call.Arguments[5]))))
++                .Returns(Task.CompletedTask);
++        }
++
++        public void Dispose()
++        {
++            Environment.SetEnvironmentVariable("CI_HANDOFF_DIR", null);
++            Environment.SetEnvironmentVariable("CI_RESUME_JOB", null);
++            Directory.Delete(_dir, true);
++        }
++
++        // The services, as GitHub evaluates them.
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task ServicesAreEvaluatedWithMatrixVarsAndEarlierJobsOutputs()
++        {
++            var report = await ReportAsync(Map(
++                ("redis", Map(
++                    ("image", Expr("format('redis:{0}', matrix.redis)")),
++                    ("ports", Seq(Text("6379:6379"), Expr("needs.setup.outputs.port"))))),
++                ("web", Map(("image", Expr("vars.WEB_IMAGE")))),
++                ("short", Text("docker://nginx:stable"))));
++
++            Assert.Equal(JTokenType.Null, report["error"].Type);
++            Assert.False((bool)report["container"]);
++            Assert.Equal(new[] { "redis", "web", "short" }, report["services"].Select(x => (string)x["id"]));
++            Assert.Equal(new[] { "redis:7", "caddy:2", "nginx:stable" }, report["services"].Select(x => (string)x["image"]));
++            Assert.Equal(new[] { "6379:6379", "8080" }, report["services"][0]["ports"].Values<string>());
++            Assert.Empty(report["services"][1]["ports"]);
++            Assert.All(report["services"], x => Assert.Empty(x["settings"]));
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AServiceWhoseImageIsEmptyIsLeftOut()
++        {
++            var report = await ReportAsync(Map(
++                ("off", Map(("image", Expr("matrix.redis == '6' && 'redis:6' || ''")), ("ports", Seq(Text("6379"))))),
++                ("short", Expr("matrix.none")),
++                ("on", Map(("image", Text("redis:7"))))));
++
++            Assert.Equal("on", (string)Assert.Single(report["services"])["id"]);
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task OtherSettingsAreReportedByNameAndNeverByValue()
++        {
++            var report = await ReportAsync(Map(
++                ("db", Map(
++                    ("image", Text("postgres:17")),
++                    ("env", Map(("POSTGRES_PASSWORD", Expr("runner.temp || 'plain-value'")))),
++                    ("options", Text("--health-cmd pg_isready")),
++                    ("volumes", Seq(Text("data:/var/lib/postgresql"))),
++                    ("entrypoint", Text("/entry-value")),
++                    ("command", Text("command-value")),
++                    ("credentials", Map(("username", Expr("env.REGISTRY_USER")), ("password", Expr("secrets.REGISTRY_PASSWORD")))))),
++                ("ghcr", Map(
++                    ("image", Text("ghcr.io/example/image:1")),
++                    ("options", Expr("matrix.none")),
++                    ("credentials", Map(("username", Expr("github.actor")), ("password", Expr("github.token"))))))));
++
++            Assert.Equal(JTokenType.Null, report["error"].Type);
++            Assert.Equal(new[] { "command", "credentials", "entrypoint", "env", "options", "volumes" },
++                report["services"][0]["settings"].Values<string>());
++            Assert.Equal(new[] { "credentials" }, report["services"][1]["settings"].Values<string>());
++            foreach (var value in new[] { "POSTGRES_PASSWORD", "plain-value", "pg_isready", "/var/lib", "entry-value", "command-value", "registry-user", "hunter2", "ghs_token" })
++            {
++                Assert.DoesNotContain(value, Read("services"));
++            }
++        }
++
++        [Theory]
++        [InlineData("node:24", true)]
++        [InlineData("", false)]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AJobContainerIsReportedNotRefused(string image, bool declared)
++        {
++            var report = await ReportAsync(null, container: Text(image));
++
++            Assert.Equal(declared, (bool)report["container"]);
++            Assert.Empty(report["services"]);
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task ServicesThatDoNotEvaluateAreReportedAsAnErrorWithSecretsMasked()
++        {
++            var report = await ReportAsync(Map(
++                ("db", Map(("image", Text("postgres:17")), ("credentials", Expr("fromJSON(format('\"{0}\"', secrets.REGISTRY_PASSWORD))"))))));
++
++            Assert.Empty(report["services"]);
++            Assert.NotEqual("", (string)report["error"]);
++            Assert.DoesNotContain("hunter2", Read("services"));
++        }
++
++        // The states.
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AnAcceptedJobIsHeldUntilTheTaskTakesOver()
++        {
++            using var hc = new TestHostContext(this);
++            var message = JobMessage(null);
++            var dispatcher = Dispatch(hc, message);
++            await UntilAsync("ready");
++
++            Assert.Equal(_lockedUntil, DateTime.Parse(Read("renewed")).ToUniversalTime());
++            Assert.Equal(message.JobId, StringUtil.ConvertFromJson<Pipelines.AgentJobRequestMessage>(Read("job")).JobId);
++            Assert.False(Has("stopped"));
++            Assert.False(dispatcher.RunOnceJobCompleted.Task.IsCompleted);
++
++            File.WriteAllText(Path.Combine(_dir, "done"), "");
++            Assert.Equal(TaskResult.Succeeded, await ResultAsync(dispatcher));
++            Assert.True(Has("stopped"));
++            Assert.Empty(_completed);
++            _processChannel.Verify(x => x.StartServer(It.IsAny<StartProcessDelegate>()), Times.Never);
++        }
++
++        [Theory]
++        [InlineData(false)]
++        [InlineData(true)]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AFailedJobIsFinishedWithOurMessage(bool released)
++        {
++            using var hc = new TestHostContext(this);
++            var dispatcher = Dispatch(hc, JobMessage(null));
++            await UntilAsync("ready");
++            if (released)
++            {
++                File.WriteAllText(Path.Combine(_dir, "release"), "");
++            }
++
++            File.WriteAllText(Path.Combine(_dir, "failed.tmp"), "Service `redis` uses `volumes`.\nUse ci-spot.");
++            File.Move(Path.Combine(_dir, "failed.tmp"), Path.Combine(_dir, "failed"));
++
++            Assert.Equal(TaskResult.Failed, await ResultAsync(dispatcher));
++            var (result, annotations) = Assert.Single(_completed);
++            Assert.Equal(TaskResult.Failed, result);
++            var annotation = Assert.Single(annotations);
++            Assert.Equal(AnnotationLevel.FAILURE, annotation.Level);
++            Assert.Equal("Service `redis` uses `volumes`.\nUse ci-spot.", annotation.Message);
++            Assert.True(Has("stopped"));
++        }
++
++        [Theory]
++        [InlineData(false)]
++        [InlineData(true)]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task ACancelledJobIsFinishedHereOnlyBeforeRelease(bool released)
++        {
++            using var hc = new TestHostContext(this);
++            var message = JobMessage(null);
++            var dispatcher = Dispatch(hc, message);
++            await UntilAsync("ready");
++            if (released)
++            {
++                File.WriteAllText(Path.Combine(_dir, "release"), "");
++            }
++
++            Assert.True(dispatcher.Cancel(new JobCancelMessage(message.JobId, TimeSpan.FromMinutes(5))));
++
++            Assert.Equal(released ? TaskResult.Abandoned : TaskResult.Canceled, await ResultAsync(dispatcher));
++            Assert.Equal(released ? Array.Empty<TaskResult>() : new[] { TaskResult.Canceled }, _completed.Select(x => x.Result));
++            Assert.True(Has("stopped"));
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AnAssignmentLostBeforeTheFirstRenewalStartsNothing()
++        {
++            _runServer.Setup(x => x.RenewJobAsync(It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
++                .ThrowsAsync(new TaskOrchestrationJobNotFoundException("expired"));
++            foreach (var dir in new[] { _dir, null }) // in the launcher, then in the task
++            {
++                Environment.SetEnvironmentVariable("CI_HANDOFF_DIR", dir);
++                using var hc = new TestHostContext(this);
++                var message = JobMessage(null);
++
++                Assert.Equal(TaskResult.Abandoned, await ResultAsync(Dispatch(hc, message)));
++
++                Assert.False(Has("ready"));
++                Assert.Empty(_completed);
++                _runServer.Verify(x => x.RenewJobAsync(message.Plan.PlanId, message.JobId, It.IsAny<CancellationToken>()), Times.Once);
++                _processChannel.Verify(x => x.StartServer(It.IsAny<StartProcessDelegate>()), Times.Never);
++            }
++        }
++
++        // The runner's session with GitHub.
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task ReleaseClosesTheSessionWhileTheJobIsStillHeld()
++        {
++            using var hc = new TestHostContext(this);
++            var completed = new TaskCompletionSource<TaskResult>();
++            _jobDispatcher.Setup(x => x.RunOnceJobCompleted).Returns(completed);
++            var messages = new Queue<TaskAgentMessage>(new[] { new TaskAgentMessage
++            {
++                Body = JsonUtility.ToString(JobMessage(null)), MessageId = 1, MessageType = JobRequestMessageTypes.PipelineAgentJobRequest,
++            } });
++            var closed = new TaskCompletionSource();
++            _messageListener.Setup(x => x.DeleteSessionAsync()).Callback(() => closed.TrySetResult()).ThrowsAsync(new Exception("GitHub is unavailable"));
++
++            var run = RunnerAsync(hc, messages);
++            await Task.Delay(500);
++            Assert.False(closed.Task.IsCompleted);
++            File.WriteAllText(Path.Combine(_dir, "release"), "");
++            await closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
++            await Task.Delay(500);
++            Assert.False(run.IsCompleted);
++
++            completed.SetResult(TaskResult.Failed);
++            Assert.Equal(Constants.Runner.ReturnCode.Success, await run.WaitAsync(TimeSpan.FromSeconds(10)));
++            _messageListener.Verify(x => x.DeleteSessionAsync(), Times.Once);
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task TheTaskResumesTheAssignedJobOnce()
++        {
++            Environment.SetEnvironmentVariable("CI_HANDOFF_DIR", null);
++            Environment.SetEnvironmentVariable("CI_RESUME_JOB", "1");
++            using var hc = new TestHostContext(this);
++            var message = JobMessage(Map(("redis", Text("redis:7"))));
++            var path = Path.Combine(hc.GetDirectory(WellKnownDirectory.Root), ".assigned-job");
++            Directory.CreateDirectory(Path.GetDirectoryName(path));
++            File.WriteAllText(path, JsonUtility.ToString(message));
++            var completed = new TaskCompletionSource<TaskResult>();
++            Pipelines.AgentJobRequestMessage resumed = null;
++            _jobDispatcher.Setup(x => x.RunOnceJobCompleted).Returns(completed);
++            _jobDispatcher.Setup(x => x.Run(It.IsAny<Pipelines.AgentJobRequestMessage>(), true))
++                .Callback((Pipelines.AgentJobRequestMessage job, bool _) => { resumed = job; completed.SetResult(TaskResult.Succeeded); });
++
++            var code = await RunnerAsync(hc, new Queue<TaskAgentMessage>()).WaitAsync(TimeSpan.FromSeconds(10));
++
++            Assert.Equal(Constants.Runner.ReturnCode.Success, code);
++            Assert.Equal(message.JobId, resumed.JobId);
++            Assert.True(resumed.MessageType == JobRequestMessageTypes.RunnerJobRequest);
++            Assert.False(File.Exists(path));
++            Assert.Null(Environment.GetEnvironmentVariable("CI_RESUME_JOB"));
++            _jobDispatcher.Verify(x => x.Run(It.IsAny<Pipelines.AgentJobRequestMessage>(), It.IsAny<bool>()), Times.Once);
++        }
++
++        private bool Has(string name) => File.Exists(Path.Combine(_dir, name));
++
++        private string Read(string name) => File.ReadAllText(Path.Combine(_dir, name));
++
++        private async Task UntilAsync(string name)
++        {
++            for (var i = 0; i < 100 && !Has(name); i++)
++            {
++                await Task.Delay(100);
++            }
++            Assert.True(Has(name), $"no {name} within 10 s");
++        }
++
++        private static Task<TaskResult> ResultAsync(IJobDispatcher dispatcher) =>
++            dispatcher.RunOnceJobCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
++
++        // Accepts a job with these services, and returns what the runner reports about them.
++        private async Task<JObject> ReportAsync(TemplateToken services, TemplateToken container = null)
++        {
++            using var hc = new TestHostContext(this);
++            var dispatcher = Dispatch(hc, JobMessage(services, container));
++            await UntilAsync("ready");
++            File.WriteAllText(Path.Combine(_dir, "done"), "");
++            await ResultAsync(dispatcher);
++            return JObject.Parse(Read("services"));
++        }
++
++        private JobDispatcher Dispatch(TestHostContext hc, Pipelines.AgentJobRequestMessage message)
++        {
++            hc.SetSingleton<IJobNotification>(new Mock<IJobNotification>().Object);
++            hc.SetSingleton<IRunServer>(_runServer.Object);
++            hc.SetSingleton<IConfigurationStore>(_configurationStore.Object);
++            hc.EnqueueInstance<IProcessChannel>(_processChannel.Object);
++            var dispatcher = new JobDispatcher();
++            dispatcher.Initialize(hc);
++            dispatcher.Run(message, runOnce: true);
++            return dispatcher;
++        }
++
++        private Task<int> RunnerAsync(TestHostContext hc, Queue<TaskAgentMessage> messages)
++        {
++            var configuration = new Mock<IConfigurationManager>();
++            configuration.Setup(x => x.LoadSettings()).Returns(new RunnerSettings { PoolId = 1, Ephemeral = true });
++            configuration.Setup(x => x.IsConfigured()).Returns(true);
++            _messageListener.Setup(x => x.CreateSessionAsync(It.IsAny<CancellationToken>())).ReturnsAsync(CreateSessionResult.Success);
++            _messageListener.Setup(x => x.DeleteMessageAsync(It.IsAny<TaskAgentMessage>())).Returns(Task.CompletedTask);
++            _messageListener.Setup(x => x.GetNextMessageAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken token) =>
++            {
++                if (messages.Count == 0)
++                {
++                    await Task.Delay(-1, token);
++                }
++                return messages.Dequeue();
++            });
++            hc.SetSingleton<IConfigurationManager>(configuration.Object);
++            hc.SetSingleton<IJobNotification>(new Mock<IJobNotification>().Object);
++            hc.SetSingleton<IMessageListener>(_messageListener.Object);
++            hc.SetSingleton<IPromptManager>(new Mock<IPromptManager>().Object);
++            hc.SetSingleton<IRunnerServer>(new Mock<IRunnerServer>().Object);
++            hc.SetSingleton<IConfigurationStore>(_configurationStore.Object);
++            hc.EnqueueInstance<IErrorThrottler>(new Mock<IErrorThrottler>().Object);
++            hc.EnqueueInstance<IJobDispatcher>(_jobDispatcher.Object);
++            var runner = new Runner.Listener.Runner();
++            runner.Initialize(hc);
++            return runner.ExecuteCommand(new CommandSettings(hc, new[] { "run" }));
++        }
++
++        // A job as GitHub sends it, with every context `services:` may read.
++        private static Pipelines.AgentJobRequestMessage JobMessage(TemplateToken services, TemplateToken container = null)
++        {
++            var connection = new ServiceEndpoint
++            {
++                Name = WellKnownServiceEndpointNames.SystemVssConnection,
++                Url = new Uri("https://run.example"),
++                Authorization = new EndpointAuthorization { Scheme = EndpointAuthorizationSchemes.OAuth },
++            };
++            connection.Authorization.Parameters.Add("AccessToken", "eyJhbGciOiAibm9uZSIsICJ0eXAiOiAiSldUIn0.eyJleHAiOiA0MTAyNDQ0ODAwLCAibmJmIjogMX0.");
++            var resources = new Pipelines.JobResources();
++            resources.Endpoints.Add(connection);
++            return new Pipelines.AgentJobRequestMessage(
++                new TaskOrchestrationPlanReference { PlanType = "Build", PlanId = Guid.NewGuid(), Version = 1 },
++                new TimelineReference { Id = Guid.NewGuid() }, Guid.NewGuid(), "tests", "tests", container, services,
++                new List<TemplateToken> { Map(("REGISTRY_USER", Expr("format('registry-{0}', 'user')"))) },
++                new Dictionary<string, VariableValue>
++                {
++                    ["REGISTRY_PASSWORD"] = new VariableValue("hunter2", true),
++                    ["system.github.token"] = new VariableValue("ghs_token", true),
++                },
++                new List<MaskHint>(), resources,
++                new DictionaryContextData
++                {
++                    ["github"] = Context(("actor", new StringContextData("octocat"))),
++                    ["matrix"] = Context(("redis", new StringContextData("7"))),
++                    ["vars"] = Context(("WEB_IMAGE", new StringContextData("caddy:2"))),
++                    ["needs"] = Context(("setup", Context(("outputs", Context(("port", new StringContextData("8080"))))))),
++                },
++                new Pipelines.WorkspaceOptions(), new List<Pipelines.ActionStep>(), null, null, null, null, null,
++                JobRequestMessageTypes.RunnerJobRequest);
++        }
++
++        private static DictionaryContextData Context(params (string Key, PipelineContextData Value)[] pairs)
++        {
++            var result = new DictionaryContextData();
++            foreach (var (key, value) in pairs)
++            {
++                result[key] = value;
++            }
++            return result;
++        }
++
++        private static TemplateToken Text(string value) => new StringToken(null, null, null, value);
++
++        private static TemplateToken Expr(string value) => new BasicExpressionToken(null, null, null, value);
++
++        private static TemplateToken Seq(params TemplateToken[] items)
++        {
++            var result = new SequenceToken(null, null, null);
++            foreach (var item in items)
++            {
++                result.Add(item);
++            }
++            return result;
++        }
++
++        private static TemplateToken Map(params (string Key, TemplateToken Value)[] pairs)
++        {
++            var result = new MappingToken(null, null, null);
++            foreach (var (key, value) in pairs)
++            {
++                result.Add(new StringToken(null, null, null, key), value);
++            }
++            return result;
++        }
++    }
++}

@@ -15,7 +15,8 @@ boundary `arn:aws:iam::aws:policy/PowerUserAccess` (the stack's) or
 AWS="aws --profile zeroae-code/ZAEPowerUserAccess --region us-east-1"
 ```
 
-You need `aws`, `gh`, `jq`, `curl` and `node`. For anything that touches the
+You need `aws`, `gh`, `jq`, `curl` and `node`, and Docker to publish the
+patched runner. For anything that touches the
 runner group, your `gh` login also needs the `admin:org` scope
 (`gh auth refresh -h github.com -s admin:org`).
 
@@ -482,6 +483,57 @@ $AWS s3api delete-bucket --bucket "$BUCKET"
 The bucket isn't versioned, so that empties it. A stack created again with
 the same name and account would try to create the same bucket name and fail
 while the old one remains.
+
+## Publish or roll back the patched runner
+
+The **patched runner** is GitHub's runner with our patch, for service jobs
+(see "The patched runner" in [stack.md](stack.md)). Its versions sit in the
+stack's bucket `RunnerBucketName`, and the object `live` names the one in use.
+Publishing and rolling back never deploy the stack. Both need Docker, for the
+.NET SDK, and work from an x64 or an arm64 machine.
+
+**GitHub sets a deadline.** It stops giving jobs to a runner 63 days after a
+newer version is available, or sooner for a critical security fix. Publish an
+update before then: nothing does it for you yet.
+
+**Publish:**
+
+1. To move to a newer GitHub release, put its version, commit and x64 SHA-256
+   in `patched-runner/release.env` (the file says where each comes from;
+   `gh release list -R actions/runner -L 3` shows the newest).
+2. Build, test, publish and make it live, in about 6 minutes:
+
+   ```bash
+   make runner-publish
+   make runner-versions     # every published version, oldest first; one says "live"
+   ```
+
+A version is named `<release>-<hash>`, for example `2.339.1-0123456789ab`: the
+hash covers the patch and every other file in `patched-runner/` that decides
+what the version holds, so any change to them makes a new name. A published
+version is never overwritten: publishing it again is refused, by the script
+and by the bucket's policy.
+
+If the patch no longer applies, or a test fails, nothing is published and the
+live version stays. To mend the patch, run `patched-runner/build.sh source`,
+which leaves the patched source in `build/patched-runner/src` (apply it by
+hand there if it doesn't apply), edit it, then write it back:
+
+```bash
+git -C build/patched-runner/src add -N .
+git -C build/patched-runner/src diff -- src/Runner.Listener src/Test > patched-runner/listener.patch
+```
+
+**Roll back** to any published version, at once:
+
+```bash
+make runner-versions
+make runner-live VERSION=<version>
+```
+
+If an upload stops halfway, the next `make runner-publish` refuses and prints
+the command that removes the half. The bucket has `DeletionPolicy: Retain`, so
+deleting the stack leaves it; empty and delete it as under "Find an artifact".
 
 ## Re-register the App
 

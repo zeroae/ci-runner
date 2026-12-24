@@ -1093,6 +1093,50 @@ Resources:
                 Action: lambda:InvokeFunction
                 Resource: !GetAtt ArtifactBrokerFunction.Arn
 
+  # The patched runner's published versions, and the pointer to the live one
+  # (patched-runner/publish.sh). Not the artifact bucket: that one forgets its
+  # objects after 7 days, and is read only from inside the VPC.
+  RunnerBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-runners-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      Tags:
+        - { Key: ci-runner:stack, Value: !Ref AWS::StackName }
+
+  # A version is written once: a write without If-None-Match, which could
+  # replace a file, is refused. The parts of a multipart upload create no
+  # object, so S3 asks them for no header.
+  RunnerBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref RunnerBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${RunnerBucket.Arn}/versions/*"
+            Condition:
+              "Null":
+                s3:if-none-match: "true"
+              Bool:
+                s3:ObjectCreationOperation: "true"
+
 Outputs:
   SetupUrl:
     Description: Open in a browser to create the GitHub App (refuses everything once done).
@@ -1131,6 +1175,9 @@ Outputs:
   ArtifactBrokerFunctionName:
     Description: The artifact broker, which a job invokes for a presigned URL.
     Value: !Ref ArtifactBrokerFunction
+  RunnerBucketName:
+    Description: The patched runner's published versions and the pointer to the live one (docs/runbook.md).
+    Value: !Ref RunnerBucket
   ArtifactBucketName:
     Description: The artifact store's bucket, reachable only through the stack's VPC.
     Value: !Ref ArtifactBucket

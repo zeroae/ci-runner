@@ -6,11 +6,11 @@ AWS      = aws --profile $(PROFILE) --region $(REGION)
 # The deploy bucket, made outside the stack (docs/runbook.md). Looked up only when used.
 BUCKET  ?= $(STACK)-deploy-$(shell $(AWS) sts get-caller-identity --query Account --output text)
 
-.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers
+.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-live runner-versions
 .DEFAULT_GOAL := help
 
 help: ## List the targets
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-12s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-15s %s\n", $$1, $$2}'
 	@echo "  Layout and conventions: docs/stack.md; procedures: docs/runbook.md; traps: docs/traps.md"
 
 test: ## Run the unit tests (node --test, no npm deps)
@@ -52,3 +52,21 @@ canary-runs: ## List the canary repo's recent workflow runs (CI_RUNNER_CANARY_RE
 
 consumers: ## List every job, in the runner group's repos, whose runs-on names a capacity (needs gh with admin:org)
 	@ORG=$(ORG) scripts/consumers.sh
+
+RUNNER = STACK=$(STACK) PROFILE=$(PROFILE) REGION=$(REGION) patched-runner/publish.sh
+
+runner-test: ## Run the patched runner's tests, and GitHub's own suite with ours in it (needs Docker, about 4 minutes)
+	node --test patched-runner/test/*.test.js
+	patched-runner/build.sh test
+
+runner-build: ## Build the patched runner into build/patched-runner/<version> (needs Docker)
+	patched-runner/build.sh
+
+runner-publish: runner-test ## Build and publish the patched runner, and make it live, without a stack deploy
+	$(RUNNER) publish
+
+runner-live: ## Make a published patched runner live again, e.g. VERSION=2.339.1-0123456789ab
+	$(RUNNER) live $(VERSION)
+
+runner-versions: ## List the published patched runners, and which is live
+	@$(RUNNER) list
