@@ -417,8 +417,8 @@ test('a job cancelled while it is handed over is not failed, and the log says so
 });
 
 test('a runner that GitHub gave another job launches nothing: that job is failed, and ours is looked at again at the next check', async () => {
-  // Ours has gone to another runner, or is still queued.
-  for (const [jobNow, report] of [[{ runner_id: 78 }], [{ status: 'queued', runner_id: null }], [{ status: 'queued', runner_id: null }, { container: true }]]) {
+  // Ours has gone to another runner, is still queued, or was cancelled in the queue.
+  for (const [jobNow, report] of [[{ runner_id: 78 }], [{ status: 'queued', runner_id: null }], [{ status: 'queued', runner_id: null }, { container: true }], [{ status: 'completed', conclusion: 'cancelled', runner_id: null }]]) {
     const t = setup({ plan: { report }, jobNow });
     assert.equal(await t.deliver(), 0);
     assert.deepEqual(t.of('runTask'), []);

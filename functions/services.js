@@ -268,9 +268,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
   // The job as GitHub has it. Once a job is accepted, reads that fail for half a
   // minute must not lose it.
-  async function readAgain(readJob) {
+  async function readAgain(readJob, remaining) {
     for (let tries = 1; ; tries++) {
-      try { return await readJob(); } catch (e) { if (tries === 10) throw e; }
+      try { return await readJob(); } catch (e) { if (tries === 10 || remaining() < LAUNCH_MARGIN_MS) throw e; }
       await sleep(GITHUB_MS);
     }
   }
@@ -313,9 +313,11 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   async function giveUp(held, why, { runnerId, readJob, remaining }) {
     // If the patched runner has stopped, it may have just reported a cancellation.
     let job = held.holds() ? await readJob().catch(() => undefined) : await seen(readJob, completed, remaining);
-    // GitHub never moves an accepted job, so if ours is another runner's, or still
-    // queued after a while, then this runner holds a job without a job label: a swap.
-    let swapped = Boolean(job && job.runner_id && job.runner_id !== runnerId);
+    // GitHub never moves an accepted job, so if ours is another runner's, ended
+    // with none, or is still queued after a while, then this runner holds a job
+    // without a job label: a swap.
+    const elsewhere = (j) => Boolean(j && j.runner_id !== runnerId && (j.runner_id || completed(j)));
+    let swapped = elsewhere(job);
     if (!swapped && cancelled(job)) return { handoff: 'cancelled' };
     if (!swapped && started(job)) return { handoff: 'taken over' };
     const told = held.holds() && (swapped || !completed(job));
@@ -324,7 +326,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // It may have been reporting a cancellation already, so what GitHub says counts.
       if (!swapped) job = await seen(readJob, completed, remaining);
     }
-    swapped ||= Boolean(job && job.status === 'queued');
+    swapped ||= elsewhere(job) || Boolean(job && job.status === 'queued');
     if (swapped) return { failure: 'GitHub gave the runner another job', unassigned: true };
     if (cancelled(job)) return { handoff: 'cancelled' };
     return { handoff: 'failed', why, ...(!(told && completed(job)) && { unreported: true }) };
@@ -357,7 +359,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       }
       if (!accepted) {
         // A job that arrives just as the wait ends is seen on GitHub, and waited for.
-        accepted = ours(await readAgain(readJob));
+        accepted = ours(await readAgain(readJob, remaining));
         if (!accepted) return { failure: `GitHub gave the runner no job in ${ACCEPT_MS / 1000} s`, unassigned: true };
         if (!(await held.accepted(REPORT_MS))) throw new Error('the patched runner did not take the job GitHub gave it');
       }
@@ -374,7 +376,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       await jobSecret.put({ SecretId: stack.Secret, SecretString: secret });
 
       // A job cancelled or lost meanwhile gets no task.
-      const job = await readAgain(readJob);
+      let job = await readAgain(readJob, remaining);
+      if (!ours(job) && !completed(job)) job = await seen(readJob, ours, remaining);
       if (!held.holds()) throw new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
       if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');

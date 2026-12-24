@@ -612,8 +612,8 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   `unassigned` marks a job GitHub gave to no runner in 180 s, one held behind a
   concurrency group, or whose runner took another job (a swap, ADR-0004): the
   launcher unregisters the runner and tries again at the next check, 5 minutes on,
-  without spending one of the message's 5 receives. That other job is failed with
-  a message that asks for a job label.
+  without spending one of the message's 5 receives. That other job is failed: with
+  a message that asks for a job label, unless it is refused for its services.
 
 What it does, in order:
 
