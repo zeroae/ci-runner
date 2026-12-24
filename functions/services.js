@@ -216,8 +216,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         ...Object.fromEntries(CONFIGURATION.map((f) => [f, fs.readFileSync(path.join(root, f), 'base64')])),
       })).toString('base64'),
       release: () => tell('release'),
-      // Reports the job failed on GitHub, and answers whether it did. A job no
-      // longer held can't be.
+      // Has the job reported failed on GitHub, and answers whether the runner is
+      // done with it. A job no longer held can't be.
       async fail(message, ms) {
         if (!holds()) return false;
         tell('failed', message);
@@ -289,26 +289,31 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     return { handoff: 'not seen', why: 'no step had started when the launcher\'s time ran out' };
   }
 
-  // Ends an accepted job that can't go on: fails it on GitHub with the reason,
-  // unless it was cancelled, or is no longer this runner's to fail.
-  async function giveUp(held, why, { runnerId, readJob, remaining }) {
-    let job;
+  // The job as GitHub has it once `done` holds, or as last seen after 3 looks:
+  // GitHub may take a moment to show a change. Nothing if it can't be read.
+  async function seen(readJob, done) {
     for (let tries = 1; ; tries++) {
-      job = await readJob().catch(() => null);
-      // The patched runner has just reported a cancellation, if that is why it
-      // stopped; GitHub may take a moment to show it.
-      if (held.holds() || tries === 3 || (job && job.status === 'completed')) break;
+      const job = await readJob().catch(() => undefined);
+      if (tries === 3 || (job && done(job))) return job;
       await sleep(GITHUB_MS);
     }
-    let reported = false;
+  }
+
+  // Ends an accepted job that can't go on: fails it on GitHub with the reason,
+  // unless it was cancelled, or is no longer this runner's to fail. One that
+  // GitHub doesn't show as ended after that is `unreported`.
+  async function giveUp(held, why, { runnerId, readJob, remaining }) {
+    const completed = (job) => job.status === 'completed';
+    // If the patched runner has stopped, it may have just reported a cancellation.
+    let job = await seen(readJob, (j) => held.holds() || completed(j));
     // GitHub may not show yet that the job is ours; that it is another's is sure.
-    if (!job || (job.status !== 'completed' && (!job.runner_id || job.runner_id === runnerId))) {
-      reported = await held.fail(why, Math.min(REPORT_MS, remaining() - 2 * EXIT_MS)).catch(() => false);
-      // It may have been reporting a cancellation already.
-      if (reported) job = await readJob().catch(() => null);
+    if (job && !completed(job) && job.runner_id && job.runner_id !== runnerId) return { handoff: 'failed', why };
+    if (!job || !completed(job)) {
+      // It may be reporting a cancellation already, so what GitHub says counts.
+      if (await held.fail(why, Math.min(REPORT_MS, remaining() - 2 * EXIT_MS)).catch(() => false)) job = await seen(readJob, completed);
+      if (!job || !completed(job)) return { handoff: 'failed', why, unreported: true };
     }
-    if (cancelled(job)) return { handoff: 'cancelled' };
-    return { handoff: 'failed', why, ...(!reported && { unreported: true }) };
+    return cancelled(job) ? { handoff: 'cancelled' } : { handoff: 'failed', why };
   }
 
   // Launches one service job: { name, runnerId, jitConfig } is its registration,
@@ -316,7 +321,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // definition, `readJob` reads the job from GitHub and `remaining` tells the
   // milliseconds the launcher has left. Answers { handoff, why, task, version }
   // for a job that was accepted: it never queues again, and if it failed, that is
-  // already reported on GitHub, or can't be (`unreported`). Otherwise answers
+  // already reported on GitHub, unless it is `unreported`. Otherwise answers
   // { failure }, with `unassigned` for a job that was given to no runner.
   return async function launchServiceJob(launch) {
     const { name, runnerId, jitConfig, arch, request, readJob, remaining } = launch;
@@ -333,12 +338,12 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         accepted = await held.accepted(ACCEPT_MS);
       } catch (e) {
         // GitHub may have given it the job, which then never queues again.
-        accepted = ours(await readAgain(readJob).catch(() => null));
+        accepted = ours(await seen(readJob, ours));
         throw e;
       }
       if (!accepted) {
         // A job that arrives just as the wait ends is seen on GitHub, and waited for.
-        accepted = ours(await readJob());
+        accepted = ours(await readAgain(readJob));
         if (!accepted) return { failure: `GitHub gave the runner no job in ${ACCEPT_MS / 1000} s`, unassigned: true };
         if (!(await held.accepted(REPORT_MS))) throw new Error('the patched runner did not take the job GitHub gave it');
       }

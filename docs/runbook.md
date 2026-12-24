@@ -377,7 +377,7 @@ of:
 | `"dropped": "malformed message"` | a message it can't read, consumed |
 | `"handoff": "taken over"`, `"task"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows |
 | `"handoff": "cancelled"` | a service job was cancelled before its task took it over; with a `task` if one was started |
-| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub, unless the line has `"unreported": true`. Its message is consumed: re-run the job |
+| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub. With `"unreported": true`, GitHub didn't show the job as ended, and the message may be missing. The queue's message is consumed: re-run the job, unless `why` says another runner has it |
 | `"handoff": "not seen"`, `"why"` | the launcher ran out of time before the job's first step. Its task may still have run it: look at the job on GitHub |
 | `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group. It is tried again at the next check, 5 minutes on |
 | `"error": "..."` | the attempt failed; the message comes back in 120 s, and after 5 failures it goes to the dead-letter queue. `no instance launched: <code>: <message>` carries EC2 Fleet's errors |
@@ -395,7 +395,7 @@ insights() {
     | jq '{status, results: [.results[] | map(select(.field != "@ptr") | {(.field): .value}) | add]}'
 }
 insights 'filter ispresent(handoff) | stats count(*) as jobs by handoff'
-insights 'filter handoff in ["failed", "not seen"] | fields @timestamp, repo, job_id, why, task | sort @timestamp desc'
+insights 'filter handoff in ["failed", "not seen"] | fields @timestamp, repo, job_id, why, unreported, task | sort @timestamp desc'
 ```
 
 If `status` is `Running`, the counts are partial: ask again. A job refused for a

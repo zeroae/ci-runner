@@ -40,8 +40,9 @@ const MSG = {
 // launch show no started step, `stack` the states the job stack goes through,
 // `task` what ECS says of the job's task, `jobNow` and `jobLater` what GitHub
 // says of the job once it is given to the runner and once its task is launched.
-// The launcher's time runs out as soon as the task is launched if `outOfTime`.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, outOfTime } = {}) {
+// The launcher's time runs out as soon as the task is launched if `outOfTime`,
+// and a report that the job failed never reaches GitHub if `lost`.
+function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, outOfTime, lost } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -71,6 +72,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
         fs.writeFileSync(plan.unassigned, '');
       }
       if (saw().includes('cancelled')) Object.assign(job, { status: 'completed', conclusion: 'cancelled' });
+      if (saw().some((l) => l.startsWith('failed ')) && !lost) Object.assign(job, { status: 'completed', conclusion: 'failure' });
       if (of('runTask').length) Object.assign(job, jobLater);
       if (of('runTask').length && job.status === 'in_progress' && watch-- <= 0 && !job.steps.length) {
         fs.appendFileSync(seen, 'first step\n');
@@ -415,7 +417,7 @@ test('a job given to another runner before the launch gets no task, and is left 
   const t = setup({ jobNow: { runner_id: 78 } });
   assert.equal(await t.deliver(), 0);
   assert.deepEqual([t.of('runTask'), t.sent, t.failed()], [[], [], '']);
-  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'GitHub gave the job to another runner', unreported: true, version: VERSION }]);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'GitHub gave the job to another runner', version: VERSION }]);
 });
 
 test('a patched runner that dies after the job is accepted loses it before the launch, and not after it', async () => {
@@ -435,6 +437,12 @@ test('a job that GitHub gave the runner, but that the runner never held, is coun
   assert.equal(await t.deliver(), 0);
   assert.deepEqual(t.sent, []);
   assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner stopped before it held the job: Runner version 2.339.1 is deprecated.', unreported: true, version: VERSION }]);
+});
+
+test('a failure that GitHub doesn\'t show is logged as unreported', async () => {
+  const t = setup({ plan: { report: { container: true } }, lost: true });
+  assert.equal(await t.deliver(), 0);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), unreported: true, version: VERSION }]);
 });
 
 test('a job cancelled just as the launcher gives up on it is logged as cancelled', async () => {
