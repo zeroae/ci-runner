@@ -184,9 +184,12 @@ is `DELETE_FAILED`: the next run deletes it again, and its log line names the
 stack and the reason. A stack that was never finished is deleted as any other.
 
 A failure on GitHub (steps 1 and 4) or CloudFormation (step 5) is logged and
-doesn't stop the other steps, but fails the run. A call to GitHub is given up
-after 10 s, and step 4 after 20 s, so a slow GitHub can't take the run's 60 s. A failure in step 2 or 3, on EC2
+doesn't stop the other steps, but fails the run. A failure in step 2 or 3, on EC2
 or ECS, ends the run there, before any registration or stack is removed.
+
+A slow GitHub mustn't take all of the run's 60 s from step 5. So a call to GitHub
+is given up after 10 s, and step 4 starts no removal later than 35 s into the run:
+it logs how many registrations it leaves for the next one.
 
 Runners and job stacks are listed before tasks are (and runners before
 instances), so one whose machine launches in between is still seen with it. The

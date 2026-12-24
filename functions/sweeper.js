@@ -20,8 +20,8 @@ const RUNNER_ID_TAG = 'ci-runner:runner-id';
 // the launcher can run, so a launch is over by then.
 const GRACE_MS = 10 * 60 * 1000;
 const STAMP = /(?:^|-)(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:-|$)/;
-// How long a run goes on removing registrations, of its 60 s.
-const REMOVALS_MS = 20e3;
+// How far into a run, of its 60 s, a registration's removal may still start.
+const REMOVALS_MS = 35e3;
 const API = 'https://api.github.com';
 
 const b64u = (s) => Buffer.from(s).toString('base64url');
@@ -153,7 +153,7 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     return m ? Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6]) : undefined;
   }
 
-  async function sweepRunners(token, runners, instances, tasks) {
+  async function sweepRunners(token, runners, instances, tasks, end) {
     const present = instances.filter(alive);
     const names = new Set([...present.map((i) => tagOf(i, RUNNER_TAG)), ...tasks.map((t) => taskTag(t, RUNNER_TAG))].filter(Boolean));
     const ids = new Set([...present.map((i) => tagOf(i, RUNNER_ID_TAG)), ...tasks.map((t) => taskTag(t, RUNNER_ID_TAG))].filter(Boolean));
@@ -162,11 +162,13 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
       && !names.has(r.name) && !ids.has(String(r.id)) && !young(r));
     const removed = [];
     let failure;
-    // If GitHub is slow, the rest wait for the next run, so that this one still
+    // If GitHub is slow, the rest are left for the next run, so that this one still
     // deletes the job stacks.
-    const end = now() + REMOVALS_MS;
-    for (const r of orphans) {
-      if (now() >= end) break;
+    for (const [i, r] of orphans.entries()) {
+      if (now() >= end) {
+        log(`sweeper: out of time; registrations left for the next run: ${orphans.length - i}`);
+        break;
+      }
       try {
         await gh('DELETE', `/orgs/${org}/actions/runners/${r.id}`, token);
         log(`sweeper: removed runner ${r.name} (id ${r.id})`);
@@ -183,6 +185,7 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
   }
 
   return async function handler() {
+    const removalsEnd = now() + REMOVALS_MS;
     // A step that fails here fails the run, but only once the others are done.
     const failures = [];
     const attempt = async (step, otherwise) => {
@@ -212,7 +215,7 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     const stacks = await attempt(listJobStacks, []);
     const tasks = await listTasks('RUNNING');
     const stopped = await sweepTasks(tasks);
-    const removed = runners ? await attempt(() => sweepRunners(token, runners, instances, tasks)) : [];
+    const removed = runners ? await attempt(() => sweepRunners(token, runners, instances, tasks, removalsEnd)) : [];
     const deleted = await attempt(() => sweepJobStacks(stacks, tasks));
     if (failures.length) throw failures[0];
     return { terminated, stopped, removed, deleted };

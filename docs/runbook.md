@@ -434,6 +434,7 @@ $AWS ecs describe-tasks --cluster ci-runner --tasks <arn> --include TAGS \
 2 hours ago; its `stoppedReason` says `ci-runner sweeper`),
 `sweeper: removed runner <name> (id <id>)` (an offline registration with no
 instance or task),
+`sweeper: out of time; registrations left for the next run: <count>`,
 `sweeper: deleting job stack <name>` (a service job's stack, once its task has
 stopped or if it never started), or that it skipped the registrations: `the
 GitHub App is not set up yet`, or `no runner group named ci-runner yet`. If the
@@ -816,7 +817,7 @@ types.
   the default budgets, a job then fails to launch instead of waiting (see
   [traps.md](traps.md)).
 
-- **Template size:** 117,858 bytes, 11% of the S3 deploy's 1 MB limit. It's
+- **Template size:** 118,230 bytes, 11% of the S3 deploy's 1 MB limit. It's
   already over the 51,200 bytes a template can be sent inline, so it deploys
   only through the deploy bucket.
 

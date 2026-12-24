@@ -344,14 +344,20 @@ test('a registration that GitHub refuses to remove doesn\'t keep the others, and
   assert.deepEqual((await sweep(404)).removed, [41, 42]);
 });
 
-test('a GitHub that hardly answers is not asked for every registration, so the job stacks still go in time', async () => {
-  const gh = fakeGitHub([40, 41, 42, 43].map((id) => runner(id, `ci-runner-${id}`)));
-  const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
-  let clock = NOW;
-  const fetch = async (url, opts) => { if (opts.method !== 'DELETE') return gh.fetch(url, opts); clock += 10e3; throw new Error('timed out'); };
-  await assert.rejects(sweepStacks({ cloudformation, secret: app, fetch, now: () => clock }), /timed out/);
-  assert.equal(clock - NOW, 20e3, 'of the run\'s 60 s');
-  assert.deepEqual(cloudformation.deleted, [stackOf(1)]);
+test('a slow GitHub is not asked to remove every registration, so the job stacks still go in time', async () => {
+  // Four calls list the registrations. No removal starts later than 35 s into the
+  // run, and one takes 10 s at most.
+  for (const [seconds, removed, left] of [[9, [], 4], [8, [40], 3], [5, [40, 41, 42], 1], [1, [40, 41, 42, 43], 0]]) {
+    const logs = [];
+    const gh = fakeGitHub([40, 41, 42, 43].map((id) => runner(id, `ci-runner-${id}`)));
+    const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
+    let clock = NOW;
+    const fetch = async (url, opts) => { clock += seconds * 1e3; return gh.fetch(url, opts); };
+    const out = await sweepStacks({ cloudformation, secret: app, fetch, now: () => clock, log: (l) => logs.push(l) });
+    assert.deepEqual([out.removed, out.deleted], [removed, [stackOf(1)]], `${seconds} s`);
+    assert.ok(clock - NOW <= 45e3, 'of the run\'s 60 s');
+    assert.deepEqual(logs.filter((l) => l.includes('next run')), left ? [`sweeper: out of time; registrations left for the next run: ${left}`] : []);
+  }
 });
 
 // --- the stacks of service jobs ----------------------------------------------
