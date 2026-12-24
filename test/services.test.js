@@ -324,16 +324,16 @@ const REFUSED = [
   ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }, /^This job's secret is too large to hand over: \d{5,} bytes, compressed, of at most 65,536\. Use ci-spot or ci-ondemand instead\.$/],
 ];
 // Together, since each mostly waits for its patched runner to start.
-test('a job that can\'t run with its services is failed on GitHub, gets no stack and no task, and is not retried', { concurrency: 8 }, (all) => {
-  for (const [what, plan, why, message = {}] of REFUSED) all.test(what, async () => {
+test('a job that can\'t run with its services is failed on GitHub, gets no stack and no task, and is not retried', { concurrency: 8 }, (all) => Promise.all(
+  REFUSED.map(([what, plan, why, message = {}]) => all.test(what, async () => {
     const t = setup({ plan });
     assert.equal(await t.deliver(message), 0);
     if (why instanceof RegExp) assert.match(t.failed(), why); else assert.equal(t.failed(), why);
     assert.deepEqual([t.of('createStack'), t.of('runTask'), t.sent], [[], [], []]);
     assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), version: VERSION }]);
     assert.deepEqual(t.runners(), []);
-  });
-});
+  })),
+));
 
 test('a job stack that can\'t be made, or a task that ECS refuses, fails the accepted job with the reason', async () => {
   for (const [given, why] of [
