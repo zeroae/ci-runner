@@ -169,7 +169,8 @@ terminated.
    **2 hours** ago. Every task in the stack's cluster counts, a hand-run one
    too.
 4. Removes each runner in the group that is `offline`, not busy, and has no
-   instance or task (see below).
+   instance or task (see below). One that GitHub refuses to remove is logged, and
+   doesn't keep the others; one already gone (`404`) is no failure.
 5. Deletes each **job stack** (see "A service job") that is over **10 minutes**
    old and has no task, or whose task has stopped. A task told to stop counts
    until it is `STOPPED`, so for this step the sweeper also lists the tasks whose
@@ -183,7 +184,8 @@ is `DELETE_FAILED`: the next run deletes it again, and its log line names the
 stack and the reason. A stack that was never finished is deleted as any other.
 
 A failure on GitHub (steps 1 and 4) or CloudFormation (step 5) is logged and
-doesn't stop the other steps, but fails the run. A failure in step 2 or 3, on EC2
+doesn't stop the other steps, but fails the run. A call to GitHub is given up
+after 10 s, and step 4 after 20 s, so a slow GitHub can't take the run's 60 s. A failure in step 2 or 3, on EC2
 or ECS, ends the run there, before any registration or stack is removed.
 
 Runners and job stacks are listed before tasks are (and runners before
@@ -403,7 +405,10 @@ failures per message), for each job:
    a 60 s delay and consumes the original, so waiting doesn't count towards
    the dead-letter queue. Nothing is minted. A job that brings the sum exactly
    to the budget launches. It's a soft budget: messages checked at the same
-   moment can overshoot it. A shutting-down instance no longer counts.
+   moment can overshoot it. For service jobs that moment lasts minutes: such a
+   job's task, and so its vCPUs, appear only once GitHub has given the job to the
+   launcher (up to 180 s) and its job stack is made (about 10 s), and any job
+   checked in between doesn't count it. A shutting-down instance no longer counts.
    A Fargate job counts the cluster's tasks instead (see "The Fargate
    capacities").
 5. Looks up the `RunnerGroup` parameter's group id by name (cached), and
@@ -635,8 +640,9 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   without spending one of the message's 5 receives. That other job is failed: with
   a message that asks for a job label, unless it is refused for its services.
   When the 180 s end, the patched runner is stopped before GitHub is asked for the
-  last time, so no job arrives unseen: one that came late is carried on with, or is
-  a `failed` handoff.
+  last time, so that this job can't be given to it unseen: one that came late is
+  carried on with, or is a `failed` handoff. If GitHub can't be read then, `failure`
+  says so, and the message is retried.
 
 What it does, in order:
 
