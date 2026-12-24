@@ -7,7 +7,8 @@
 //   dies        exits before it holds the job
 //   unassigned  is given no job, or only once the file it names exists
 //   cancelled   is told the job is cancelled, and reports it: as soon as it holds
-//               it, or once released if this is 'released'
+//               it, once released if this is 'released', or just before it
+//               would report the job failed if this is 'failing'
 //   crashes     exits without a word: as soon as it holds the job, or once
 //               released if this is 'released'
 // Not a test file itself (`make test` runs *.test.js).
@@ -38,7 +39,7 @@ let released = false;
 setInterval(() => {
   if (typeof plan.unassigned === 'string' && !fs.existsSync(file('ready')) && fs.existsSync(plan.unassigned)) hold();
   if (!released && fs.existsSync(file('release'))) { released = true; saw('release'); }
-  const now = (when) => when && (when !== 'released' || released);
+  const now = (when) => when && (when === true || fs.existsSync(file({ released: 'release', failing: 'failed' }[when])));
   if (now(plan.cancelled)) { saw('cancelled'); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
   if (now(plan.crashes)) { saw('crashed'); console.log('Out of memory.'); process.exit(139); }
   if (fs.existsSync(file('failed'))) { saw('failed ' + fs.readFileSync(file('failed'), 'utf8')); fs.writeFileSync(file('stopped'), ''); process.exit(0); }

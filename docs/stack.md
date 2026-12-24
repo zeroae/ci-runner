@@ -595,7 +595,7 @@ runner's registration:
 ```js
 createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   -> launchServiceJob({ name, runnerId, jitConfig, arch, request, readJob, remaining })
-  -> { handoff, why, task, version } | { failure, unassigned }
+  -> { handoff, why, unreported, task, version } | { failure, unassigned }
 ```
 
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
@@ -606,9 +606,8 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   last two. `task` is the task's ARN, if one was started, and `version` the
   patched runner's. GitHub never queues such a job again, so the message is never
   retried; a job that failed has already been failed on GitHub, with `why` as the
-  message on the job.
-- `failure` is the reason a job was not accepted. Nothing happened that GitHub
-  knows of: the launcher unregisters the runner and retries the message, as for
+  message on the job, or has `unreported: true` if that couldn't be done.
+- `failure` is the reason a job was not accepted, which GitHub still has queued: the launcher unregisters the runner and retries the message, as for
   any job. `unassigned` marks a job GitHub gave to no runner in 180 s, one held
   behind a concurrency group: the launcher unregisters the runner and tries again
   at the next check, 5 minutes on, without spending one of the message's 5
@@ -680,14 +679,14 @@ create the secret and register the task definition of that name; write that secr
 but not read it; and run that task definition in the stack's cluster. It may delete
 none of them. Only the execution role reads the secrets.
 
-**Its log** has one line per accepted job, `{repo, job_id, handoff, why, task,
-version}`:
+**Its log** has one line per accepted job, `{repo, job_id, handoff, why,
+unreported, task, version}`:
 
 | `handoff` | Meaning |
 |---|---|
 | `taken over` | a step started in the task |
 | `cancelled` | GitHub ended the job as cancelled before the launcher saw a step start |
-| `failed` | lost before its first step, for the reason in `why` |
+| `failed` | lost before its first step, for the reason in `why`. With `unreported`, that isn't on the job in GitHub, which fails a job that nobody holds about 10 minutes later |
 | `not seen` | no step had started 45 s before the launcher's time ran out. The job is left to its task, which can take it over for about 10 minutes more |
 
 The ordinary `launched` line follows `taken over` and `not seen`. The runbook's

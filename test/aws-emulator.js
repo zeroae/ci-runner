@@ -20,10 +20,11 @@ async function startEmulator() {
   const proc = spawn('aws-emulator', ['-p', '0', '-a', 'off', '-t', 'off', '--idle-timeout', '300'], { stdio: ['ignore', 'pipe', 'inherit'] });
   let endpoint;
   let ca;
+  let caFile;
   // The startup line names the endpoint and its CA.
   for await (const line of readline.createInterface({ input: proc.stdout })) {
     const m = line.startsWith('{') && JSON.parse(line).fields;
-    if (m && m.endpoint_url) { endpoint = m.endpoint_url; ca = fs.readFileSync(m.ca_file); break; }
+    if (m && m.endpoint_url) { endpoint = m.endpoint_url; caFile = m.ca_file; ca = fs.readFileSync(caFile); break; }
   }
   proc.stdout.resume();
 
@@ -89,6 +90,13 @@ async function startEmulator() {
     secretsmanager: json('secretsmanager', 'secretsmanager', '1.1'),
     ec2,
     cloudformation,
+    // What the AWS CLI needs in its environment to talk to the emulator. A test
+    // that can ask the emulator itself does: the CLI takes seconds to start on a
+    // busy machine.
+    cliEnv: {
+      AWS_ENDPOINT_URL: endpoint, AWS_CA_BUNDLE: caFile, AWS_REGION: 'us-east-1',
+      AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test',
+    },
     stop: () => proc.kill('SIGTERM'),
   };
 }

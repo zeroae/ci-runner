@@ -62,7 +62,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     if (key.endsWith('/runner-groups')) return res(200, { runner_groups: [{ id: 3, name: 'ci-runner' }] });
     if (key.endsWith('/generate-jitconfig')) {
       if (jitFails) return res(500, { message: 'nope' });
-      if (!plan.unassigned) Object.assign(job, { status: 'in_progress', runner_id: 77 }, jobNow);
+      if (!plan.unassigned && (!plan.dies || jobNow)) Object.assign(job, { status: 'in_progress', runner_id: 77 }, jobNow);
       return res(201, { runner: { id: 77 }, encoded_jit_config: jitConfig({ ...plan, seen }) });
     }
     if (key === 'GET /repos/zeroae/app/actions/jobs/555') {
@@ -415,19 +415,32 @@ test('a job given to another runner before the launch gets no task, and is left 
   const t = setup({ jobNow: { runner_id: 78 } });
   assert.equal(await t.deliver(), 0);
   assert.deepEqual([t.of('runTask'), t.sent, t.failed()], [[], [], '']);
-  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'GitHub gave the job to another runner', version: VERSION }]);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'GitHub gave the job to another runner', unreported: true, version: VERSION }]);
 });
 
 test('a patched runner that dies after the job is accepted loses it before the launch, and not after it', async () => {
   const before = setup({ plan: { crashes: true } });
   assert.equal(await before.deliver(), 0);
   assert.deepEqual([before.of('runTask'), before.sent], [[], []]);
-  assert.deepEqual(before.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner stopped while it held the job: Out of memory.', version: VERSION }]);
+  assert.deepEqual(before.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner stopped while it held the job: Out of memory.', unreported: true, version: VERSION }]);
   // The assignment lasts for minutes more: the task can still take over.
   const after = setup({ plan: { crashes: 'released' }, watch: 20 });
   assert.equal(await after.deliver(), 0);
   assert.ok(after.saw().includes('crashed'));
   assert.equal(after.logs[0].handoff, 'taken over');
+});
+
+test('a job that GitHub gave the runner, but that the runner never held, is counted as lost and not retried', async () => {
+  const t = setup({ plan: { dies: true }, jobNow: {} });
+  assert.equal(await t.deliver(), 0);
+  assert.deepEqual(t.sent, []);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner stopped before it held the job: Runner version 2.339.1 is deprecated.', unreported: true, version: VERSION }]);
+});
+
+test('a job cancelled just as the launcher gives up on it is logged as cancelled', async () => {
+  const t = setup({ plan: { cancelled: 'failing' }, run: { tasks: [], failures: [{ reason: 'Capacity is unavailable' }] } });
+  assert.equal(await t.deliver(), 0);
+  assert.deepEqual([t.failed(), t.logs], ['', [{ repo: 'zeroae/app', job_id: 555, handoff: 'cancelled', version: VERSION }]]);
 });
 
 test('a job whose first step the launcher has no time left to see is left to its task', async () => {
