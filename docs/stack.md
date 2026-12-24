@@ -741,7 +741,8 @@ our `Runner.Listener.dll` and `handoff/`:
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab` |
 
 `functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
-`tar` or `gzip`.
+`tar` or `gzip`. Downloading and unpacking it takes a new copy at 1,536 MiB
+about 1.5 s (ten copies, 2026-12-24: 1.5 to 1.9 s) and 410 MB of memory.
 
 **Holding a job.** Run `<root>/bin/Runner.Listener run --jitconfig <config>`
 with `CI_HANDOFF_DIR` naming an empty folder, and with
@@ -783,7 +784,9 @@ with two variables:
 - `WORKER_BOOTSTRAP`, the job's secret: base64 of gzip of a JSON object with
   `job` (the file's text) and `.runner`, `.credentials` and
   `.credentials_rsaparams` (each file's base64). Other keys are ignored. The
-  script removes it from the environment, so no step inherits it.
+  script removes it from the environment, so no step inherits it. Make the
+  script the container's entry point: a wrapper that starts it would keep the
+  secret in its own environment, which a step can read in `/proc`.
 - `SERVICE_LAYOUT`, the `services` array the task was built from.
 
 The start script puts the files back, then becomes the runner, whose exit
