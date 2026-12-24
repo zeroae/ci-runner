@@ -374,7 +374,9 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, launchServiceJob, now, en
       log(JSON.stringify({ ...job, launched: machine, runner: name, label: m.label, ...shapeOf(m), ...(swapped.length && { swapped }) }));
     } catch (e) {
       // Unregister now rather than leave it to the sweeper; the retry mints anew.
-      await gh('DELETE', `/orgs/${org}/actions/runners/${r.runner.id}`, token).catch(() => {});
+      // A service job's launch may have outlasted the token.
+      await installationToken(m.installation_id)
+        .then((fresh) => gh('DELETE', `/orgs/${org}/actions/runners/${r.runner.id}`, fresh)).catch(() => {});
       if (!e.unassigned) throw e;
       // A service job GitHub held back (a concurrency group) is tried again at
       // the next check. It had no machine, so no launch is counted, and none of
