@@ -108,6 +108,13 @@ function refusal({ container, services, error }, arch) {
   return reason && `This job can't run with its services on a Fargate capacity: ${reason}. ${ELSEWHERE}`;
 }
 
+// The ARN of the task that RunTask started, or its reasons for none, thrown.
+function startedTask({ tasks, failures }) {
+  if (tasks && tasks[0]) return tasks[0].taskArn;
+  const why = new Set((failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`));
+  throw new Error(`no task launched: ${[...why].join('; ') || 'no failure given'}`);
+}
+
 // Why a task that has ended did, in ECS's words, or nothing for one that may
 // still run the job. One told to stop may: its runner has not ended yet.
 function endOf(task) {
@@ -401,9 +408,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!held.holds()) throw new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
       if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
-      const r = await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName });
-      task = r.tasks && r.tasks[0] && r.tasks[0].taskArn;
-      if (!task) throw new Error(`no task launched: ${(r.failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`).join('; ') || 'no failure given'}`);
+      task = startedTask(await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }));
       return { ...await takeover(held, task, launch), task, version };
     } catch (e) {
       const why = String(e.message || e);
@@ -414,4 +419,4 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   };
 }
 
-module.exports = { createServices };
+module.exports = { createServices, startedTask };

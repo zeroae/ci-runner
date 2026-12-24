@@ -354,7 +354,7 @@ test('a job stack that can\'t be made, or a task that ECS refuses, fails the acc
   for (const [given, why] of [
     [{ stack: [new Error('Rate exceeded')] }, /Rate exceeded/],
     [{ stack: ['CREATE_IN_PROGRESS', 'CREATE_FAILED'] }, /too many containers/],
-    [{ run: { tasks: [], failures: [{ reason: 'Capacity is unavailable' }] } }, /Capacity is unavailable/],
+    [{ run: { tasks: [], failures: [{ reason: 'Capacity is unavailable', detail: 'x64' }, { reason: 'Capacity is unavailable', detail: 'x64' }] } }, /^no task launched: Capacity is unavailable: x64$/],
   ]) {
     const t = setup({ plan: { report: { services: [redis] } }, ...given });
     assert.equal(await t.deliver(), 0);

@@ -9,7 +9,7 @@
 const crypto = require('node:crypto');
 const os = require('node:os');
 const { renderCloudConfig } = require('./cloud-config.js');
-const { createServices } = require('./services.js');
+const { createServices, startedTask } = require('./services.js');
 
 const API = 'https://api.github.com';
 // A size label's vCPUs -> the instance size, at 4 GB per vCPU, per family.
@@ -191,13 +191,7 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, launchServiceJob, now, en
   async function launchTask(m, name, runnerId, jitConfig) {
     const request = taskRequest(m, name, runnerId);
     request.overrides.containerOverrides[0].command = ['./run.sh', '--jitconfig', jitConfig];
-    const r = await ecs.runTask({ ...request, taskDefinition: shapeOf(m).arch === 'arm64' ? env.ARM64_TASK_DEFINITION : env.TASK_DEFINITION });
-    const arn = r.tasks && r.tasks[0] && r.tasks[0].taskArn;
-    if (!arn) {
-      const errs = [...new Set((r.failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`))];
-      throw new Error(`no task launched: ${errs.join('; ') || 'no failure given'}`);
-    }
-    return arn;
+    return startedTask(await ecs.runTask({ ...request, taskDefinition: shapeOf(m).arch === 'arm64' ? env.ARM64_TASK_DEFINITION : env.TASK_DEFINITION }));
   }
 
   // One Fargate task holding the job and its services (./services.js), or
