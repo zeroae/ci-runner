@@ -47,6 +47,7 @@ test('the secret is gone from the environment the job\'s steps inherit, and the 
   assert.equal(env.KEPT, 'yes');
   assert.equal(env.WORKER_BOOTSTRAP, undefined);
   assert.ok(!Object.values(env).includes(value));
+  assert.equal(env.LC_CTYPE, undefined, 'Python sets a locale of its own, which an ordinary job lacks');
 });
 
 test('without a whole secret the runner does not start', () => {

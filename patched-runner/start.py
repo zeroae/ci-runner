@@ -27,6 +27,8 @@ for name, content in files.items():
         f.write(content)
 os.umask(mask)
 
+# Python itself sets this where no locale is set; an ordinary job has none.
+os.environ.pop('LC_CTYPE', None)
 os.environ['CI_RESUME_JOB'] = '1'
 os.environ['ACTIONS_RUNNER_CONTAINER_HOOKS'] = str(here / 'hook.js')
 os.execv('bin/Runner.Listener', ['bin/Runner.Listener', 'run'])
