@@ -1,9 +1,9 @@
 diff --git a/src/Runner.Listener/Handoff.cs b/src/Runner.Listener/Handoff.cs
 new file mode 100644
-index 0000000..a1005f3
+index 0000000..5564df4
 --- /dev/null
 +++ b/src/Runner.Listener/Handoff.cs
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,187 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -14,6 +14,7 @@ index 0000000..a1005f3
 +using GitHub.DistributedTask.ObjectTemplating;
 +using GitHub.DistributedTask.Pipelines.ContextData;
 +using GitHub.DistributedTask.Pipelines.ObjectTemplating;
++using GitHub.DistributedTask.WebApi;
 +using GitHub.Runner.Common;
 +using GitHub.Runner.Common.Util;
 +using GitHub.Runner.Sdk;
@@ -84,11 +85,7 @@ index 0000000..a1005f3
 +        // Settings other than image and ports go by name only: their values can be secret.
 +        public static string DescribeServices(Pipelines.AgentJobRequestMessage message, ISecretMasker masker)
 +        {
-+            foreach (var secret in message.Variables.Values.Where(x => x.IsSecret && !string.IsNullOrEmpty(x.Value)))
-+            {
-+                masker.AddValue(secret.Value);
-+            }
-+
++            HideSecrets(message, masker);
 +            try
 +            {
 +                var evaluator = new PipelineTemplateEvaluator(new EmptyTraceWriter(), PipelineTemplateSchemaFactory.GetSchema(), message.FileTable)
@@ -111,6 +108,32 @@ index 0000000..a1005f3
 +            {
 +                // The launcher fails the job with this.
 +                return Report(false, Enumerable.Empty<object>(), masker.MaskSecrets(ex.Message));
++            }
++        }
++
++        // As the worker does before it says anything (Runner.Worker's Worker.InitializeSecretMasker).
++        private static void HideSecrets(Pipelines.AgentJobRequestMessage message, ISecretMasker masker)
++        {
++            var debug = new[] { Constants.Variables.Actions.StepDebug, Constants.Variables.Actions.RunnerDebug };
++            foreach (var pair in message.Variables.Where(x => x.Value.IsSecret && !debug.Contains(x.Key, StringComparer.OrdinalIgnoreCase)))
++            {
++                var value = pair.Value.Value?.Trim() ?? string.Empty;
++                masker.AddValue(value);
++                foreach (var line in value.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
++                {
++                    masker.AddValue(line);
++                }
++            }
++
++            foreach (var hint in message.MaskHints.Where(x => x.Type == MaskType.Regex))
++            {
++                masker.AddRegex(hint.Value);
++                masker.AddValue(hint.Value);
++            }
++
++            foreach (var value in message.Resources.Endpoints.SelectMany(x => x.Authorization?.Parameters?.Values ?? Array.Empty<string>()))
++            {
++                masker.AddValue(value);
 +            }
 +        }
 +
@@ -297,7 +320,7 @@ index dcc8966..a9b7e2f 100644
                              {
                                  delayTime = BackoffTimerHelper.GetRandomBackoff(TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30));
 diff --git a/src/Runner.Listener/Runner.cs b/src/Runner.Listener/Runner.cs
-index a3693f8..6341db6 100644
+index a3693f8..9d33314 100644
 --- a/src/Runner.Listener/Runner.cs
 +++ b/src/Runner.Listener/Runner.cs
 @@ -530,6 +530,20 @@ namespace GitHub.Runner.Listener
@@ -321,7 +344,7 @@ index a3693f8..6341db6 100644
                      while (!HostContext.RunnerShutdownToken.IsCancellationRequested)
                      {
                          // Check if we need to restart the session and can do so (job dispatcher not busy)
-@@ -586,7 +600,34 @@ namespace GitHub.Runner.Listener
+@@ -586,7 +600,38 @@ namespace GitHub.Runner.Listener
                              if (runOnceJobReceived)
                              {
                                  Trace.Verbose("One time used runner has start running its job, waiting for getNextMessage or the job to finish.");
@@ -334,7 +357,11 @@ index a3693f8..6341db6 100644
 +                                    skipSessionDeletion = true;
 +                                    try
 +                                    {
-+                                        await getNextMessage;
++                                        var last = await getNextMessage;
++                                        if (string.Equals(last.MessageType, JobCancelMessage.MessageType, StringComparison.OrdinalIgnoreCase))
++                                        {
++                                            jobDispatcher.Cancel(JsonUtility.FromString<JobCancelMessage>(last.Body));
++                                        }
 +                                    }
 +                                    catch (Exception ex)
 +                                    {
@@ -359,10 +386,10 @@ index a3693f8..6341db6 100644
                                      runOnceJobCompleted = true;
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..ea109bd
+index 0000000..3636951
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,556 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -508,6 +535,28 @@ index 0000000..ea109bd
 +            Assert.Empty(report["services"]);
 +            Assert.NotEqual("", (string)report["error"]);
 +            Assert.DoesNotContain("hunter2", Read("services"));
++        }
++
++        // What the worker masks (Worker.InitializeSecretMasker), quoted in an error.
++        [Theory]
++        [InlineData("saved-with-a-newline")]
++        [InlineData("second-line")]
++        [InlineData("hint-123")]
++        [InlineData("endpoint-token")]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AnErrorHidesWhatTheWorkerWouldMask(string value)
++        {
++            var message = JobMessage(Map(("db", Map(("image", Text("postgres:17")), (value, Text("x"))))));
++            message.Variables["TRAILING"] = new VariableValue("saved-with-a-newline\n", true);
++            message.Variables["LINES"] = new VariableValue("first-line\r\n  second-line\nthird-line", true);
++            message.MaskHints.Add(new MaskHint { Type = MaskType.Regex, Value = "hint-[0-9]+" });
++            message.Resources.Endpoints[0].Authorization.Parameters["Other"] = "endpoint-token";
++
++            var report = await ReportAsync(message);
++
++            Assert.Contains("Unexpected value '***'", (string)report["error"]);
++            Assert.DoesNotContain(value, Read("services"));
 +        }
 +
 +        // The states.
@@ -678,6 +727,31 @@ index 0000000..ea109bd
 +        [Fact]
 +        [Trait("Level", "L0")]
 +        [Trait("Category", "Runner")]
++        public async Task ACancellationThatArrivesAsReleaseIsNoticedReachesTheJob()
++        {
++            using var hc = new TestHostContext(this);
++            var completed = new TaskCompletionSource<TaskResult>();
++            _jobDispatcher.Setup(x => x.RunOnceJobCompleted).Returns(completed);
++            _jobDispatcher.Setup(x => x.Cancel(It.IsAny<JobCancelMessage>())).Returns(true).Callback(() => completed.TrySetResult(TaskResult.Canceled));
++            var message = JobMessage(null);
++
++            var run = RunnerAsync(hc, new Queue<TaskAgentMessage>(new[] { new TaskAgentMessage
++            {
++                Body = JsonUtility.ToString(message), MessageId = 1, MessageType = JobRequestMessageTypes.PipelineAgentJobRequest,
++            } }), last: new TaskAgentMessage
++            {
++                Body = JsonUtility.ToString(new JobCancelMessage(message.JobId, TimeSpan.FromMinutes(5))), MessageId = 2, MessageType = JobCancelMessage.MessageType,
++            });
++            File.WriteAllText(Path.Combine(_dir, "release"), "");
++
++            Assert.Equal(Constants.Runner.ReturnCode.Success, await run.WaitAsync(TimeSpan.FromSeconds(10)));
++            _jobDispatcher.Verify(x => x.Cancel(It.Is<JobCancelMessage>(m => m.JobId == message.JobId)), Times.Once);
++            _messageListener.Verify(x => x.DeleteSessionAsync(), Times.Once);
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
 +        public async Task AReleasedRunnerStillShutsDown()
 +        {
 +            using var hc = new TestHostContext(this);
@@ -743,10 +817,13 @@ index 0000000..ea109bd
 +            dispatcher.RunOnceJobCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
 +
 +        // Accepts a job with these services, and returns what the runner reports about them.
-+        private async Task<JObject> ReportAsync(TemplateToken services, TemplateToken container = null)
++        private Task<JObject> ReportAsync(TemplateToken services, TemplateToken container = null) =>
++            ReportAsync(JobMessage(services, container));
++
++        private async Task<JObject> ReportAsync(Pipelines.AgentJobRequestMessage message)
 +        {
 +            using var hc = new TestHostContext(this);
-+            var dispatcher = Dispatch(hc, JobMessage(services, container));
++            var dispatcher = Dispatch(hc, message);
 +            await UntilAsync("ready");
 +            File.WriteAllText(Path.Combine(_dir, "done"), "");
 +            await ResultAsync(dispatcher);
@@ -765,7 +842,8 @@ index 0000000..ea109bd
 +            return dispatcher;
 +        }
 +
-+        private Task<int> RunnerAsync(TestHostContext hc, Queue<TaskAgentMessage> messages)
++        // `last` arrives as the runner stops asking for messages.
++        private Task<int> RunnerAsync(TestHostContext hc, Queue<TaskAgentMessage> messages, TaskAgentMessage last = null)
 +        {
 +            var configuration = new Mock<IConfigurationManager>();
 +            configuration.Setup(x => x.LoadSettings()).Returns(new RunnerSettings { PoolId = 1, Ephemeral = true });
@@ -776,7 +854,14 @@ index 0000000..ea109bd
 +            {
 +                if (messages.Count == 0)
 +                {
-+                    await Task.Delay(-1, token);
++                    try
++                    {
++                        await Task.Delay(-1, token);
++                    }
++                    catch (OperationCanceledException) when (last != null)
++                    {
++                        return last;
++                    }
 +                }
 +                return messages.Dequeue();
 +            });
