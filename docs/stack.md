@@ -169,13 +169,26 @@ terminated.
    **2 hours** ago. Every task in the stack's cluster counts, a hand-run one
    too.
 4. Removes each runner in the group that is `offline`, not busy, and has no
-   instance or task (see below). A GitHub failure doesn't stop steps 2 and 3,
-   but fails the run; an ECS failure fails it after step 2, before any
-   registration is removed.
+   instance or task (see below).
+5. Deletes each **job stack** (see "A service job") that is over **10 minutes**
+   old and has no task, or whose task has stopped. A task told to stop counts
+   until it is `STOPPED`, so for this step the sweeper also lists the tasks whose
+   desired status is `STOPPED`. The 10 minutes are longer than the launcher can
+   run (450 s), so no launch is still about to start the task. Only this deletes
+   job stacks, and a finished job's stack lasts up to 10 minutes longer than its
+   task.
 
-Runners are listed before instances and tasks are, so a runner whose
-machine launches in between is still seen with it. The run returns
-`{terminated, stopped, removed}`.
+CloudFormation deletes a stack after the run has ended. If that fails, the stack
+is `DELETE_FAILED`: the next run deletes it again, and its log line names the
+stack and the reason. A stack that was never finished is deleted as any other.
+
+A failure on GitHub (steps 1 and 4) or CloudFormation (step 5) is logged and
+doesn't stop the other steps, but fails the run. A failure in step 2 or 3, on EC2
+or ECS, ends the run there, before any registration or stack is removed.
+
+Runners and job stacks are listed before tasks are (and runners before
+instances), so one whose machine launches in between is still seen with it. The
+run returns `{terminated, stopped, removed, deleted}`.
 
 Its role allows `GetSecretValue` on the secret, `ec2:DescribeInstances`, and
 `ec2:TerminateInstances` only on instances whose `aws:ResourceTag/ci-runner:stack`
@@ -183,6 +196,13 @@ is the stack's name. A `TerminateInstances` naming an untagged instance, or
 another stack's, is denied. On ECS it allows `ecs:ListTasks` with the
 condition `ecs:cluster` = the cluster, and `ecs:DescribeTasks`/`ecs:StopTask`
 only on the cluster's tasks (`task/<cluster>/*`).
+
+For job stacks it allows `cloudformation:DeleteStack` on stacks named
+`${stack}-job-*` only. CloudFormation deletes what is in a stack with the
+sweeper's rights, so the role also allows, to CloudFormation alone
+(`aws:CalledViaLast`), deleting the secret of that name and deregistering a task
+definition. AWS can scope neither that last action nor listing the stacks
+(`DescribeStacks` with no name, which also takes `ListStacks`), so both are on `*`.
 
 ### How a runner finds its instance
 
@@ -199,9 +219,9 @@ Whatever launches a runner (`scripts/hand-launch.sh`, the launcher) must:
 
 Every instance not yet `terminated` counts, so a runner whose instance is
 shutting down is removed on a later run. A task counts until it is told to
-stop: the sweeper lists only tasks whose desired status is `RUNNING`, so a
-runner whose task the sweeper stops is removed on the next run. (ECS itself
-keeps a stopped task's tags readable through `DescribeTasks`.)
+stop: for registrations the sweeper looks only at tasks whose desired status is
+`RUNNING`, so a runner whose task the sweeper stops is removed on the next run.
+(ECS itself keeps a stopped task's tags readable through `DescribeTasks`.)
 
 ## Launching for queued jobs: webhook, queue, launcher
 

@@ -112,10 +112,10 @@ function fakeGitHub(runners = [], job = {}) {
 }
 
 // The launcher runs one task for job 999; returns its ARN and runner name.
-async function launch() {
+async function launch(now = Date.now) {
   const logs = [];
   const h = launcher.createHandler({
-    secret, fetch: fakeGitHub().fetch, ecs, ec2: {}, sqs: { sendMessage: async () => ({}) }, now: Date.now, env, log: (l) => logs.push(l),
+    secret, fetch: fakeGitHub().fetch, ecs, ec2: {}, sqs: { sendMessage: async () => ({}) }, now, env, log: (l) => logs.push(l),
   });
   const body = JSON.stringify({
     repo: 'zeroae/lib', job_id: 999, run_id: 888, head_sha: 'fff000', job_name: JOB_NAMES[999],
@@ -131,7 +131,7 @@ test('the sweeper keeps a live task\'s registration, stops the task after 2 hour
   const later = Date.now() + 3 * 3600e3;
   const sweep = (now, runners) => {
     const gh = fakeGitHub(runners);
-    const h = sweeper.createHandler({ ec2: { describe: async () => [], terminate: assert.fail }, ecs, secret, fetch: gh.fetch, now: () => now, env, log: () => {} });
+    const h = sweeper.createHandler({ ec2: { describe: async () => [], terminate: assert.fail }, ecs, cloudformation: { describeStacks: async () => ({ Stacks: [] }) }, secret, fetch: gh.fetch, now: () => now, env, log: () => {} });
     return h({}).then((out) => ({ out, deleted: gh.calls.filter((c) => c.key.startsWith('DELETE ')).map((c) => c.key) }));
   };
   const runners = [{ id: 77, name: runner, status: 'offline', busy: false }];
@@ -147,6 +147,39 @@ test('the sweeper keeps a live task\'s registration, stops the task after 2 hour
   r = await sweep(later, runners);
   assert.deepEqual(r.out.stopped, []);
   assert.deepEqual(r.deleted, ['DELETE /orgs/zeroae/actions/runners/77']);
+});
+
+test('the sweeper deletes a job stack once its task has stopped, and no stack of another', { skip }, async () => {
+  // The stacks come first: the emulator can't pull the task's image, and stops
+  // the task by itself some seconds after its launch.
+  const at = Date.now();
+  const runner = `ci-runner-${new Date(at).toISOString().replace(/\D/g, '').slice(0, 14)}-999`;
+  const template = JSON.stringify({ Resources: { Secret: { Type: 'AWS::SecretsManager::Secret', Properties: {} } } });
+  const make = (StackName, tags) => aws.cloudformation('CreateStack', {
+    StackName, TemplateBody: template, Tags: Object.entries(tags).map(([Key, Value]) => ({ Key, Value })),
+  });
+  const name = runner.replace('ci-runner-', 'ci-runner-job-');
+  await make('ci-runner', {});
+  await make(name, { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': runner });
+  const stacks = await aws.cloudformation('DescribeStacks');
+  const { arn, runner: launched } = await launch(() => at);
+  assert.equal(launched, runner);
+  const sweep = async () => (await sweeper.createHandler({
+    ec2: { describe: async () => [], terminate: assert.fail }, ecs, secret: { get: async () => ({}) }, fetch: assert.fail,
+    cloudformation: {
+      describeStacks: async () => stacks,
+      deleteStack: async (i) => aws.cloudformation('DeleteStack', i),
+    },
+    now: () => Date.now() + 3600e3, env, log: () => {},
+  })({})).deleted;
+
+  assert.deepEqual(await sweep(), []);
+  await ecs.stopTask({ cluster: 'ci-runner', task: arn, reason: 'test' });
+  await changesOf(arn, (c) => c.some((e) => e.detail.lastStatus === 'STOPPED'));
+  assert.deepEqual(await sweep(), [name]);
+  // The deletion goes on after the call: the stack is listed as being deleted, then not at all.
+  const kept = (await aws.cloudformation('DescribeStacks')).Stacks.filter((s) => s.StackStatus !== 'DELETE_IN_PROGRESS');
+  assert.deepEqual(kept.map((s) => s.StackName), ['ci-runner']);
 });
 
 // The task's state changes as EventBridge delivers them, until `done` holds

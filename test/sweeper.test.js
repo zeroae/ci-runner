@@ -41,8 +41,35 @@ function task(id, minutesOld, { lastStatus = 'RUNNING', desiredStatus = 'RUNNING
   };
 }
 
-// Every test runs with an empty cluster unless it brings its own.
-const createHandler = (deps) => create({ ecs: fakeEcs([]), ...deps });
+// The account's stacks, as CloudFormation answers DescribeStacks with no name:
+// at most 100 a page here, tags and creation times included. A deletion only
+// starts with DeleteStack.
+function fakeCloudFormation(stacks) {
+  const deleted = [];
+  return {
+    deleted,
+    describeStacks: async (i) => {
+      assert.equal(i.StackName, undefined);
+      const from = Number(i.NextToken || 0);
+      return { Stacks: stacks.slice(from, from + 100), ...(from + 100 < stacks.length && { NextToken: String(from + 100) }) };
+    },
+    deleteStack: async (i) => { deleted.push(i.StackName); return {}; },
+  };
+}
+
+// A service job's stack, as the launcher makes it: named after the runner, and
+// carrying its tag.
+function jobStack(job, minutesOld, { status = 'CREATE_COMPLETE', reason, name = `ci-runner-job-20261112100000-${job}`, tags = { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': `ci-runner-20261112100000-${job}` } } = {}) {
+  return {
+    StackName: name, StackId: `arn:aws:cloudformation:us-east-1:123456789012:stack/${name}/0a1b`,
+    CreationTime: ago(minutesOld), StackStatus: status, ...(reason && { StackStatusReason: reason }),
+    Tags: Object.entries(tags).map(([Key, Value]) => ({ Key, Value })),
+  };
+}
+const jobTask = (job, minutesOld, more) => task(`t-${job}`, minutesOld, { ...more, tags: { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': `ci-runner-20261112100000-${job}` } });
+
+// Every test runs with an empty cluster and no stacks unless it brings its own.
+const createHandler = (deps) => create({ ecs: fakeEcs([]), cloudformation: fakeCloudFormation([]), ...deps });
 
 function instance(id, minutesOld, { state = 'running', tags = { 'ci-runner:stack': 'ci-runner' } } = {}) {
   return {
@@ -217,7 +244,7 @@ test('a registration is kept while its task lives and removed once the task is g
   ]);
   const out = await createHandler({ ec2, ecs, secret: app, fetch: gh.fetch, now: () => NOW, env })({});
   assert.deepEqual(gh.deleted.sort(), [52, 54, 55]);
-  assert.deepEqual(out, { terminated: [], stopped: [], removed: [52, 54, 55] });
+  assert.deepEqual(out, { terminated: [], stopped: [], removed: [52, 54, 55], deleted: [] });
 });
 
 test('an ECS failure fails the run after the terminations, and removes no registration', async () => {
@@ -273,6 +300,156 @@ test('a GitHub failure does not stop the terminations, but fails the run', async
   assert.deepEqual(ec2.terminated, ['i-old']);
 });
 
+// --- the stacks of service jobs ----------------------------------------------
+const sweepStacks = (deps) => createHandler({ ec2: fakeEc2([]), secret: noApp, fetch: assert.fail, now: () => NOW, env, log: () => {}, ...deps })({});
+const stackOf = (job) => `ci-runner-job-20261112100000-${job}`;
+
+test('deletes the stack of a service job whose task has stopped, or never started', async () => {
+  const cloudformation = fakeCloudFormation([jobStack(1, 60), jobStack(2, 60)]);
+  const ecs = fakeEcs([jobTask(1, 59, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED' })]);
+  const out = await sweepStacks({ cloudformation, ecs });
+  assert.deepEqual(cloudformation.deleted, [stackOf(1), stackOf(2)]);
+  assert.deepEqual(out, { terminated: [], stopped: [], removed: [], deleted: [stackOf(1), stackOf(2)] });
+});
+
+test('keeps the stack of a service job whose task has not stopped yet', async () => {
+  const cloudformation = fakeCloudFormation([1, 2, 3, 4, 5].map((job) => jobStack(job, 130)));
+  const ecs = fakeEcs([
+    jobTask(1, 60, { lastStatus: 'PROVISIONING' }),
+    jobTask(2, 60),
+    // Told to stop, so ListTasks lists it as STOPPED, but not stopped yet.
+    jobTask(3, 60, { desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING' }),
+    // Too old: this run tells it to stop.
+    jobTask(4, 125),
+  ]);
+  await sweepStacks({ cloudformation, ecs });
+  assert.deepEqual(ecs.stopped.length, 1);
+  assert.deepEqual(cloudformation.deleted, [stackOf(5)]);
+});
+
+test('keeps a job stack for as long as the launch that made it can take', async () => {
+  // The launcher's time limit, in template.yaml.
+  const limit = Number(resource('LauncherFunction').match(/^ {6}Timeout: (\d+)$/m)[1]) / 60;
+  const cloudformation = fakeCloudFormation([jobStack(1, 0, { status: 'CREATE_IN_PROGRESS' }), jobStack(2, limit), jobStack(3, 20)]);
+  await sweepStacks({ cloudformation });
+  assert.deepEqual(cloudformation.deleted, [stackOf(3)]);
+});
+
+test('a job whose task starts while the sweeper runs is still seen with it', async () => {
+  const tasks = [];
+  const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
+  const { describeStacks } = cloudformation;
+  cloudformation.describeStacks = async (i) => {
+    const r = await describeStacks(i);
+    tasks.push(jobTask(1, 0, { lastStatus: 'PROVISIONING' }));
+    return r;
+  };
+  await sweepStacks({ cloudformation, ecs: fakeEcs(tasks) });
+  assert.deepEqual(cloudformation.deleted, []);
+});
+
+test('a task told to stop while the sweeper lists the tasks still keeps its stack', async () => {
+  const running = jobTask(1, 60);
+  const ecs = fakeEcs([running]);
+  const { listTasks } = ecs;
+  ecs.listTasks = async (i) => {
+    // Between the two lists: after RUNNING is asked for, or before.
+    if (i.desiredStatus === 'RUNNING') Object.assign(running, { desiredStatus: 'STOPPED', lastStatus: 'DEACTIVATING' });
+    return listTasks(i);
+  };
+  const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
+  await sweepStacks({ cloudformation, ecs });
+  assert.deepEqual(cloudformation.deleted, []);
+});
+
+test('deletes only this stack\'s job stacks', async () => {
+  const cloudformation = fakeCloudFormation([
+    jobStack(1, 60, { name: 'ci-runner', tags: {} }),
+    jobStack(2, 60, { name: 'ci-runner', tags: { 'ci-runner:stack': 'ci-runner' } }),
+    // Another stack's job, also where that stack's name starts like our jobs'.
+    jobStack(3, 60, { name: 'other-job-20261112100000-3', tags: { 'ci-runner:stack': 'other' } }),
+    jobStack(4, 60, { name: 'ci-runner-job-test-job-20261112100000-4', tags: { 'ci-runner:stack': 'ci-runner-job-test' } }),
+    jobStack(5, 60, { tags: {} }),
+    jobStack(6, 60),
+  ]);
+  await sweepStacks({ cloudformation });
+  assert.deepEqual(cloudformation.deleted, [stackOf(6)]);
+});
+
+test('deletes a stack whose creation failed, and leaves one that is being deleted', async () => {
+  const cloudformation = fakeCloudFormation([
+    jobStack(1, 60, { status: 'CREATE_FAILED' }),
+    jobStack(2, 60, { status: 'CREATE_IN_PROGRESS' }),
+    jobStack(3, 60, { status: 'DELETE_IN_PROGRESS' }),
+  ]);
+  await sweepStacks({ cloudformation });
+  assert.deepEqual(cloudformation.deleted, [stackOf(1), stackOf(2)]);
+});
+
+test('tries a failed deletion again, and the log names the stack and why', async () => {
+  const logs = [];
+  const cloudformation = fakeCloudFormation([
+    jobStack(1, 60, { status: 'DELETE_FAILED', reason: 'The following resource(s) failed to delete: [TaskDefinition].' }),
+    jobStack(2, 60),
+  ]);
+  await sweepStacks({ cloudformation, log: (l) => logs.push(l) });
+  assert.deepEqual(cloudformation.deleted, [stackOf(1), stackOf(2)]);
+  assert.deepEqual(logs.filter((l) => l.includes('job stack')), [
+    `sweeper: deleting job stack ${stackOf(1)} again, its last deletion failed: The following resource(s) failed to delete: [TaskDefinition].`,
+    `sweeper: deleting job stack ${stackOf(2)}`,
+  ]);
+});
+
+test('finds job stacks past the first page', async () => {
+  const cloudformation = fakeCloudFormation(Array.from({ length: 250 }, (_, i) => jobStack(i, 60)));
+  // And their tasks: only job 249's has not stopped, on the second page of them.
+  const ecs = fakeEcs(Array.from({ length: 250 }, (_, i) => jobTask(i, 60, { desiredStatus: 'STOPPED', lastStatus: i === 249 ? 'STOPPING' : 'STOPPED' })));
+  const out = await sweepStacks({ cloudformation, ecs });
+  assert.equal(cloudformation.deleted.length, 249);
+  assert.ok(!out.deleted.includes(stackOf(249)));
+});
+
+test('a stack that can\'t be deleted doesn\'t keep the others, and fails the run', async () => {
+  const logs = [];
+  const cloudformation = fakeCloudFormation([jobStack(1, 60), jobStack(2, 60)]);
+  const { deleteStack } = cloudformation;
+  cloudformation.deleteStack = async (i) => { if (i.StackName === stackOf(1)) throw new Error('AccessDenied'); return deleteStack(i); };
+  await assert.rejects(sweepStacks({ cloudformation, log: (l) => logs.push(l) }), /AccessDenied/);
+  assert.deepEqual(cloudformation.deleted, [stackOf(2)]);
+  assert.match(logs.join('\n'), new RegExp(`${stackOf(1)}.*AccessDenied`));
+});
+
+test('a CloudFormation failure stops no other step, but fails the run', async () => {
+  for (const broken of ['describeStacks', 'deleteStack']) {
+    const ec2 = fakeEc2([instance('i-old', 200)]);
+    const ecs = fakeEcs([task('t-old', 200)]);
+    const gh = fakeGitHub([runner(70, 'ci-runner-orphan')]);
+    const cloudformation = { ...fakeCloudFormation([jobStack(1, 60)]), [broken]: async () => { throw new Error('Rate exceeded'); } };
+    await assert.rejects(sweepStacks({ ec2, ecs, cloudformation, secret: app, fetch: gh.fetch }), /Rate exceeded/, broken);
+    assert.deepEqual(ec2.terminated, ['i-old'], broken);
+    assert.equal(ecs.stopped.length, 1, broken);
+    assert.deepEqual(gh.deleted, [70], broken);
+  }
+});
+
+test('a GitHub failure keeps no job stack', async () => {
+  const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
+  await assert.rejects(sweepStacks({ cloudformation, secret: app, fetch: async () => json(500, {}) }), /: 500/);
+  assert.deepEqual(cloudformation.deleted, [stackOf(1)]);
+});
+
+test('deletes no job stack when the tasks can\'t be listed, but still removes the registrations', async () => {
+  const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
+  const ecs = fakeEcs([]);
+  const { listTasks } = ecs;
+  // The tasks told to stop, which only the job stacks are looked up with.
+  ecs.listTasks = async (i) => { if (i.desiredStatus === 'STOPPED') throw new Error('ThrottlingException'); return listTasks(i); };
+  const gh = fakeGitHub([runner(71, 'ci-runner-orphan')]);
+  await assert.rejects(sweepStacks({ ecs, cloudformation, secret: app, fetch: gh.fetch }), /Throttling/);
+  assert.deepEqual(cloudformation.deleted, []);
+  assert.deepEqual(gh.deleted, [71]);
+});
+
 // --- the template ------------------------------------------------------------
 const fs = require('node:fs');
 const path = require('node:path');
@@ -317,22 +494,33 @@ test('the sweeper may terminate only instances carrying the stack tag', () => {
   const describe = all.filter((s) => s.some((l) => l.includes('ec2:Describe')));
   assert.deepEqual(describe, [['Effect: Allow', 'Action: ec2:DescribeInstances', 'Resource: "*"']]);
 
-  const secrets = all.filter((s) => s.some((l) => l.includes('secretsmanager:')));
+  const secrets = all.filter((s) => s.some((l) => l.includes('secretsmanager:')) && !s.some((l) => l.includes('-job-*')));
   assert.deepEqual(secrets, [['Effect: Allow', 'Action: secretsmanager:GetSecretValue', 'Resource: !Ref AppSecret']]);
 
   const logs = all.filter((s) => s.some((l) => l.includes('logs:')));
   assert.equal(logs.length, 1);
-  assert.equal(all.length, 6, 'nothing else is granted');
+  assert.equal(all.length, 10, 'nothing else is granted');
 });
 
 test('the sweeper may list, describe and stop only the tasks of the stack\'s cluster', () => {
-  const ecs = statements().filter((s) => s.some((l) => l.includes('ecs:')));
+  const ecs = statements().filter((s) => s.some((l) => l.includes('ecs:')) && !s.some((l) => l.includes('TaskDefinition')));
   const tasks = 'Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"';
   assert.deepEqual(ecs, [
     ['Effect: Allow', 'Action: ecs:ListTasks', 'Resource: "*"', 'Condition:', 'ArnEquals:', 'ecs:cluster: !GetAtt RunnerCluster.Arn'],
     ['Effect: Allow', 'Action: [ecs:DescribeTasks, ecs:StopTask]', tasks],
   ]);
   assert.match(resource('SweeperFunction'), /CLUSTER: !Ref RunnerCluster\n/);
+});
+
+test('the sweeper may delete only this stack\'s job stacks, and only CloudFormation what is in them', () => {
+  const st = statements().filter((s) => s.some((l) => /cloudformation:|-job-\*|TaskDefinition/.test(l)));
+  const viaCloudFormation = ['Condition:', 'StringEquals:', 'aws:CalledViaLast: cloudformation.amazonaws.com'];
+  assert.deepEqual(st, [
+    ['Effect: Allow', 'Action: [cloudformation:DescribeStacks, cloudformation:ListStacks]', 'Resource: "*"'],
+    ['Effect: Allow', 'Action: cloudformation:DeleteStack', 'Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*"'],
+    ['Effect: Allow', 'Action: [secretsmanager:DeleteSecret, secretsmanager:DescribeSecret]', 'Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*"', ...viaCloudFormation],
+    ['Effect: Allow', 'Action: [ecs:DeregisterTaskDefinition, ecs:DescribeTaskDefinition]', 'Resource: "*"', ...viaCloudFormation],
+  ]);
 });
 
 test('the sweeper runs every 10 minutes', () => {

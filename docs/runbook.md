@@ -433,12 +433,18 @@ $AWS ecs describe-tasks --cluster ci-runner --tasks <arn> --include TAGS \
 `sweeper: stopped arn:aws:ecs:...:task/ci-runner/<id>` (a task launched over
 2 hours ago; its `stoppedReason` says `ci-runner sweeper`),
 `sweeper: removed runner <name> (id <id>)` (an offline registration with no
-instance or task), or that it skipped the registrations: `the GitHub App is
-not set up yet`, or `no runner group named ci-runner yet`.
+instance or task),
+`sweeper: deleting job stack <name>` (a service job's stack, once its task has
+stopped or if it never started), or that it skipped the registrations: `the
+GitHub App is not set up yet`, or `no runner group named ci-runner yet`. If the
+last deletion of a job stack failed, its line goes on `again, its last deletion
+failed: <reason>` (see "Delete a job stack that won't go"). A failure on GitHub
+or CloudFormation logs `sweeper: <error>`, and the run fails once the other steps
+are done; one on EC2 or ECS mostly ends the run at once, with Lambda's error line.
 
 ```bash
 make runners     # the stack's instances that are not terminated
-make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": [...], "removed": [...]}
+make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": [...], "removed": [...], "deleted": [...]}
 ```
 
 ## Find an artifact
@@ -571,6 +577,64 @@ $AWS lambda update-function-configuration --function-name ci-runner-launcher \
 If an upload stops halfway, the next `make runner-publish` refuses and prints
 the command that removes the half. The bucket has `DeletionPolicy: Retain`, so
 deleting the stack leaves it; empty and delete it as under "Find an artifact".
+
+## Delete a job stack that won't go
+
+Each service job has a CloudFormation stack, `ci-runner-job-<stamp>-<job id>`,
+with its secret and its task definition (see "A service job" in
+[stack.md](stack.md)). The sweeper deletes it 10 to 20 minutes after it was made
+if its task never started, and otherwise within 10 minutes of the task's stop. A
+stack that stays costs its secret, $0.40 a month, and holds up nothing else.
+
+1. List the job stacks that are left, and put the name of the one to look at in
+   `S`:
+
+   ```bash
+   $AWS cloudformation describe-stacks --output table --query \
+     "Stacks[?starts_with(StackName, 'ci-runner-job-')].[StackName,StackStatus,CreationTime,StackStatusReason]"
+   S=ci-runner-job-<stamp>-<job id>
+   ```
+
+2. Find out why it stays:
+
+   - **`DELETE_FAILED`.** The sweeper tries again every 10 minutes. This names the
+     resource that didn't go, and why:
+
+     ```bash
+     $AWS cloudformation describe-stack-events --stack-name "$S" --output text --query \
+       "StackEvents[?ResourceStatus=='DELETE_FAILED'].[Timestamp,LogicalResourceId,ResourceStatusReason]"
+     ```
+
+     `not authorized` means the sweeper's role lacks a permission. Add it to
+     `SweeperRole` in `template.yaml` and deploy, and the next run deletes the
+     stack.
+   - **`CREATE_COMPLETE` or `CREATE_FAILED`, and older than 20 minutes.** Its task
+     still runs, or the sweeper fails. Look for the task; the sweeper stops it 2
+     hours after its launch. If there is none, read the sweeper's log.
+
+     ```bash
+     $AWS ecs list-tasks --cluster ci-runner --started-by "$S"
+     $AWS logs tail /aws/lambda/ci-runner-sweeper --since 1h
+     ```
+
+3. To delete it by hand, first make sure that `list-tasks` above shows no task:
+   a task that is still starting can't start without its secret.
+
+   ```bash
+   $AWS cloudformation delete-stack --stack-name "$S"
+   $AWS cloudformation wait stack-delete-complete --stack-name "$S"
+   ```
+
+   If one resource still blocks it, leave that one out, with its logical name from
+   step 2, and delete it by its own name, which is the stack's:
+
+   ```bash
+   $AWS cloudformation delete-stack --stack-name "$S" --retain-resources Secret          # or TaskDefinition
+   $AWS secretsmanager delete-secret --secret-id "$S" --force-delete-without-recovery    # if it was Secret
+   $AWS ecs deregister-task-definition --task-definition "$S:1" >/dev/null               # if it was TaskDefinition
+   ```
+
+   `--retain-resources` works only on a stack that is `DELETE_FAILED`.
 
 ## Re-register the App
 

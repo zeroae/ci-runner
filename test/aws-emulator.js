@@ -64,9 +64,9 @@ async function startEmulator() {
     return r.text;
   }
 
-  // CloudFormation speaks the query protocol too. Its answer, as far as the
-  // launcher reads one: the stacks with their status and outputs.
-  async function cloudformation(op, input) {
+  // CloudFormation speaks the query protocol too; the answer is the operation's
+  // result, as the SDK gives it.
+  async function cloudformation(op, input = {}) {
     const params = { Action: op, Version: '2010-05-15' };
     const flatten = (value, name) => {
       if (Array.isArray(value)) value.forEach((v, i) => flatten(v, `${name}.member.${i + 1}`));
@@ -78,9 +78,7 @@ async function startEmulator() {
       'content-type': 'application/x-www-form-urlencoded', authorization: auth('cloudformation'),
     });
     if (r.status >= 300) throw new Error(r.text);
-    const outputs = [...r.text.matchAll(/<OutputKey>([^<]*)<\/OutputKey>\s*<OutputValue>([^<]*)<\/OutputValue>/g)];
-    const status = r.text.match(/<StackStatus>([^<]*)</);
-    return status ? { Stacks: [{ StackStatus: status[1], Outputs: outputs.map(([, OutputKey, OutputValue]) => ({ OutputKey, OutputValue })) }] } : {};
+    return fromXml(r.text)[`${op}Response`][`${op}Result`] || {};
   }
 
   return {
@@ -99,6 +97,26 @@ async function startEmulator() {
     },
     stop: () => proc.kill('SIGTERM'),
   };
+}
+
+// The query protocol's XML as an object: an element holding only `member`s is a
+// list, one holding no element is a string (an empty list reads as '').
+function fromXml(xml) {
+  const text = (s) => s.replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => ({ lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' })[e]);
+  const root = { children: [] };
+  const open = [root];
+  for (const [, close, name, empty, chars] of xml.replace(/<\?.*?\?>/g, '').matchAll(/<(\/?)([\w:.-]+)[^>]*?(\/?)>([^<]*)/g)) {
+    if (close) { open.pop(); continue; }
+    const node = { name, children: [], text: chars };
+    open.at(-1).children.push(node);
+    if (!empty) open.push(node);
+  }
+  const value = ({ children, text: chars = '' }) => {
+    if (!children.length) return text(chars);
+    if (children.every((c) => c.name === 'member')) return children.map(value);
+    return Object.fromEntries(children.map((c) => [c.name, value(c)]));
+  };
+  return value(root);
 }
 
 const idIn = (xml, tag) => xml.match(new RegExp(`<${tag}>([^<]+)</${tag}>`))[1];
