@@ -241,7 +241,9 @@ exports.handler = async (event) => {
         describeStacks: (i) => cfc.send(new CF.DescribeStacksCommand(i)),
         deleteStack: (i) => cfc.send(new CF.DeleteStackCommand(i)),
       },
-      fetch: globalThis.fetch,
+      // GitHub is asked first: a call that hangs must not take the run's 60 s from
+      // the 2-hour limits and the deletions.
+      fetch: (url, init) => globalThis.fetch(url, { ...init, signal: AbortSignal.timeout(10e3) }),
       now: Date.now,
       env: process.env,
     });

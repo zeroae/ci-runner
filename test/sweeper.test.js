@@ -1,7 +1,8 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createHandler: create } = require('../functions/sweeper.js');
+const Module = require('node:module');
+const { createHandler: create, handler } = require('../functions/sweeper.js');
 
 const NOW = Date.parse('2026-11-12T12:00:00Z');
 const ago = (min) => new Date(NOW - min * 60 * 1000);
@@ -298,6 +299,37 @@ test('a GitHub failure does not stop the terminations, but fails the run', async
   const sweep = createHandler({ ec2, secret: app, fetch, now: () => NOW, env });
   await assert.rejects(sweep({}), /: 500/);
   assert.deepEqual(ec2.terminated, ['i-old']);
+});
+
+// The Lambda's own handler, with stand-ins for the SDK and for a GitHub that
+// never answers.
+test('a GitHub call that hangs is given up long before the run\'s 60 s, and the 2-hour limit is still kept', async (t) => {
+  const terminated = [];
+  class Client {
+    async send({ of, input }) {
+      if (of === 'GetSecretValueCommand') return { SecretString: JSON.stringify(await app.get()) };
+      if (of === 'TerminateInstancesCommand') terminated.push(...input.InstanceIds);
+      return {};
+    }
+  }
+  const sdk = new Proxy({
+    async* paginateDescribeInstances() { yield { Reservations: [{ Instances: [{ ...instance('i-old', 0), LaunchTime: new Date(Date.now() - 200 * 60e3) }] }] }; },
+  }, { get: (own, name) => own[name] || (name.endsWith('Client') ? Client : class { constructor(input) { Object.assign(this, { of: name, input }); } }) });
+  const load = Module._load;
+  t.mock.method(Module, '_load', (id, ...rest) => (id.startsWith('@aws-sdk/') ? sdk : load(id, ...rest)));
+  const limits = [];
+  t.mock.method(AbortSignal, 'timeout', (ms) => { limits.push(ms); return AbortSignal.abort(new Error('timed out')); });
+  t.mock.method(globalThis, 'fetch', (url, { signal }) => new Promise((resolve, reject) => {
+    if (signal?.aborted) reject(signal.reason);
+    else setTimeout(reject, 500, new Error('still hanging'));
+  }));
+  t.mock.method(console, 'log', () => {});
+  const saved = { ...process.env };
+  Object.assign(process.env, env);
+  t.after(() => { process.env = saved; });
+  await assert.rejects(handler({}), /timed out/);
+  assert.deepEqual(limits, [10e3]);
+  assert.deepEqual(terminated, ['i-old']);
 });
 
 // --- the stacks of service jobs ----------------------------------------------
