@@ -8,8 +8,9 @@ const fs = require('node:fs');
 
 const NO_DOCKER = 'A Fargate runner has no Docker: it runs services: only. Use ci-spot or ci-ondemand for container: jobs and Docker actions.';
 
-// A service listens on its container port, whichever form declared it.
-const portsOf = (mappings) => Object.fromEntries(mappings.map((m) => m.split(':').pop()).map((p) => [p, p]));
+// A service listens on its container port, whichever form declared it:
+// 6379, 6379:6379 or 6379:6379/tcp. GitHub looks a port up by its number.
+const portsOf = (mappings) => Object.fromEntries(mappings.map((m) => m.split(':').pop().split('/')[0]).map((p) => [p, p]));
 
 function check(expected, { image, portMappings }) {
   const compare = (what, worker, task) => {

@@ -13,7 +13,7 @@
 #   live                                 the live version's name, and a newline
 # launcher.tar.gz goes up last, so a version that has it is whole.
 #
-# Overrides: STACK PROFILE REGION BUCKET
+# Overrides: STACK PROFILE REGION RUNNER_BUCKET (BUCKET is the Makefile's deploy bucket)
 set -euo pipefail
 
 STACK=${STACK:-ci-runner}
@@ -21,13 +21,13 @@ PROFILE=${PROFILE-zeroae-code/ZAEPowerUserAccess}
 REGION=${REGION:-us-east-1}
 here=$(cd "$(dirname "$0")" && pwd)
 aws=(aws ${PROFILE:+--profile "$PROFILE"} --region "$REGION")
-BUCKET=${BUCKET:-$("${aws[@]}" cloudformation describe-stacks --stack-name "$STACK" \
+bucket=${RUNNER_BUCKET:-$("${aws[@]}" cloudformation describe-stacks --stack-name "$STACK" \
   --query "Stacks[0].Outputs[?OutputKey=='RunnerBucketName'].OutputValue" --output text)}
-[[ -n $BUCKET ]] || { echo "the stack $STACK has no RunnerBucketName output: deploy it first" >&2; exit 1; }
+[[ -n $bucket ]] || { echo "the stack $STACK has no RunnerBucketName output: deploy it first" >&2; exit 1; }
 
 # The version's files that are published, by name.
 published() {
-  "${aws[@]}" s3api list-objects-v2 --bucket "$BUCKET" --prefix "versions/$1/" --query 'Contents[].Key' --output text \
+  "${aws[@]}" s3api list-objects-v2 --bucket "$bucket" --prefix "versions/$1/" --query 'Contents[].Key' --output text \
     | tr '\t' '\n' | sed -n "s|^versions/$1/||p"
 }
 
@@ -36,13 +36,13 @@ refuse_published() {
   if grep -qx launcher.tar.gz <<<"$files"; then
     echo "$1 is already published, and is never overwritten. To make it live: publish.sh live $1" >&2; exit 1
   elif [[ -n $files ]]; then
-    echo "an upload of $1 stopped halfway. Remove it, then publish again: ${aws[*]} s3 rm --recursive s3://$BUCKET/versions/$1/" >&2; exit 1
+    echo "an upload of $1 stopped halfway. Remove it, then publish again: ${aws[*]} s3 rm --recursive s3://$bucket/versions/$1/" >&2; exit 1
   fi
 }
 
 # S3 refuses the write if the key exists, whoever wrote it since the check above.
 upload() {
-  "${aws[@]}" s3api put-object --bucket "$BUCKET" --key "versions/$1/$2" --body "$3/$2" --if-none-match '*' >/dev/null
+  "${aws[@]}" s3api put-object --bucket "$bucket" --key "versions/$1/$2" --body "$3/$2" --if-none-match '*' >/dev/null
   echo "uploaded versions/$1/$2"
 }
 
@@ -51,7 +51,7 @@ live() {
   published "$1" | grep -qx launcher.tar.gz || { echo "$1 is not published; publish.sh list shows what is" >&2; exit 1; }
   local pointer; pointer=$(mktemp)
   echo "$1" > "$pointer"
-  "${aws[@]}" s3api put-object --bucket "$BUCKET" --key live --body "$pointer" --content-type text/plain >/dev/null
+  "${aws[@]}" s3api put-object --bucket "$bucket" --key live --body "$pointer" --content-type text/plain >/dev/null
   rm -f "$pointer"
   echo "live: $1"
 }
@@ -71,12 +71,12 @@ case ${1:-} in
     live "$version" ;;
   live) live "${2:-}" ;;
   list)
-    now=$("${aws[@]}" s3 cp --only-show-errors "s3://$BUCKET/live" - 2>/dev/null || true)
-    "${aws[@]}" s3api list-objects-v2 --bucket "$BUCKET" --prefix versions/ \
-      --query 'sort_by(Contents[?ends_with(Key, `/launcher.tar.gz`)], &LastModified)[].[Key, LastModified]' --output text \
-      | while read -r key at; do
-        [[ $key == versions/* ]] || continue
-        v=${key#versions/}; v=${v%/launcher.tar.gz}
+    # One listing for both, so that a bucket with no pointer yet is no error.
+    objects=$("${aws[@]}" s3api list-objects-v2 --bucket "$bucket" --query 'Contents[].[LastModified, Key]' --output text | sort)
+    now=
+    if grep -q $'\tlive$' <<<"$objects"; then now=$("${aws[@]}" s3 cp --only-show-errors "s3://$bucket/live" -); fi
+    sed -n 's|^\(.*\)\tversions/\(.*\)/launcher\.tar\.gz$|\2 \1|p' <<<"$objects" \
+      | while read -r v at; do
         echo "$v $at$([[ $v == "$now" ]] && echo ' live')"
       done ;;
   *) echo "usage: publish.sh publish [<folder>] | live <version> | list" >&2; exit 2 ;;

@@ -773,8 +773,9 @@ does. If the services don't evaluate, `error` is GitHub's message, with the
 job's secrets masked. The runner refuses nothing itself: what is unsupported is
 the launcher's to decide.
 
-A job cancelled on GitHub before `release` is reported cancelled by the runner.
-After it, the session is the task's, and so is the cancellation.
+GitHub sends a cancellation to the open session. Until `release` that is this
+runner's, which then reports the job cancelled; after it, the task's. A
+renewal that fails is tried again until 5 minutes past the assignment's end.
 
 **Resuming it in the task.** Unpack `task.tar.gz` and run `handoff/start.py`,
 with two variables:

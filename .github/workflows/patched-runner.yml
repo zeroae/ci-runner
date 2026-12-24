@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - "patched-runner/**"
+      - "Makefile"
       - "scripts/install-aws-emulator.sh"
       - "test/aws-emulator.js"
       - ".github/workflows/patched-runner.yml"

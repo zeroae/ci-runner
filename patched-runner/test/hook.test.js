@@ -10,14 +10,14 @@ const path = require('node:path');
 
 const inTask = [
   { id: 'redis', image: 'redis:7', ports: ['6379:6379'] },
-  { id: 'web', image: 'nginx:stable', ports: ['80', '443'] },
+  { id: 'web', image: 'nginx:stable', ports: ['80', '443/tcp'] },
 ];
 // A service as the worker sends it (HookInput.cs), with the settings it always sends.
 const service = (image, portMappings) => ({
   image, portMappings, dockerfile: null, entryPointArgs: [], entryPoint: null, workingDirectory: null,
   createOptions: null, registry: null, environmentVariables: {}, systemMountVolumes: [], userMountVolumes: [],
 });
-const asDeclared = () => [service('redis:7', ['6379:6379']), service('nginx:stable', ['80', '443'])];
+const asDeclared = () => [service('redis:7', ['6379:6379']), service('nginx:stable', ['80', '443/tcp'])];
 
 function hook(command, args) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-'));
@@ -33,7 +33,7 @@ function hook(command, args) {
   return { status, stderr, response: text && JSON.parse(text) };
 }
 
-test('matching services are reported with their ports, in both forms, by container port', () => {
+test('matching services are reported with their ports, in every form, by container port', () => {
   const r = hook('prepare_job', { container: null, services: asDeclared() });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.response, { context: { services: [

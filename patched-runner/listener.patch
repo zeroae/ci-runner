@@ -169,7 +169,7 @@ index 0000000..a1005f3
 +    }
 +}
 diff --git a/src/Runner.Listener/JobDispatcher.cs b/src/Runner.Listener/JobDispatcher.cs
-index dcc8966..6511ba8 100644
+index dcc8966..a9b7e2f 100644
 --- a/src/Runner.Listener/JobDispatcher.cs
 +++ b/src/Runner.Listener/JobDispatcher.cs
 @@ -61,6 +61,7 @@ namespace GitHub.Runner.Listener
@@ -209,9 +209,9 @@ index dcc8966..6511ba8 100644
 +                        }
 +                        finally
 +                        {
++                            handoff.Write("stopped", "");
 +                            lockRenewalTokenSource.Cancel();
 +                            await renewJobRequest;
-+                            handoff.Write("stopped", "");
 +                        }
 +                    }
 +
@@ -245,8 +245,8 @@ index dcc8966..6511ba8 100644
 +                await Task.Delay(200);
 +            }
 +
-+            // Only GitHub's own cancellation ends the job, and only while its session is here: no worker exists to report it.
-+            if (_cancelledByServer && !handoff.Has("release"))
++            // GitHub's own cancellation, sent to this runner's session: no worker exists to report it, and the task won't be told.
++            if (_cancelledByServer)
 +            {
 +                var runServer = await GetRunServerAsync(systemConnection);
 +                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -260,16 +260,44 @@ index dcc8966..6511ba8 100644
          internal async Task RenewJobRequestAsync(Pipelines.AgentJobRequestMessage message, ServiceEndpoint systemConnection, int poolId, long requestId, Guid lockToken, string orchestrationId, TaskCompletionSource<int> firstJobRequestRenewed, CancellationToken token)
          {
              if (this._isRunServiceJob)
-@@ -759,6 +812,7 @@ namespace GitHub.Runner.Listener
+@@ -747,7 +800,7 @@ namespace GitHub.Runner.Listener
+ 
+         private async Task RenewJobRequestAsync(IRunServer runServer, Guid planId, Guid jobId, TaskCompletionSource<int> firstJobRequestRenewed, CancellationToken token)
+         {
+-            TaskAgentJobRequest request = null;
++            DateTime lockedUntil = DateTime.MinValue;
+             int firstRenewRetryLimit = 5;
+             int encounteringError = 0;
+ 
+@@ -759,6 +812,8 @@ namespace GitHub.Runner.Listener
                  {
                      var renewResponse = await runServer.RenewJobAsync(planId, jobId, token);
                      Trace.Info($"Successfully renew job {jobId}, job is valid till {renewResponse.LockedUntil}");
-+                    Handoff.FromEnvironment()?.Write("renewed", renewResponse.LockedUntil.ToUniversalTime().ToString("O"));
++                    lockedUntil = renewResponse.LockedUntil;
++                    Handoff.FromEnvironment()?.Write("renewed", lockedUntil.ToUniversalTime().ToString("O"));
  
                      if (!firstJobRequestRenewed.Task.IsCompleted)
                      {
+@@ -807,7 +862,7 @@ namespace GitHub.Runner.Listener
+                     else
+                     {
+                         // retry till reach lockeduntil + 5 mins extra buffer.
+-                        remainingTime = request.LockedUntil.Value + TimeSpan.FromMinutes(5) - DateTime.UtcNow;
++                        remainingTime = lockedUntil.ToUniversalTime() + TimeSpan.FromMinutes(5) - DateTime.UtcNow;
+                     }
+ 
+                     if (remainingTime > TimeSpan.Zero)
+@@ -820,7 +875,7 @@ namespace GitHub.Runner.Listener
+                         }
+                         else
+                         {
+-                            Trace.Info($"Retrying lock renewal for job {jobId}. Job is valid until {request.LockedUntil.Value}.");
++                            Trace.Info($"Retrying lock renewal for job {jobId}. Job is valid until {lockedUntil}.");
+                             if (encounteringError > 5)
+                             {
+                                 delayTime = BackoffTimerHelper.GetRandomBackoff(TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30));
 diff --git a/src/Runner.Listener/Runner.cs b/src/Runner.Listener/Runner.cs
-index a3693f8..5cf9cc6 100644
+index a3693f8..6341db6 100644
 --- a/src/Runner.Listener/Runner.cs
 +++ b/src/Runner.Listener/Runner.cs
 @@ -530,6 +530,20 @@ namespace GitHub.Runner.Listener
@@ -322,7 +350,7 @@ index a3693f8..5cf9cc6 100644
 +                                        Trace.Info($"Ignore any exception during DeleteSession for a held job. {ex}");
 +                                    }
 +
-+                                    await jobDispatcher.RunOnceJobCompleted.Task;
++                                    await Task.WhenAny(jobDispatcher.RunOnceJobCompleted.Task, Task.Delay(-1, HostContext.RunnerShutdownToken));
 +                                    return Constants.Runner.ReturnCode.Success;
 +                                }
 +
@@ -331,10 +359,10 @@ index a3693f8..5cf9cc6 100644
                                      runOnceJobCompleted = true;
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..3c4a7d2
+index 0000000..ea109bd
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,498 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -538,7 +566,7 @@ index 0000000..3c4a7d2
 +        [InlineData(true)]
 +        [Trait("Level", "L0")]
 +        [Trait("Category", "Runner")]
-+        public async Task ACancelledJobIsFinishedHereOnlyBeforeRelease(bool released)
++        public async Task ACancellationThatReachesTheHoldingRunnerIsReported(bool released)
 +        {
 +            using var hc = new TestHostContext(this);
 +            var message = JobMessage(null);
@@ -551,9 +579,48 @@ index 0000000..3c4a7d2
 +
 +            Assert.True(dispatcher.Cancel(new JobCancelMessage(message.JobId, TimeSpan.FromMinutes(5))));
 +
-+            Assert.Equal(released ? TaskResult.Abandoned : TaskResult.Canceled, await ResultAsync(dispatcher));
-+            Assert.Equal(released ? Array.Empty<TaskResult>() : new[] { TaskResult.Canceled }, _completed.Select(x => x.Result));
++            Assert.Equal(TaskResult.Canceled, await ResultAsync(dispatcher));
++            Assert.Equal(TaskResult.Canceled, Assert.Single(_completed).Result);
 +            Assert.True(Has("stopped"));
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task ARenewalThatFailsWhileTheAssignmentLastsIsTriedAgain()
++        {
++            var renewals = 0;
++            _runServer.Setup(x => x.RenewJobAsync(It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
++                .Returns(() => ++renewals == 2
++                    ? Task.FromException<RenewJobResponse>(new TimeoutException("GitHub is unavailable"))
++                    : Task.FromResult(new RenewJobResponse { LockedUntil = DateTime.UtcNow.AddMinutes(10) }));
++            using var hc = new TestHostContext(this);
++            var dispatcher = Dispatch(hc, JobMessage(null));
++            await UntilAsync("ready");
++            await Task.Delay(500);
++
++            Assert.True(renewals > 2, $"{renewals} renewals");
++            Assert.False(Has("stopped"));
++            File.WriteAllText(Path.Combine(_dir, "done"), "");
++            Assert.Equal(TaskResult.Succeeded, await ResultAsync(dispatcher));
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AnAssignmentLostWhileHeldStopsTheHold()
++        {
++            var renewals = 0;
++            _runServer.Setup(x => x.RenewJobAsync(It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
++                .Returns(() => ++renewals == 1
++                    ? Task.FromResult(new RenewJobResponse { LockedUntil = _lockedUntil })
++                    : Task.FromException<RenewJobResponse>(new TaskOrchestrationJobNotFoundException("gone")));
++            using var hc = new TestHostContext(this);
++            var dispatcher = Dispatch(hc, JobMessage(null));
++
++            Assert.Equal(TaskResult.Abandoned, await ResultAsync(dispatcher));
++            Assert.True(Has("stopped"));
++            Assert.Empty(_completed);
 +        }
 +
 +        [Fact]
@@ -606,6 +673,29 @@ index 0000000..3c4a7d2
 +            completed.SetResult(TaskResult.Failed);
 +            Assert.Equal(Constants.Runner.ReturnCode.Success, await run.WaitAsync(TimeSpan.FromSeconds(10)));
 +            _messageListener.Verify(x => x.DeleteSessionAsync(), Times.Once);
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AReleasedRunnerStillShutsDown()
++        {
++            using var hc = new TestHostContext(this);
++            var completed = new TaskCompletionSource<TaskResult>();
++            _jobDispatcher.Setup(x => x.RunOnceJobCompleted).Returns(completed);
++            var closed = new TaskCompletionSource();
++            _messageListener.Setup(x => x.DeleteSessionAsync()).Callback(() => closed.TrySetResult()).Returns(Task.CompletedTask);
++            var run = RunnerAsync(hc, new Queue<TaskAgentMessage>(new[] { new TaskAgentMessage
++            {
++                Body = JsonUtility.ToString(JobMessage(null)), MessageId = 1, MessageType = JobRequestMessageTypes.PipelineAgentJobRequest,
++            } }));
++            File.WriteAllText(Path.Combine(_dir, "release"), "");
++            await closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
++
++            hc.ShutdownRunner(ShutdownReason.OperatingSystemShutdown);
++
++            await run.WaitAsync(TimeSpan.FromSeconds(10));
++            _jobDispatcher.Verify(x => x.ShutdownAsync(), Times.Once);
 +        }
 +
 +        [Fact]

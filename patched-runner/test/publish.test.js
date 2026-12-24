@@ -14,7 +14,7 @@ let env;
 before(async () => {
   if (skip) return;
   aws = await startEmulator();
-  env = { PATH: process.env.PATH, HOME: os.tmpdir(), ...aws.cliEnv, BUCKET, PROFILE: '', REGION: 'us-east-1' };
+  env = { PATH: process.env.PATH, HOME: os.tmpdir(), ...aws.cliEnv, RUNNER_BUCKET: BUCKET, PROFILE: '', REGION: 'us-east-1' };
   s3('create-bucket');
 });
 after(() => aws?.stop());
@@ -38,6 +38,12 @@ function built(version, files = ['task.tar.gz', 'launcher.tar.gz']) {
   for (const f of files) fs.writeFileSync(path.join(dir, f), `${f} of ${version}`);
   return dir;
 }
+
+test('a bucket with nothing published lists nothing', { skip }, () => {
+  const r = publish('list');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+});
 
 test('publishing uploads both files and makes the version live; an earlier one is made live again by name', { skip }, () => {
   const first = publish('publish', built('2.339.1-aaaaaaaaaaaa'));
