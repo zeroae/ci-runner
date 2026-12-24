@@ -72,9 +72,9 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
         fs.writeFileSync(plan.unassigned, '');
       }
       if (saw().includes('cancelled')) Object.assign(job, { status: 'completed', conclusion: 'cancelled' });
-      if (saw().some((l) => l.startsWith('failed ')) && !lost) Object.assign(job, { status: 'completed', conclusion: 'failure' });
+      if (saw().some((l) => l.startsWith('failed ')) && !lost && job.runner_id === 77) Object.assign(job, { status: 'completed', conclusion: 'failure' });
       if (of('runTask').length) Object.assign(job, jobLater);
-      if (of('runTask').length && job.status === 'in_progress' && watch-- <= 0 && !job.steps.length) {
+      if (of('runTask').length && !run && job.status === 'in_progress' && watch-- <= 0 && !job.steps.length) {
         fs.appendFileSync(seen, 'first step\n');
         job.steps.push({ name: 'Set up job', started_at: '2026-12-24T12:00:50Z' });
       }
@@ -416,11 +416,23 @@ test('a job cancelled while it is handed over is not failed, and the log says so
   }
 });
 
-test('a job given to another runner before the launch gets no task, and is left to that runner', async () => {
-  const t = setup({ jobNow: { runner_id: 78 } });
+test('a runner that GitHub gave another job launches nothing: that job is failed, and ours is looked at again at the next check', async () => {
+  // Ours has gone to another runner, or is still queued.
+  for (const [jobNow, report] of [[{ runner_id: 78 }], [{ status: 'queued', runner_id: null }], [{ status: 'queued', runner_id: null }, { container: true }]]) {
+    const t = setup({ plan: { report }, jobNow });
+    assert.equal(await t.deliver(), 0);
+    assert.deepEqual(t.of('runTask'), []);
+    assert.match(t.failed(), report ? /container: needs Docker/ : /^This job took a CI runner made for another job\. Give it a job label of its own/);
+    assert.deepEqual(t.sent, [{ ...MSG, first_seen: T0, read: true, delay: 300 }]);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, unassigned: 'GitHub gave the runner another job' }]);
+  }
+});
+
+test('a job whose step GitHub shows only once its task has ended was taken over', async () => {
+  const t = setup({ watch: 1, task: { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited' } });
   assert.equal(await t.deliver(), 0);
-  assert.deepEqual([t.of('runTask'), t.sent, t.failed()], [[], [], '']);
-  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'GitHub gave the job to another runner', version: VERSION }]);
+  assert.equal(t.failed(), '');
+  assert.equal(t.logs[0].handoff, 'taken over');
 });
 
 test('a patched runner that dies after the job is accepted loses it before the launch, and not after it', async () => {
