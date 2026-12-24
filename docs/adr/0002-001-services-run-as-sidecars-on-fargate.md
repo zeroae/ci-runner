@@ -1,6 +1,6 @@
 # On Fargate, a job's services run as sidecars in its own task
 
-Status: Proposed
+Status: Accepted
 
 A job on a Fargate capacity may declare `services:`. Its steps and its service containers run in one Fargate task, so a step reaches a service on `localhost` and can share a named volume with it. There is still no Docker daemon: `container:` jobs, Docker actions and `docker` commands stay on the EC2 capacities. A setting Fargate can't honour, or that we don't support yet, fails the job during setup with a message that names it; it is never ignored.
 
