@@ -25,6 +25,7 @@ const ENV = {
   SECURITY_GROUP_ID: 'sg-0run', SUBNET_AZ_IDS: 'use1-az1,use1-az2,use1-az4',
   RUNNER_IMAGE: '1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest', RUNNER_LOG_GROUP: '/ecs/ci-runner-runner',
   EXECUTION_ROLE_ARN: 'arn:aws:iam::1:role/PowerUserPB-ci-runner-runner-exec',
+  PATH: `${process.env.PATH}:/launcher`,
 };
 const NAME = 'ci-runner-20261224120000-555';
 const STACK = 'ci-runner-job-20261224120000-555';
@@ -285,6 +286,7 @@ test('the patched runner finds no AWS credentials in its environment, and its pr
   const started = JSON.parse(t.saw()[0].slice('started '.length));
   assert.deepEqual(started.argv, ['run', '--jitconfig']);
   assert.deepEqual(Object.keys(started.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').sort(), ['CI_HANDOFF_DIR', 'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT', 'HOME', 'PATH', 'TMPDIR']);
+  assert.equal(started.env.PATH, ENV.PATH);
   assert.equal(started.mode, 0o700);
   assert.ok(!fs.existsSync(started.root));
 });

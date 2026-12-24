@@ -192,7 +192,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     // Its environment is only this: none of the launcher's AWS credentials.
     const child = spawn(path.join(root, 'bin/Runner.Listener'), ['run', '--jitconfig', jitConfig], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
+      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
     });
     let output = '';
     let exited = false;

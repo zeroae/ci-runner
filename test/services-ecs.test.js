@@ -67,7 +67,7 @@ async function launchJob(jobId, steps, running = async () => {}) {
       describeTasks: (i) => aws.ecs('DescribeTasks', i),
     },
     env: {
-      STACK_NAME: 'ci-runner', RUNNER_IMAGE: '000000000000.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest',
+      PATH: process.env.PATH, STACK_NAME: 'ci-runner', RUNNER_IMAGE: '000000000000.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest',
       RUNNER_LOG_GROUP: '/ecs/ci-runner-runner', EXECUTION_ROLE_ARN: 'arn:aws:iam::000000000000:role/PowerUserPB-ci-runner-runner-exec',
     },
     now: Date.now, sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, Math.min(ms, 100)); }), tmp,
