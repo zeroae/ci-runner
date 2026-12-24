@@ -15,4 +15,4 @@ Each such job gets its own CloudFormation stack, holding its task definition and
 
 ## Consequences
 
-All containers of a task share one set of ports, so two services can't listen on the same port. The Docker socket, host folders and privileged mode can't be offered. Creating the stack adds about 10 s to a job's start (median 9.6 s over the prototype's 60 stacks). Service `env:` values are written to the secret after the stack exists, never into its template, which can be read in AWS. The sweeper deletes a job stack that outlives its task.
+All containers of a task share one set of ports, so two services can't listen on the same port. The Docker socket, host folders and privileged mode can't be offered. Creating the stack adds about 10 s to a job's start (median 9.6 s over the prototype's 60 stacks). Service `env:` values are written to the secret after the stack exists, never into its template, which can be read in AWS. Only the sweeper deletes job stacks, once their task has stopped, so a stack and its secret outlast the job by about 10 minutes.
