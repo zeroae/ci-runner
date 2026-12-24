@@ -29,8 +29,10 @@ const REPORT_MS = 30e3;
 const EXIT_MS = 5e3;
 // The launcher's time left below which no task is started, so that it can still
 // report the job failed, and below which it stops watching for the takeover.
-const LAUNCH_MARGIN_MS = 60e3;
-const WATCH_MARGIN_MS = 45e3;
+const LAUNCH_MARGIN_MS = 90e3;
+const WATCH_MARGIN_MS = 60e3;
+// What reporting a job failed leaves for reading what GitHub made of it.
+const REPORTED_MARGIN_MS = 25e3;
 // The signed link to the task's archive is used as soon as the task starts,
 // after ECS has pulled the services' images.
 const LINK_SECONDS = 15 * 60;
@@ -54,6 +56,7 @@ const START = [
 ].join('\n');
 
 const cancelled = (job) => Boolean(job && job.status === 'completed' && job.conclusion === 'cancelled');
+const ANOTHER_RUNNER = 'GitHub gave the job to another runner';
 const ELSEWHERE = 'Use ci-spot or ci-ondemand instead.';
 
 // A port as declared, N or N:N, over TCP; nothing for any other.
@@ -216,13 +219,11 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         ...Object.fromEntries(CONFIGURATION.map((f) => [f, fs.readFileSync(path.join(root, f), 'base64')])),
       })).toString('base64'),
       release: () => tell('release'),
-      // Has the job reported failed on GitHub, and answers whether the runner is
-      // done with it. A job no longer held can't be.
+      // Has the job reported failed on GitHub. A job no longer held can't be.
       async fail(message, ms) {
-        if (!holds()) return false;
+        if (!holds()) return;
         tell('failed', message);
         await until(() => !holds(), ms);
-        return !holds();
       },
       // One that holds no job is stopped at once, before GitHub gives it one.
       async close() {
@@ -289,31 +290,34 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     return { handoff: 'not seen', why: 'no step had started when the launcher\'s time ran out' };
   }
 
-  // The job as GitHub has it once `done` holds, or as last seen after 3 looks:
+  // The job as GitHub has it once `done` holds, or as last read after 3 looks:
   // GitHub may take a moment to show a change. Nothing if it can't be read.
-  async function seen(readJob, done) {
+  async function seen(readJob, done, remaining) {
+    let job;
     for (let tries = 1; ; tries++) {
-      const job = await readJob().catch(() => undefined);
-      if (tries === 3 || (job && done(job))) return job;
+      job = (await readJob().catch(() => undefined)) || job;
+      if ((job && done(job)) || tries === 3 || remaining() < REPORTED_MARGIN_MS) return job;
       await sleep(GITHUB_MS);
     }
   }
 
   // Ends an accepted job that can't go on: fails it on GitHub with the reason,
-  // unless it was cancelled, or is no longer this runner's to fail. One that
-  // GitHub doesn't show as ended after that is `unreported`.
+  // unless it was cancelled, or is no longer this runner's to fail. The reason is
+  // `unreported` unless GitHub shows the job as ended once it was told.
   async function giveUp(held, why, { runnerId, readJob, remaining }) {
-    const completed = (job) => job.status === 'completed';
+    const completed = (j) => Boolean(j && j.status === 'completed');
     // If the patched runner has stopped, it may have just reported a cancellation.
-    let job = await seen(readJob, (j) => held.holds() || completed(j));
+    let job = held.holds() ? await readJob().catch(() => undefined) : await seen(readJob, completed, remaining);
     // GitHub may not show yet that the job is ours; that it is another's is sure.
-    if (job && !completed(job) && job.runner_id && job.runner_id !== runnerId) return { handoff: 'failed', why };
-    if (!job || !completed(job)) {
-      // It may be reporting a cancellation already, so what GitHub says counts.
-      if (await held.fail(why, Math.min(REPORT_MS, remaining() - 2 * EXIT_MS)).catch(() => false)) job = await seen(readJob, completed);
-      if (!job || !completed(job)) return { handoff: 'failed', why, unreported: true };
+    if (job && !completed(job) && job.runner_id && job.runner_id !== runnerId) return { handoff: 'failed', why: why === ANOTHER_RUNNER ? why : `${ANOTHER_RUNNER}, after: ${why}` };
+    const told = held.holds() && !completed(job);
+    if (told) {
+      await held.fail(why, Math.min(REPORT_MS, remaining() - REPORTED_MARGIN_MS)).catch(() => {});
+      // It may have been reporting a cancellation already, so what GitHub says counts.
+      job = await seen(readJob, completed, remaining);
     }
-    return cancelled(job) ? { handoff: 'cancelled' } : { handoff: 'failed', why };
+    if (cancelled(job)) return { handoff: 'cancelled' };
+    return { handoff: 'failed', why, ...(!(told && completed(job)) && { unreported: true }) };
   }
 
   // Launches one service job: { name, runnerId, jitConfig } is its registration,
@@ -338,7 +342,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         accepted = await held.accepted(ACCEPT_MS);
       } catch (e) {
         // GitHub may have given it the job, which then never queues again.
-        accepted = ours(await seen(readJob, ours));
+        accepted = ours(await seen(readJob, ours, remaining));
         throw e;
       }
       if (!accepted) {
@@ -362,7 +366,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // A job cancelled or lost meanwhile gets no task.
       const job = await readAgain(readJob);
       if (!held.holds()) throw new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
-      if (!ours(job)) throw new Error(job && job.runner_id && job.runner_id !== runnerId ? 'GitHub gave the job to another runner' : 'GitHub no longer has the job in progress');
+      if (!ours(job)) throw new Error(job && job.runner_id && job.runner_id !== runnerId ? ANOTHER_RUNNER : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
       const r = await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName });
       task = r.tasks && r.tasks[0] && r.tasks[0].taskArn;

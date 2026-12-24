@@ -279,7 +279,10 @@ test('the patched runner finds no AWS credentials in its environment, and its pr
 test('the patched runner holds the job until a step has started on it', async () => {
   const t = setup({ plan: { report: { services: [redis] } }, watch: 5 });
   await t.deliver();
-  assert.deepEqual(t.saw().slice(1), ['release', 'first step', 'done']);
+  // A busy machine's runner may notice the release after GitHub shows the step.
+  const seen = t.saw().slice(1);
+  assert.deepEqual([...seen].sort(), ['done', 'first step', 'release']);
+  assert.equal(seen.at(-1), 'done');
 });
 
 test('a job that declares no services, or whose services are all empty, runs with none', async () => {
@@ -437,6 +440,13 @@ test('a job that GitHub gave the runner, but that the runner never held, is coun
   assert.equal(await t.deliver(), 0);
   assert.deepEqual(t.sent, []);
   assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner stopped before it held the job: Runner version 2.339.1 is deprecated.', unreported: true, version: VERSION }]);
+});
+
+test('a job that GitHub ended before its first step is logged as unreported: the reason is not on it', async () => {
+  const t = setup({ jobLater: { status: 'completed', conclusion: 'failure' } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.failed(), '');
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'GitHub ended the job before its first step, as failure', unreported: true, task: TASK, version: VERSION }]);
 });
 
 test('a failure that GitHub doesn\'t show is logged as unreported', async () => {

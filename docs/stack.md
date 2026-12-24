@@ -606,8 +606,7 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   last two. `task` is the task's ARN, if one was started, and `version` the
   patched runner's. GitHub never queues such a job again, so the message is never
   retried; a job that failed has already been failed on GitHub, with `why` as the
-  message on the job, or has `unreported: true` if GitHub doesn't show it as
-  ended.
+  message on the job, or has `unreported: true`.
 - `failure` is the reason a job was not accepted, which GitHub still has queued:
   the launcher unregisters the runner and retries the message, as for any job.
   `unassigned` marks a job GitHub gave to no runner in 180 s, one held
@@ -688,8 +687,8 @@ unreported, task, version}`:
 |---|---|
 | `taken over` | a step started in the task |
 | `cancelled` | GitHub ended the job as cancelled before the launcher saw a step start |
-| `failed` | lost before its first step, for the reason in `why`. With `unreported`, GitHub didn't show the job as ended after that: the reason may not be on it, and GitHub fails it about 10 minutes later. `GitHub gave the job to another runner` is that runner's to finish |
-| `not seen` | no step had started 45 s before the launcher's time ran out. The job is left to its task, which can take it over for about 10 minutes more |
+| `failed` | lost before its first step, for the reason in `why`. With `unreported`, the reason may not be on the job in GitHub, which fails one still in progress about 10 minutes later. A `why` of `GitHub gave the job to another runner` is that runner's to finish |
+| `not seen` | no step had started 60 s before the launcher's time ran out. The job is left to its task, which can take it over for about 10 minutes more |
 
 The ordinary `launched` line follows `taken over` and `not seen`. The runbook's
 "Read the logs" has the query that counts them.
