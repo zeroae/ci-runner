@@ -634,6 +634,9 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   launcher unregisters the runner and tries again at the next check, 5 minutes on,
   without spending one of the message's 5 receives. That other job is failed: with
   a message that asks for a job label, unless it is refused for its services.
+  When the 180 s end, the patched runner is stopped before GitHub is asked for the
+  last time, so no job arrives unseen: one that came late is carried on with, or is
+  a `failed` handoff.
 
 What it does, in order:
 

@@ -41,8 +41,11 @@ const MSG = {
 // `task` what ECS says of the job's task, `jobNow` and `jobLater` what GitHub
 // says of the job once it is given to the runner and once its task is launched.
 // The launcher's time runs out as soon as the task is launched if `outOfTime`,
-// and a report that the job failed never reaches GitHub if `lost`.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, outOfTime, lost } = {}) {
+// and a report that the job failed never reaches GitHub if `lost`. The job
+// reaches a runner still waiting for it with the launcher's read number
+// `arrives.on` of it from GitHub, if it does, which shows it from read number
+// `arrives.shown`; reads fail while `unreadable` has their number.
+function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, unreadable = [], outOfTime, lost } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -53,6 +56,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   const objects = { live: `${VERSION}\n`, [`versions/${VERSION}/launcher.tar.gz`]: archive };
   const job = { status: 'queued', steps: [] };
   let clock = T0;
+  let reads = 0;
   const call = (op, input) => { calls.push([op, input]); };
   const of = (op) => calls.filter(([o]) => o === op).map(([, i]) => i);
   const fetch = async (url, init = {}) => {
@@ -67,9 +71,14 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       return res(201, { runner: { id: 77 }, encoded_jit_config: jitConfig({ ...plan, seen }) });
     }
     if (key === 'GET /repos/zeroae/app/actions/jobs/555') {
-      if (arrives && fs.existsSync(seen)) {
-        Object.assign(job, { status: 'in_progress', runner_id: 77 });
-        fs.writeFileSync(plan.unassigned, '');
+      if (fs.existsSync(seen)) {
+        reads++;
+        if (unreadable.includes(reads)) return res(502, { message: 'Bad Gateway' });
+        if (arrives && reads === arrives.on) {
+          fs.writeFileSync(plan.unassigned, '');
+          await held();
+        }
+        if (arrives && reads === arrives.shown) Object.assign(job, { status: 'in_progress', runner_id: 77 });
       }
       if (saw().includes('cancelled')) Object.assign(job, { status: 'completed', conclusion: 'cancelled' });
       if (saw().some((l) => l.startsWith('failed ')) && !lost && job.runner_id === 77) Object.assign(job, { status: 'completed', conclusion: 'failure' });
@@ -93,10 +102,14 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   };
   // A patched runner that is cancelled or dies while it holds the job has done
   // so by the time the stack is made, however slowly this machine starts it.
+  const alive = () => { try { return process.kill(JSON.parse(saw()[0].slice('started '.length)).pid, 0); } catch { return false; } };
   const gone = async () => {
-    const { pid } = JSON.parse(saw()[0].slice('started '.length));
-    const alive = () => { try { return process.kill(pid, 0); } catch { return false; } };
     while (alive()) await new Promise((resolve) => { setTimeout(resolve, 5); });
+  };
+  // The patched runner holds the job it was given.
+  const held = async () => {
+    const { env } = JSON.parse(saw()[0].slice('started '.length));
+    while (alive() && !fs.existsSync(path.join(env.CI_HANDOFF_DIR, 'ready'))) await new Promise((resolve) => { setTimeout(resolve, 5); });
   };
   const states = [...stack];
   const launchServiceJob = createServices({
@@ -505,10 +518,42 @@ test('a job GitHub holds back from its runner is tried again at the next check, 
 });
 
 test('a job that arrives just as the wait for it ends is still held and launched', async () => {
-  const t = setup({ plan: { report: { services: [redis] } }, arrives: true, timed: true });
+  for (const arrives of [
+    { on: 1, shown: 1 },
+    // GitHub shows it a moment late.
+    { on: 1, shown: 2 },
+    // It arrives while GitHub's last word is still that the job is queued.
+    { on: 4, shown: 5 },
+  ]) {
+    const t = setup({ plan: { report: { services: [redis] } }, arrives, timed: true });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.of('runTask').length, 1, JSON.stringify(arrives));
+    assert.equal(t.logs[0].handoff, 'taken over');
+  }
+});
+
+test('a job given to the runner that the runner didn\'t hold in time is logged as failed, and never as unassigned', async () => {
+  // GitHub shows it while the runner still runs, or only once it is stopped.
+  for (const shown of [1, 5]) {
+    const t = setup({ arrives: { shown }, timed: true });
+    assert.equal(await t.deliver(), 0);
+    assert.deepEqual([t.of('createStack'), t.sent], [[], []]);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner did not take the job GitHub gave it', unreported: true, version: VERSION }]);
+  }
+});
+
+test('a job that the runner holds only as the launcher gives up on it is failed on GitHub, with the reason', async () => {
+  const t = setup({ arrives: { shown: 1, on: 2 }, timed: true });
   assert.equal(await t.deliver(), 0);
-  assert.equal(t.of('runTask').length, 1);
-  assert.equal(t.logs[0].handoff, 'taken over');
+  assert.deepEqual([t.failed(), t.sent], ['the patched runner did not take the job GitHub gave it', []]);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), version: VERSION }]);
+});
+
+test('a job that nobody can say was given to the runner is retried, and not taken for unassigned', async () => {
+  const t = setup({ plan: { unassigned: true }, timed: true, unreadable: Array.from({ length: 40 }, (_, i) => i + 1) });
+  assert.equal(await t.deliver(), 1);
+  assert.deepEqual(t.sent, []);
+  assert.match(t.logs[0].error, /GitHub gave the runner no job in 180 s.*502 Bad Gateway/);
 });
 
 test('a failed message comes back after 2 minutes, an ordinary job\'s too, however long the queue would hide it', async () => {
