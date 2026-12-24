@@ -42,8 +42,10 @@ setInterval(() => {
   const now = (when) => when && (when === true || fs.existsSync(file({ released: 'release', failing: 'failed' }[when])));
   if (now(plan.cancelled)) { saw('cancelled'); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
   if (now(plan.crashes)) { saw('crashed'); console.log('Out of memory.'); process.exit(139); }
+  // The runner looks for these two only while it holds the job, in this order.
+  if (!fs.existsSync(file('ready'))) return;
+  if (fs.existsSync(file('done'))) { saw('done'); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
   if (plan.cancelled !== 'failing' && fs.existsSync(file('failed'))) { saw('failed ' + fs.readFileSync(file('failed'), 'utf8')); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
-  if (fs.existsSync(file('done'))) { saw('done'); process.exit(0); }
 }, 5);
 `;
 const archive = (() => {
