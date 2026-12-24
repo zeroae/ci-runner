@@ -336,7 +336,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // It may have been reporting a cancellation already, so what GitHub says counts.
       if (!swapped) job = await readUntil(readJob, completed, remaining);
     }
-    swapped ||= elsewhere(job) || Boolean(job && job.status === 'queued');
+    swapped ||= elsewhere(job) || Boolean(job && job.status === 'queued' && job.runner_id !== runnerId);
     if (swapped) return { failure: 'GitHub gave the runner another job', unassigned: true };
     if (cancelled(job)) return { handoff: 'cancelled' };
     return { handoff: 'failed', why, ...(!(told && completed(job)) && { unreported: true }) };
@@ -365,6 +365,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         const j = await readThroughErrors(readJob, remaining);
         return ours(j) || completed(j) ? j : readUntil(readJob, ours, remaining);
       };
+      // Whatever its status: one cancelled since keeps the runner's id.
+      const given = (j) => Boolean(j && j.runner_id === runnerId);
       const notTaken = 'the patched runner did not take the job GitHub gave it';
       let died;
       try {
@@ -372,7 +374,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         if (!accepted) {
           // A job that arrives just as the wait ends is seen on GitHub, and waited
           // for, or has arrived by the time GitHub has answered.
-          accepted = ours(await latest().catch(() => undefined));
+          accepted = given(await latest().catch(() => undefined));
           if (!accepted) accepted = await held.accepted(0);
           else if (!(await held.accepted(REPORT_MS))) throw new Error(notTaken);
         }
@@ -386,7 +388,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         const none = died || `GitHub gave the runner no job in ${ACCEPT_MS / 1000} s`;
         await held.stop();
         try {
-          accepted = ours(await latest());
+          accepted = given(await latest());
         } catch (e) { throw new Error(`${none}, and GitHub doesn't say whether it has one: ${e.message}`); }
         if (accepted) throw new Error(died || notTaken);
         return { failure: none, unassigned: !died };

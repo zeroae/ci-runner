@@ -79,7 +79,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
           fs.writeFileSync(plan.unassigned, '');
           await held();
         }
-        if (arrives && reads === arrives.shown) Object.assign(job, { status: 'in_progress', runner_id: 77 });
+        if (arrives && reads === arrives.shown) Object.assign(job, { status: 'in_progress', runner_id: 77 }, jobNow);
       }
       if (saw().includes('cancelled')) Object.assign(job, { status: 'completed', conclusion: 'cancelled' });
       if (saw().some((l) => l.startsWith('failed ')) && !lost && job.runner_id === 77) Object.assign(job, { status: 'completed', conclusion: 'failure' });
@@ -546,6 +546,18 @@ test('a job given to the runner that the runner didn\'t hold in time is logged a
     assert.equal(await t.deliver(), 0);
     assert.deepEqual([t.of('createStack'), t.sent], [[], []]);
     assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner did not take the job GitHub gave it', unreported: true, version: VERSION }], JSON.stringify(arrives));
+  }
+});
+
+test('a job that ends or waits on GitHub with the runner\'s id, but that the runner never held, was given to it', async () => {
+  const cancelled = { status: 'completed', conclusion: 'cancelled' };
+  const never = { arrives: { shown: 1 }, timed: true };
+  const late = { arrives: { shown: 5 }, timed: true };
+  for (const [how, jobNow] of [[never, cancelled], [late, cancelled], [{ plan: { dies: true } }, cancelled], [never, { status: 'queued' }]]) {
+    const t = setup({ ...how, jobNow });
+    assert.equal(await t.deliver(), 0);
+    assert.deepEqual([t.of('createStack'), t.sent], [[], []]);
+    assert.deepEqual(t.logs.map((l) => l.handoff), [jobNow === cancelled ? 'cancelled' : 'failed']);
   }
 });
 

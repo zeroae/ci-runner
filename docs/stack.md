@@ -640,9 +640,10 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   without spending one of the message's 5 receives. That other job is failed: with
   a message that asks for a job label, unless it is refused for its services.
   When the 180 s end, the patched runner is stopped before GitHub is asked for the
-  last time, so that this job can't be given to it unseen: one that came late is
-  carried on with, or is a `failed` handoff. If GitHub can't be read then, `failure`
-  says so, and the message is retried.
+  last time, so that this job can't be given to it unseen: one that GitHub shows
+  with the runner's id, whatever its status, is carried on with, or is a `failed`
+  or `cancelled` handoff. If GitHub can't be read then, `failure` says so, and the
+  message is retried.
 
 What it does, in order:
 
