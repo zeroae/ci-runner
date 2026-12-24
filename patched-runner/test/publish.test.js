@@ -87,6 +87,14 @@ test('an upload that stopped halfway is neither overwritten nor made live', { sk
   assert.equal(read('live'), live);
 });
 
+test('a folder that isn\'t named after a version is refused before anything is uploaded', { skip }, () => {
+  const before = s3('list-objects-v2').Contents.length;
+  const r = publish('publish', built('patched-runner'));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /'patched-runner' is no version/);
+  assert.equal(s3('list-objects-v2').Contents.length, before);
+});
+
 test('a version that was never published can\'t be made live', { skip }, () => {
   const live = read('live');
   for (const v of ['2.999.0-eeeeeeeeeeee', '', '../live']) {

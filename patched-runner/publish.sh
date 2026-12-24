@@ -31,7 +31,12 @@ published() {
     | tr '\t' '\n' | sed -n "s|^versions/$1/||p"
 }
 
+check_name() {
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$ ]] || { echo "'$1' is no version; publish.sh list shows them" >&2; exit 1; }
+}
+
 refuse_published() {
+  check_name "$1"
   local files; files=$(published "$1")
   if grep -qx launcher.tar.gz <<<"$files"; then
     echo "$1 is already published, and is never overwritten. To make it live: publish.sh live $1" >&2; exit 1
@@ -47,7 +52,7 @@ upload() {
 }
 
 live() {
-  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$ ]] || { echo "'$1' is no version; publish.sh list shows them" >&2; exit 1; }
+  check_name "$1"
   published "$1" | grep -qx launcher.tar.gz || { echo "$1 is not published; publish.sh list shows what is" >&2; exit 1; }
   local pointer; pointer=$(mktemp)
   echo "$1" > "$pointer"
