@@ -30,7 +30,7 @@ const EXIT_MS = 5e3;
 // The launcher's time left below which no task is started, so that it can still
 // report the job failed, and below which it stops watching for the takeover.
 const LAUNCH_MARGIN_MS = 60e3;
-const WATCH_MARGIN_MS = 20e3;
+const WATCH_MARGIN_MS = 45e3;
 // The signed link to the task's archive is used as soon as the task starts,
 // after ECS has pulled the services' images.
 const LINK_SECONDS = 15 * 60;
@@ -53,37 +53,65 @@ const START = [
   'exec handoff/start.py',
 ].join('\n');
 
+const cancelled = (job) => Boolean(job && job.status === 'completed' && job.conclusion === 'cancelled');
+const ELSEWHERE = 'Use ci-spot or ci-ondemand instead.';
+
 // A port as declared, N or N:N, over TCP; nothing for any other.
 const portOf = (declared) => {
   const m = /^(\d{1,5})(?::(\d{1,5}))?(?:\/tcp)?$/.exec(declared);
   return m && (m[2] === undefined || m[2] === m[1]) && Number(m[1]) >= 1 && Number(m[1]) <= 65535 ? Number(m[1]) : undefined;
 };
+// What is wrong with one that portOf doesn't take.
+function portProblem(declared) {
+  if (/\/udp$/i.test(declared)) return 'with UDP';
+  const [, first, second] = /^(\d+):(\d+)(?:\/tcp)?$/.exec(declared) || [];
+  return first !== second ? 'with two different numbers' : 'that are not like 6379 or 6379:6379';
+}
 
-// Why the job can't run with its services in one Fargate task, or nothing. What
-// passes here goes into a CloudFormation template, which would resolve a
+// Why the job can't run with its services in one Fargate task, or nothing: the
+// message it is failed with, which names services and settings, never a value.
+// What passes here goes into a CloudFormation template, which would resolve a
 // {{resolve:...}} in it with the launcher's rights: so ids, images and ports
 // must be made of the characters such names have.
 function refusal({ container, services, error }, arch) {
-  if (error) return error;
+  // GitHub's own words, with the job's secrets masked.
+  if (error) return `GitHub could not evaluate this job's services: ${error}`;
   const why = () => {
-    if (arch !== 'x64') return `${arch} is not supported`;
+    if (arch !== 'x64') return `ci-services is not supported on ${arch} yet`;
     if (container) return 'container: needs Docker';
-    const taken = new Set();
-    for (const { id, image, ports, settings } of services) {
+    const taken = new Map();
+    for (const { id, image, ports, settings, ...others } of services) {
       if (!/^[A-Za-z0-9_-]+$/.test(id) || id === RUNNER) return `a service can't be named ${id}`;
       if (!/^[A-Za-z0-9][\w.:/@-]*$/.test(image)) return `the image of the service ${id} is not a valid name`;
-      if (settings.length) return `the service ${id} sets ${settings.join(', ')}`;
-      const own = new Set(ports.map(portOf));
-      for (const port of own) {
-        if (port === undefined) return `the service ${id} declares a port that is not of the form 6379 or 6379:6379`;
-        if (taken.has(port)) return `two services declare port ${port}`;
-        taken.add(port);
+      // The patched runner names every setting but image and ports in `settings`.
+      // Anything else it says of a service is a setting this launcher doesn't know.
+      const unsupported = [...settings, ...Object.keys(others)];
+      if (unsupported.length) return `the service ${id} sets ${unsupported.join(', ')}`;
+      const odd = ports.find((p) => portOf(p) === undefined);
+      if (odd !== undefined) return `the service ${id} sets ports ${portProblem(odd)}`;
+      for (const port of new Set(ports.map(portOf))) {
+        if (taken.has(port)) return `the services ${taken.get(port)} and ${id} use the same port`;
+        taken.set(port, id);
       }
     }
     return undefined;
   };
   const reason = why();
-  return reason && `This job can't run with its services on a Fargate capacity: ${reason}. Use ci-spot or ci-ondemand.`;
+  return reason && `This job can't run with its services on a Fargate capacity: ${reason}. ${ELSEWHERE}`;
+}
+
+// Why a task that has ended did, in ECS's words, or nothing for one that may
+// still run the job. One told to stop may: its runner has not ended yet.
+function endOf(task) {
+  if (!task || !(task.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(task.lastStatus))) return undefined;
+  const containers = task.containers || [];
+  const runner = containers.find((c) => c.name === RUNNER);
+  return [
+    task.stoppedReason || task.stopCode || 'no reason given',
+    // The container a task fails for has the task's own reason.
+    ...containers.filter((c) => c.reason && !(task.stoppedReason || '').includes(c.reason)).map((c) => `${c.name}: ${c.reason}`),
+    ...(runner && Number.isInteger(runner.exitCode) ? [`the runner exited with code ${runner.exitCode}`] : []),
+  ].join('; ');
 }
 
 // The job stack: the job's task definition, and the secret, which is empty
@@ -170,14 +198,16 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       fs.renameSync(path.join(files, `${name}.tmp`), path.join(files, name));
     };
     const holds = () => !exited && !has('stopped');
+    const lastWords = () => output.trim().split('\n').slice(-3).join(' | ');
     return {
       holds,
+      lastWords,
       // The job is accepted and renewed; false when GitHub gave it none by then.
       async accepted(ms) {
         await until(() => has('ready') || !holds(), ms);
         if (has('ready')) return true;
         if (holds()) return false;
-        throw new Error(`the patched runner stopped before it held the job: ${output.trim().split('\n').slice(-3).join(' | ')}`);
+        throw new Error(`the patched runner stopped before it held the job: ${lastWords()}`);
       },
       services: () => JSON.parse(fs.readFileSync(path.join(files, 'services'), 'utf8')),
       // The job's secret, as start.py reads it, with the task's archive.
@@ -186,8 +216,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         ...Object.fromEntries(CONFIGURATION.map((f) => [f, fs.readFileSync(path.join(root, f), 'base64')])),
       })).toString('base64'),
       release: () => tell('release'),
-      // Reports the job failed on GitHub. A job no longer held (cancelled, or
-      // lost) has been reported, or can't be.
+      // Reports the job failed on GitHub. One no longer held can't be.
       async fail(message) {
         if (!holds()) return;
         tell('failed', message);
@@ -237,43 +266,71 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     }
   }
 
-  // Lets the task's runner connect, and watches the job until its first step
-  // starts there: that runner renews the job before it starts a worker, so until
-  // then this one must.
-  async function takeover(held, readJob, runnerId, remaining) {
+  // Lets the task's runner connect, and watches until the job's first step starts
+  // there: that runner renews the job before it starts a worker, so until then
+  // this one must. If this one dies, the assignment still lasts for minutes, so
+  // only GitHub and the task tell how it went. Answers how the handoff ended, or
+  // throws the reason if the job is still to be failed.
+  async function takeover(held, task, { request, runnerId, readJob, remaining }) {
     held.release();
-    while (held.holds() && remaining() > WATCH_MARGIN_MS) {
+    while (remaining() > WATCH_MARGIN_MS) {
+      // The task is read first: a job with no step after its task's end gets none.
+      const end = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }).then((r) => endOf(r.tasks && r.tasks[0]), () => undefined);
       const job = await readJob().catch(() => null);
-      if (job && job.runner_id === runnerId && (job.steps || []).some((s) => s.started_at)) return 'taken over';
-      if (job && job.status === 'completed') return 'completed without a step';
+      if (cancelled(job)) return { handoff: 'cancelled' };
+      if (job && job.runner_id === runnerId && (job.steps || []).some((s) => s.started_at)) return { handoff: 'taken over' };
+      if (job && job.status === 'completed') throw new Error(`GitHub ended the job before its first step, as ${job.conclusion}`);
+      if (end && job !== null) throw new Error(`The job's task ended before its first step: ${end}`);
       await sleep(GITHUB_MS);
     }
-    return held.holds() ? 'not seen' : 'no longer held';
+    // Its task may still take it over, as long as the assignment lasts.
+    return { handoff: 'not seen', why: 'no step had started when the launcher\'s time ran out' };
+  }
+
+  // Ends an accepted job that can't go on: fails it on GitHub with the reason,
+  // unless it was cancelled, or is no longer this runner's to fail.
+  async function giveUp(held, why, { runnerId, readJob }) {
+    let job;
+    for (let tries = 1; ; tries++) {
+      job = await readJob().catch(() => null);
+      // The patched runner has just reported a cancellation, if that is why it
+      // stopped; GitHub may take a moment to show it.
+      if (held.holds() || tries === 3 || (job && job.status === 'completed')) break;
+      await sleep(GITHUB_MS);
+    }
+    if (cancelled(job)) return { handoff: 'cancelled' };
+    // GitHub may not show yet that the job is ours; that it is another's is sure.
+    if (!job || (job.status !== 'completed' && (!job.runner_id || job.runner_id === runnerId))) await held.fail(why).catch(() => {});
+    return { handoff: 'failed', why };
   }
 
   // Launches one service job: { name, runnerId, jitConfig } is its registration,
   // `arch` its architecture, `request` the RunTask of its task but for the task
   // definition, `readJob` reads the job from GitHub and `remaining` tells the
-  // milliseconds the launcher has left. Answers { task, handoff, version } or
-  // { failure, accepted }. An accepted job never queues again, so its failure is
-  // already reported on GitHub. A job that was given to no runner has
-  // `unassigned` too.
-  return async function launchServiceJob({ name, runnerId, jitConfig, arch, request, readJob, remaining }) {
+  // milliseconds the launcher has left. Answers { handoff, why, task, version }
+  // for a job that was accepted: it never queues again, and if it failed, that is
+  // already reported on GitHub. Otherwise answers { failure }, with `unassigned`
+  // for a job that was given to no runner.
+  return async function launchServiceJob(launch) {
+    const { name, runnerId, jitConfig, arch, request, readJob, remaining } = launch;
     let held;
     let accepted = false;
+    let version;
+    let task;
     try {
-      const { version, dir } = await patchedRunner();
-      held = start(dir, jitConfig);
+      const runner = await patchedRunner();
+      version = runner.version;
+      held = start(runner.dir, jitConfig);
       const ours = (job) => Boolean(job && job.status === 'in_progress' && job.runner_id === runnerId);
       // A job that arrives just as the wait ends is seen on GitHub, and waited for.
       accepted = (await held.accepted(ACCEPT_MS)) || (ours(await readJob()) && (await held.accepted(REPORT_MS)));
-      if (!accepted) return { failure: `GitHub gave the runner no job in ${ACCEPT_MS / 1000} s`, accepted, unassigned: true };
+      if (!accepted) return { failure: `GitHub gave the runner no job in ${ACCEPT_MS / 1000} s`, unassigned: true };
 
       const report = held.services();
       const refused = refusal(report, arch);
       if (refused) throw new Error(refused);
       const secret = held.bootstrap(await s3.link(`versions/${version}/task.tar.gz`, LINK_SECONDS));
-      if (secret.length > SECRET_LIMIT) throw new Error(`This job is too large to hand over: ${secret.length} bytes, compressed, of the ${SECRET_LIMIT} a secret holds.`);
+      if (secret.length > SECRET_LIMIT) throw new Error(`This job's secret is too large to hand over: ${secret.length} bytes, compressed, of at most 65,536. ${ELSEWHERE}`);
 
       // <stack>-job-<stamp>-<job id>, from the runner's <stack>-<stamp>-<job id>.
       const stackName = `${env.STACK_NAME}-job${name.slice(env.STACK_NAME.length)}`;
@@ -281,17 +338,17 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       await jobSecret.put({ SecretId: stack.Secret, SecretString: secret });
 
       // A job cancelled or lost meanwhile gets no task.
-      if (!ours(await readAgain(readJob)) || !held.holds()) throw new Error('the job is no longer this runner\'s');
+      const job = await readAgain(readJob);
+      if (!held.holds()) throw new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
+      if (!ours(job)) throw new Error(job && job.runner_id && job.runner_id !== runnerId ? 'GitHub gave the job to another runner' : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
       const r = await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName });
-      const task = r.tasks && r.tasks[0] && r.tasks[0].taskArn;
+      task = r.tasks && r.tasks[0] && r.tasks[0].taskArn;
       if (!task) throw new Error(`no task launched: ${(r.failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`).join('; ') || 'no failure given'}`);
-      // From here on nothing may turn a launched task into a failure.
-      return { task, version, handoff: await takeover(held, readJob, runnerId, remaining).catch((e) => `not seen: ${e.message}`) };
+      return { ...await takeover(held, task, launch), task, version };
     } catch (e) {
-      const failure = String(e.message || e);
-      if (accepted) await held.fail(failure);
-      return { failure, accepted };
+      const why = String(e.message || e);
+      return accepted ? { ...await giveUp(held, why, launch), task, version } : { failure: why };
     } finally {
       if (held) await held.close().catch(() => {});
     }

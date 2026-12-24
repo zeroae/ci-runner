@@ -595,21 +595,24 @@ runner's registration:
 ```js
 createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   -> launchServiceJob({ name, runnerId, jitConfig, arch, request, readJob, remaining })
-  -> { task, version, handoff } | { failure, accepted, unassigned }
+  -> { handoff, why, task, version } | { failure, unassigned }
 ```
 
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
   ordinary `RunTask` without a task definition and a command; `readJob` reads
   the job from GitHub; `remaining` gives the milliseconds the launcher has left.
-- `task` is the task's ARN, `version` the patched runner's, and `handoff` how the
-  watch for the takeover ended: `taken over`, or what was seen instead.
-- `failure` is the reason. With `accepted: false` nothing happened that GitHub
-  knows of, and the launcher unregisters the runner and retries the message, as
-  for any job. With `accepted: true` the module has already failed the job on
-  GitHub with that reason, and the launcher only logs it. `unassigned` marks a
-  job GitHub gave to no runner in 180 s, one held behind a concurrency group: the
-  launcher unregisters the runner and tries again at the next check, 5 minutes
-  on, without spending one of the message's 5 receives.
+- `handoff` is the answer for a job GitHub gave to this runner, whatever became of
+  it: `taken over`, `cancelled`, `failed` or `not seen` (below), with `why` for the
+  last two. `task` is the task's ARN, if one was started, and `version` the
+  patched runner's. GitHub never queues such a job again, so the message is never
+  retried; a job that failed has already been failed on GitHub, with `why` as the
+  message on the job.
+- `failure` is the reason a job was not accepted. Nothing happened that GitHub
+  knows of: the launcher unregisters the runner and retries the message, as for
+  any job. `unassigned` marks a job GitHub gave to no runner in 180 s, one held
+  behind a concurrency group: the launcher unregisters the runner and tries again
+  at the next check, 5 minutes on, without spending one of the message's 5
+  receives.
 
 What it does, in order:
 
@@ -621,19 +624,24 @@ What it does, in order:
    one .NET setting: no AWS credentials.
 3. Reads the job's services as GitHub evaluated them. `refusal()` is the one place
    that decides what isn't supported: it returns the message the job is failed
-   with. It also keeps CloudFormation's `{{resolve:...}}` out of the template,
+   with, which names the service and the setting, never a value. A setting it
+   doesn't know is refused too. It also keeps CloudFormation's `{{resolve:...}}` out of the template,
    which would be resolved with the launcher's rights, so nothing a job declares
    may reach the template without passing it.
 4. Creates the **job stack** and waits for it, about 10 s.
 5. Writes the job's secret: the assignment, the runner's configuration, and a link
    to `task.tar.gz`, signed for 15 minutes.
 6. Checks that GitHub still has the job in progress on this runner, then calls
-   `RunTask`.
-7. Tells the patched runner to release its session, and reads the job every 3 s
-   until a step has started on this runner. Until then the patched runner keeps
-   renewing the job. It gives up watching 20 s before the launcher's time ends.
-   It doesn't look at the task: one that can't start (a wrong image name) is seen
-   only as a step that never starts.
+   `RunTask`. A job cancelled by then gets no task.
+7. Tells the patched runner to release its session, and looks at the task and the
+   job every 3 s until a step has started on this runner. Until then the patched
+   runner keeps renewing the job. A task that ends first (a wrong image name, no
+   capacity) fails the job with ECS's reason. One told to stop but still running,
+   as in a Spot reclaim's 2-minute warning, has not ended.
+
+**A cancelled job** is reported to GitHub by whichever runner has the session: the
+patched runner until step 7, the task's own after. If the patched runner reported
+it just as the task started, the task's runner finds the job gone and exits.
 
 **The job stack** is `${stack}-job-<stamp>-<job id>`: the runner's name with
 `-job` after the main stack's. Its secret and its task definition's family have
@@ -672,9 +680,18 @@ create the secret and register the task definition of that name; write that secr
 but not read it; and run that task definition in the stack's cluster. It may delete
 none of them. Only the execution role reads the secrets.
 
-**Its log** has one line per handoff, `{repo, job_id, "handoff": "taken over",
-"version"}` before the ordinary `launched` line, or `{repo, job_id, "handoff":
-"failed", "why"}`.
+**Its log** has one line per accepted job, `{repo, job_id, handoff, why, task,
+version}`:
+
+| `handoff` | Meaning |
+|---|---|
+| `taken over` | a step started in the task |
+| `cancelled` | GitHub ended the job as cancelled before the launcher saw a step start |
+| `failed` | lost before its first step, for the reason in `why` |
+| `not seen` | no step had started 45 s before the launcher's time ran out. The job is left to its task, which can take it over for about 10 minutes more |
+
+The ordinary `launched` line follows `taken over` and `not seen`. The runbook's
+"Read the logs" has the query that counts them.
 
 ## Reporting a Spot reclaim: the notifier
 

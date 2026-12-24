@@ -37,8 +37,11 @@ const MSG = {
 };
 
 // `plan` is what the patched runner does, `watch` how many reads after the
-// launch show no started step, `stack` the states the job stack goes through.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], jobNow, run, jitFails, timed, arrives } = {}) {
+// launch show no started step, `stack` the states the job stack goes through,
+// `task` what ECS says of the job's task, `jobNow` and `jobLater` what GitHub
+// says of the job once it is given to the runner and once its task is launched.
+// The launcher's time runs out as soon as the task is launched if `outOfTime`.
+function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, outOfTime } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -50,6 +53,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   const job = { status: 'queued', steps: [] };
   let clock = T0;
   const call = (op, input) => { calls.push([op, input]); };
+  const of = (op) => calls.filter(([o]) => o === op).map(([, i]) => i);
   const fetch = async (url, init = {}) => {
     const key = `${init.method || 'GET'} ${new URL(url).pathname}`;
     const res = (status, json) => ({ ok: status < 300, status, json: async () => json });
@@ -66,7 +70,9 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
         Object.assign(job, { status: 'in_progress', runner_id: 77 });
         fs.writeFileSync(plan.unassigned, '');
       }
-      if (calls.some(([op]) => op === 'runTask') && watch-- <= 0 && !job.steps.length) {
+      if (saw().includes('cancelled')) Object.assign(job, { status: 'completed', conclusion: 'cancelled' });
+      if (of('runTask').length) Object.assign(job, jobLater);
+      if (of('runTask').length && job.status === 'in_progress' && watch-- <= 0 && !job.steps.length) {
         fs.appendFileSync(seen, 'first step\n');
         job.steps.push({ name: 'Set up job', started_at: '2026-12-24T12:00:50Z' });
       }
@@ -78,7 +84,17 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   const ecs = {
     runTask: async (i) => { call('runTask', i); return run || { tasks: [{ taskArn: TASK }], failures: [] }; },
     listTasks: async (i) => ({ taskArns: tasks.filter((t) => t.desiredStatus === i.desiredStatus).map((t) => t.taskArn) }),
-    describeTasks: async (i) => ({ tasks: tasks.filter((t) => i.tasks.includes(t.taskArn)) }),
+    describeTasks: async (i) => {
+      if (task instanceof Error) throw task;
+      return { tasks: [...tasks, ...(task ? [{ taskArn: TASK, ...task }] : [])].filter((t) => i.tasks.includes(t.taskArn)) };
+    },
+  };
+  // A patched runner that is cancelled or dies while it holds the job has done
+  // so by the time the stack is made, however slowly this machine starts it.
+  const gone = async () => {
+    const { pid } = JSON.parse(saw()[0].slice('started '.length));
+    const alive = () => { try { return process.kill(pid, 0); } catch { return false; } };
+    while (alive()) await new Promise((resolve) => { setTimeout(resolve, 5); });
   };
   const states = [...stack];
   const launchServiceJob = createServices({
@@ -88,8 +104,11 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     },
     cloudformation: {
       createStack: async (i) => { call('createStack', i); if (stack[0] instanceof Error) throw stack[0]; return {}; },
-      describeStacks: async (i) => ({ Stacks: [{ StackName: i.StackName, StackStatus: states.length > 1 ? states.shift() : states[0],
-        Outputs: [{ OutputKey: 'Secret', OutputValue: 'arn:secret' }, { OutputKey: 'TaskDefinition', OutputValue: 'arn:job-task:1' }] }] }),
+      describeStacks: async (i) => {
+        if (plan.cancelled === true || plan.crashes === true) await gone();
+        return { Stacks: [{ StackName: i.StackName, StackStatus: states.length > 1 ? states.shift() : states[0],
+          Outputs: [{ OutputKey: 'Secret', OutputValue: 'arn:secret' }, { OutputKey: 'TaskDefinition', OutputValue: 'arn:job-task:1' }] }] };
+      },
       // Newest first, as CloudFormation answers.
       describeStackEvents: async (i) => ({ StackEvents: [
         { LogicalResourceId: i.StackName, ResourceStatus: 'CREATE_FAILED', ResourceStatusReason: 'The following resource(s) failed to create' },
@@ -100,9 +119,14 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     },
     jobSecret: { put: async (i) => { call('putSecret', i); } },
     ecs, env: ENV, tmp,
-    // Waits take a moment, and the clock with them if the test needs time to pass.
+    // A wait takes a moment. If the test needs time to pass, it takes none and the
+    // clock moves on, but not while the patched runner has something to do.
     now: () => (timed ? clock : Date.now()),
-    sleep: (ms) => new Promise((resolve) => { clock += ms; setTimeout(resolve, timed ? 1 : 5); }),
+    sleep: (ms) => new Promise((resolve) => {
+      if (!timed || !fs.existsSync(seen) || (arrives && fs.existsSync(plan.unassigned))) return setTimeout(resolve, 5);
+      clock += ms;
+      return setImmediate(resolve);
+    }),
   });
   const handler = launcher.createHandler({
     secret: { get: async () => ({ app_id: 42, private_key: PEM }) },
@@ -119,10 +143,9 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     },
   });
   const deliver = async (m = {}) => {
-    const r = await handler({ Records: [{ messageId: 'm0', receiptHandle: 'r0', body: JSON.stringify({ ...MSG, ...m }) }] }, { getRemainingTimeInMillis: () => 450e3 });
+    const r = await handler({ Records: [{ messageId: 'm0', receiptHandle: 'r0', body: JSON.stringify({ ...MSG, ...m }) }] }, { getRemainingTimeInMillis: () => (outOfTime && of('runTask').length ? 1e3 : 450e3) });
     return r.batchItemFailures.length;
   };
-  const of = (op) => calls.filter(([o]) => o === op).map(([, i]) => i);
   const template = () => JSON.parse(of('createStack')[0].TemplateBody);
   return {
     deliver, calls, of, logs, sent, objects, saw, template, job, tmp,
@@ -145,7 +168,7 @@ for (const [label, provider] of [['ci-fargate-spot', 'FARGATE_SPOT'], ['ci-farga
       ['runner', true, ENV.RUNNER_IMAGE], ['cache', false, 'redis'],
     ]);
     assert.deepEqual(t.logs, [
-      { repo: 'zeroae/app', job_id: 555, handoff: 'taken over', version: VERSION },
+      { repo: 'zeroae/app', job_id: 555, handoff: 'taken over', task: TASK, version: VERSION },
       { repo: 'zeroae/app', job_id: 555, launched: TASK, runner: NAME, label, vcpus: 4, arch: 'x64' },
     ]);
   });
@@ -273,32 +296,41 @@ test('images from any registry, with or without a tag, and both forms of a port 
   assert.deepEqual(JSON.parse(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value), services.map(({ settings, ...s }) => s));
 });
 
-// Until #79 words them, any of these is one message.
-for (const [what, plan, message = {}] of [
-  ['a setting', { report: { services: [{ ...redis, settings: ['env', 'options'] }] } }],
-  ['container:', { report: { container: true } }],
-  ['a different port', { report: { services: [{ ...redis, ports: ['6380:6379'] }] } }],
-  ['UDP', { report: { services: [{ ...redis, ports: ['53/udp'] }] } }],
-  ['a port out of range', { report: { services: [{ ...redis, ports: ['70000'] }] } }],
-  ['two services on one port', { report: { services: [redis, { ...redis, id: 'other' }] } }],
-  ['a service named as our own container', { report: { services: [{ ...redis, id: 'runner' }] } }],
+// A job that can't run with its services: what it is failed with on GitHub.
+const cant = (why) => `This job can't run with its services on a Fargate capacity: ${why}. Use ci-spot or ci-ondemand instead.`;
+const REFUSED = [
+  ...['env', 'options', 'volumes', 'command', 'entrypoint', 'credentials'].map((setting) => [
+    `${setting}:`, { report: { services: [redis, { ...redis, id: 'db', ports: [], settings: [setting] }] } }, cant(`the service db sets ${setting}`),
+  ]),
+  ['several settings', { report: { services: [{ ...redis, settings: ['env', 'options'] }] } }, cant('the service cache sets env, options')],
+  ['a setting nobody knows yet', { report: { services: [{ ...redis, settings: ['gpus'] }] } }, cant('the service cache sets gpus')],
+  // A newer patched runner may report one in a field of its own.
+  ['a setting reported in a new way', { report: { services: [{ ...redis, health: { cmd: 's3cret' } }] } }, cant('the service cache sets health')],
+  ['a different port', { report: { services: [{ ...redis, ports: ['6380:6379'] }] } }, cant('the service cache sets ports with two different numbers')],
+  ['UDP', { report: { services: [{ ...redis, id: 'dns', ports: ['53:53/udp'] }] } }, cant('the service dns sets ports with UDP')],
+  ['a port out of range', { report: { services: [{ ...redis, ports: ['70000'] }] } }, cant('the service cache sets ports that are not like 6379 or 6379:6379')],
+  ['two services on one port', { report: { services: [redis, { ...redis, id: 'other', ports: ['6379:6379'] }] } }, cant('the services cache and other use the same port')],
+  ['a service named as our own container', { report: { services: [{ ...redis, id: 'runner' }] } }, cant('a service can\'t be named runner')],
   // CloudFormation would resolve it, with the launcher's rights.
-  ['a CloudFormation reference as an image', { report: { services: [{ ...redis, image: '{{resolve:secretsmanager:ci-runner/github-app}}' }] } }],
-  ['services that don\'t evaluate', { report: { error: 'Unrecognized function' } }],
-  ['arm64', { report: { services: [redis] } }, { arch: 'arm64' }],
-  ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }],
-]) {
-  test(`${what}: the job is failed on GitHub, gets no stack and no task, and is not retried`, async () => {
+  ['a CloudFormation reference as an image', { report: { services: [{ ...redis, image: '{{resolve:secretsmanager:ci-runner/github-app}}' }] } }, cant('the image of the service cache is not a valid name')],
+  ['container:', { report: { container: true } }, cant('container: needs Docker')],
+  ['arm64', { report: { services: [redis] } }, cant('ci-services is not supported on arm64 yet'), { arch: 'arm64' }],
+  ['services that don\'t evaluate', { report: { error: 'Unrecognized function' } }, 'GitHub could not evaluate this job\'s services: Unrecognized function'],
+  ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }, /^This job's secret is too large to hand over: \d{5,} bytes, compressed, of at most 65,536\. Use ci-spot or ci-ondemand instead\.$/],
+];
+// Together, since each mostly waits for its patched runner to start.
+test('a job that can\'t run with its services is failed on GitHub, gets no stack and no task, and is not retried', { concurrency: 8 }, (all) => {
+  for (const [what, plan, why, message = {}] of REFUSED) all.test(what, async () => {
     const t = setup({ plan });
     assert.equal(await t.deliver(message), 0);
-    assert.notEqual(t.failed(), '');
+    if (why instanceof RegExp) assert.match(t.failed(), why); else assert.equal(t.failed(), why);
     assert.deepEqual([t.of('createStack'), t.of('runTask'), t.sent], [[], [], []]);
-    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed() }]);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), version: VERSION }]);
     assert.deepEqual(t.runners(), []);
   });
-}
+});
 
-test('a job stack that can\'t be made, or a task that can\'t start, fails the accepted job with the reason', async () => {
+test('a job stack that can\'t be made, or a task that ECS refuses, fails the accepted job with the reason', async () => {
   for (const [given, why] of [
     [{ stack: [new Error('Rate exceeded')] }, /Rate exceeded/],
     [{ stack: ['CREATE_IN_PROGRESS', 'CREATE_FAILED'] }, /too many containers/],
@@ -308,15 +340,102 @@ test('a job stack that can\'t be made, or a task that can\'t start, fails the ac
     assert.equal(await t.deliver(), 0);
     assert.match(t.failed(), why);
     assert.deepEqual(t.sent, []);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), version: VERSION }]);
   }
 });
 
-test('a job cancelled, or given to another runner, before the launch gets no task', async () => {
-  for (const given of [{ plan: { cancelled: true } }, { jobNow: { status: 'completed' } }, { jobNow: { runner_id: 78 } }]) {
+// ECS's words for a task that ends, once it has stopped or is about to.
+const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
+for (const [what, task, why] of [
+  ['can\'t start, for a wrong image name', { desiredStatus: 'STOPPED', lastStatus: 'PENDING', stopCode: 'TaskFailedToStart', stoppedReason: PULL, containers: [{ name: 'cache', reason: PULL }, { name: 'runner' }] },
+    `The job's task ended before its first step: ${PULL}`],
+  ['finds no capacity', { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Capacity is unavailable at this time.' },
+    'The job\'s task ended before its first step: Capacity is unavailable at this time.'],
+  ['stops with its runner', { desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name: 'cache', exitCode: 137, reason: 'OutOfMemoryError: container killed' }, { name: 'runner', exitCode: 22 }] },
+    'The job\'s task ended before its first step: Essential container in task exited; cache: OutOfMemoryError: container killed; the runner exited with code 22'],
+]) {
+  test(`a task that ${what} before the job's first step fails the job straight away with ECS's reason`, async () => {
+    const t = setup({ plan: { report: { services: [redis] } }, watch: Infinity, task });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.failed(), why);
+    assert.deepEqual(t.saw().slice(1), ['release', `failed ${why}`]);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why, task: TASK, version: VERSION }]);
+    assert.deepEqual(t.sent, [], 'GitHub never queues it again');
+  });
+}
+
+test('a task that is still up, or that ECS doesn\'t show, or whose job has started, never fails the job', async () => {
+  for (const [task, watch] of [
+    // A Spot reclaim's 2-minute warning: the runner still runs.
+    [{ desiredStatus: 'STOPPED', lastStatus: 'RUNNING', stopCode: 'SpotInterruption' }, 3],
+    [null, 3],
+    [new Error('Rate exceeded'), 3],
+    // A job as short as the time between two looks.
+    [{ desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited' }, 0],
+  ]) {
+    const t = setup({ plan: { report: { services: [redis] } }, task, watch });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.failed(), '');
+    assert.equal(t.logs[0].handoff, 'taken over');
+  }
+});
+
+test('a job cancelled before the launch gets no task, and the log says so', async () => {
+  for (const given of [
+    // Told to the patched runner, which reports it.
+    { plan: { cancelled: true } },
+    // Ended on GitHub before the patched runner knew.
+    { jobNow: { status: 'completed', conclusion: 'cancelled' } },
+    // While its stack was being made, which then failed.
+    { plan: { cancelled: true }, stack: ['CREATE_FAILED'] },
+  ]) {
     const t = setup(given);
     assert.equal(await t.deliver(), 0);
-    assert.deepEqual(t.of('runTask'), []);
+    assert.deepEqual([t.of('runTask'), t.sent, t.failed()], [[], [], '']);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'cancelled', version: VERSION }]);
   }
+});
+
+test('a job cancelled while it is handed over is not failed, and the log says so', async () => {
+  for (const given of [
+    { plan: { cancelled: 'released' }, watch: Infinity },
+    // Told to the task's runner, which ends without a step of the job's own.
+    { jobLater: { status: 'completed', conclusion: 'cancelled', steps: [{ name: 'Set up job', started_at: '2026-12-24T12:00:50Z' }] } },
+    // The launcher sees the task end first.
+    { jobLater: { status: 'completed', conclusion: 'cancelled' }, task: { lastStatus: 'STOPPED', desiredStatus: 'STOPPED', stoppedReason: 'Essential container in task exited' } },
+  ]) {
+    const t = setup(given);
+    assert.equal(await t.deliver(), 0);
+    assert.deepEqual([t.failed(), t.sent], ['', []]);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'cancelled', task: TASK, version: VERSION }]);
+  }
+});
+
+test('a job given to another runner before the launch gets no task, and is left to that runner', async () => {
+  const t = setup({ jobNow: { runner_id: 78 } });
+  assert.equal(await t.deliver(), 0);
+  assert.deepEqual([t.of('runTask'), t.sent, t.failed()], [[], [], '']);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'GitHub gave the job to another runner', version: VERSION }]);
+});
+
+test('a patched runner that dies after the job is accepted loses it before the launch, and not after it', async () => {
+  const before = setup({ plan: { crashes: true } });
+  assert.equal(await before.deliver(), 0);
+  assert.deepEqual([before.of('runTask'), before.sent], [[], []]);
+  assert.deepEqual(before.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner stopped while it held the job: Out of memory.', version: VERSION }]);
+  // The assignment lasts for minutes more: the task can still take over.
+  const after = setup({ plan: { crashes: 'released' }, watch: 20 });
+  assert.equal(await after.deliver(), 0);
+  assert.ok(after.saw().includes('crashed'));
+  assert.equal(after.logs[0].handoff, 'taken over');
+});
+
+test('a job whose first step the launcher has no time left to see is left to its task', async () => {
+  const t = setup({ plan: { report: { services: [redis] } }, watch: Infinity, outOfTime: true });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.failed(), '');
+  assert.deepEqual(t.logs.map((l) => [l.handoff, l.why, l.launched]), [['not seen', 'no step had started when the launcher\'s time ran out', undefined], [undefined, undefined, TASK]]);
+  assert.equal(t.sent.length, 1);
 });
 
 test('a failure before the job is accepted is handled as an ordinary one: unregistered, and the message retried', async () => {

@@ -20,11 +20,10 @@ async function startEmulator() {
   const proc = spawn('aws-emulator', ['-p', '0', '-a', 'off', '-t', 'off', '--idle-timeout', '300'], { stdio: ['ignore', 'pipe', 'inherit'] });
   let endpoint;
   let ca;
-  let caFile;
   // The startup line names the endpoint and its CA.
   for await (const line of readline.createInterface({ input: proc.stdout })) {
     const m = line.startsWith('{') && JSON.parse(line).fields;
-    if (m && m.endpoint_url) { endpoint = m.endpoint_url; caFile = m.ca_file; ca = fs.readFileSync(caFile); break; }
+    if (m && m.endpoint_url) { endpoint = m.endpoint_url; ca = fs.readFileSync(m.ca_file); break; }
   }
   proc.stdout.resume();
 
@@ -64,16 +63,32 @@ async function startEmulator() {
     return r.text;
   }
 
+  // CloudFormation speaks the query protocol too. Its answer, as far as the
+  // launcher reads one: the stacks with their status and outputs.
+  async function cloudformation(op, input) {
+    const params = { Action: op, Version: '2010-05-15' };
+    const flatten = (value, name) => {
+      if (Array.isArray(value)) value.forEach((v, i) => flatten(v, `${name}.member.${i + 1}`));
+      else if (value !== null && typeof value === 'object') for (const [k, v] of Object.entries(value)) flatten(v, name ? `${name}.${k}` : k);
+      else params[name] = value;
+    };
+    flatten(input, '');
+    const r = await call(new URLSearchParams(params).toString(), {
+      'content-type': 'application/x-www-form-urlencoded', authorization: auth('cloudformation'),
+    });
+    if (r.status >= 300) throw new Error(r.text);
+    const outputs = [...r.text.matchAll(/<OutputKey>([^<]*)<\/OutputKey>\s*<OutputValue>([^<]*)<\/OutputValue>/g)];
+    const status = r.text.match(/<StackStatus>([^<]*)</);
+    return status ? { Stacks: [{ StackStatus: status[1], Outputs: outputs.map(([, OutputKey, OutputValue]) => ({ OutputKey, OutputValue })) }] } : {};
+  }
+
   return {
     ecs: json('ecs', 'AmazonEC2ContainerServiceV20141113', '1.1'),
     events: json('events', 'AWSEvents', '1.1'),
     sqs: json('sqs', 'AmazonSQS', '1.0'),
+    secretsmanager: json('secretsmanager', 'secretsmanager', '1.1'),
     ec2,
-    // What the AWS CLI needs in its environment to talk to the emulator.
-    cliEnv: {
-      AWS_ENDPOINT_URL: endpoint, AWS_CA_BUNDLE: caFile, AWS_REGION: 'us-east-1',
-      AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test',
-    },
+    cloudformation,
     stop: () => proc.kill('SIGTERM'),
   };
 }

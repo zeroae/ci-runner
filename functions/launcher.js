@@ -200,12 +200,13 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, launchServiceJob, now, en
     return arn;
   }
 
-  // One Fargate task holding the job and its services (./services.js).
+  // One Fargate task holding the job and its services (./services.js), or
+  // nothing for a job that ended on GitHub before its task took it over.
   async function launchServiceTask(m, name, runnerId, jitConfig, { readJob, remaining }) {
-    const r = await launchServiceJob({ name, runnerId, jitConfig, arch: shapeOf(m).arch, request: taskRequest(m, name, runnerId), readJob, remaining });
-    if (!r.task) throw Object.assign(new Error(r.failure), { accepted: r.accepted, unassigned: r.unassigned });
-    log(JSON.stringify({ repo: m.repo, job_id: m.job_id, handoff: r.handoff, version: r.version }));
-    return r.task;
+    const { failure, unassigned, ...outcome } = await launchServiceJob({ name, runnerId, jitConfig, arch: shapeOf(m).arch, request: taskRequest(m, name, runnerId), readJob, remaining });
+    if (failure) throw Object.assign(new Error(failure), { unassigned });
+    log(JSON.stringify({ repo: m.repo, job_id: m.job_id, ...outcome }));
+    return ['failed', 'cancelled'].includes(outcome.handoff) ? undefined : outcome.task;
   }
 
   // The cluster's tasks, one record each, as instancesLive. A task holds its
@@ -368,11 +369,10 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, launchServiceJob, now, en
       // On EC2 a job's services run in Docker, so the service label changes nothing.
       const launch = !PROVIDER[m.label] ? launchInstance : m.services === true ? launchServiceTask : launchTask;
       const machine = await launch(m, name, r.runner.id, r.encoded_jit_config, { readJob: read, remaining });
+      // GitHub never queues an accepted job again, so there is nothing to check.
+      if (!machine) return;
       log(JSON.stringify({ ...job, launched: machine, runner: name, label: m.label, ...shapeOf(m), ...(swapped.length && { swapped }) }));
     } catch (e) {
-      // A service job that was accepted never queues again: it has been failed
-      // on GitHub with this reason, and a retry could not serve it.
-      if (e.accepted) return log(JSON.stringify({ ...job, handoff: 'failed', why: e.message }));
       // Unregister now rather than leave it to the sweeper; the retry mints anew.
       await gh('DELETE', `/orgs/${org}/actions/runners/${r.runner.id}`, token).catch(() => {});
       if (!e.unassigned) throw e;

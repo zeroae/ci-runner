@@ -375,10 +375,33 @@ of:
 | `"dropped": "job not found"` with no `never_readable_s` | GitHub answered 404 for a job read before (it had a launch, or was deferred or served before): the job is gone, such as a deleted run |
 | `"dropped": "queued too long"`, `"queued_h"` | GitHub still had the job queued 25 hours after the launcher first had it, past GitHub's own 24-hour limit; the launcher gave up. Cancel and re-run it |
 | `"dropped": "malformed message"` | a message it can't read, consumed |
-| `"handoff": "taken over"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows. Any other `handoff` with a `version` says why the launcher stopped watching before it saw a step start |
-| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also on the job in GitHub if it was still ours to fail (a cancelled one isn't). Its message is consumed: re-run the job |
+| `"handoff": "taken over"`, `"task"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows |
+| `"handoff": "cancelled"` | a service job was cancelled before its task took it over; with a `task` if one was started |
+| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub if it was still ours to fail. Its message is consumed: re-run the job |
+| `"handoff": "not seen"`, `"why"` | the launcher ran out of time before the job's first step. Its task may still have run it: look at the job on GitHub |
 | `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group. It is tried again at the next check, 5 minutes on |
 | `"error": "..."` | the attempt failed; the message comes back in 120 s, and after 5 failures it goes to the dead-letter queue. `no instance launched: <code>: <message>` carries EC2 Fleet's errors |
+
+To count how the handoffs of service jobs ended, and list the ones that were lost
+(`--start-time` takes up to 30 days back, as long as the log is kept):
+
+```bash
+insights() {
+  id=$($AWS logs start-query --log-group-name /aws/lambda/ci-runner-launcher \
+    --start-time "$(date -d '-30 days' +%s)" --end-time "$(date +%s)" \
+    --query-string "$1" --query queryId --output text)
+  sleep 5
+  $AWS logs get-query-results --query-id "$id" --output json \
+    | jq '{status, results: [.results[] | map(select(.field != "@ptr") | {(.field): .value}) | add]}'
+}
+insights 'filter ispresent(handoff) | stats count(*) as jobs by handoff'
+insights 'filter handoff in ["failed", "not seen"] | fields @timestamp, repo, job_id, why, task | sort @timestamp desc'
+```
+
+If `status` is `Running`, the counts are partial: ask again. A job refused for a
+setting that isn't supported is `failed` too, and its `why` starts with `This job
+can't run with its services`. If the launcher itself crashed, there is no line,
+and GitHub fails the job about 10 minutes later.
 
 To count what is waiting, and what has failed for good:
 

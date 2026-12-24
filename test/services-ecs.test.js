@@ -6,7 +6,6 @@
 // registers the template's there.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -24,15 +23,6 @@ before(async () => {
 });
 after(() => { if (aws) aws.stop(); });
 
-// CloudFormation speaks the query protocol, so the AWS CLI asks it.
-function cli(service, op, input) {
-  const env = { ...process.env, ...aws.cliEnv };
-  delete env.AWS_PROFILE;
-  const r = spawnSync('aws', [service, op, '--cli-input-json', JSON.stringify(input), '--output', 'json'], { env, encoding: 'utf8' });
-  if (r.status) throw new Error(r.stderr);
-  return r.stdout.trim() ? JSON.parse(r.stdout) : {};
-}
-
 // A task definition as the template writes it, as ECS's own API takes it.
 const asEcs = (x) => {
   if (Array.isArray(x)) return x.map(asEcs);
@@ -41,8 +31,13 @@ const asEcs = (x) => {
   return Object.fromEntries(Object.entries(x).map(([k, v]) => [/^[A-Z]/.test(k) ? k[0].toLowerCase() + k.slice(1) : k, asEcs(v)]));
 };
 
-test('AWS accepts a job stack and starts its task, with the services beside the runner', { skip }, async () => {
+const tags = { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': 'ci-runner-20261224120000-555', 'ci-runner:job-id': '555', 'ci-runner:job-name': 'build _x64_ a_' };
+
+// Launches one job of two services; `steps` are its steps on GitHub, and
+// `running` is called with the task once it is started.
+async function launchJob(jobId, steps, running = async () => {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
+  const seen = path.join(tmp, 'seen');
   const services = [
     { id: 'cache', image: 'redis:7-alpine', ports: ['6379:6379'], settings: [] },
     { id: '_web-1', image: 'public.ecr.aws/nginx/nginx', ports: ['80'], settings: [] },
@@ -55,18 +50,21 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
       // Condition for one of the template's, so it gets one of that name.
       createStack: async (i) => {
         template = JSON.parse(i.TemplateBody);
-        return cli('cloudformation', 'create-stack', { ...i, TemplateBody: JSON.stringify({ ...template, Conditions: { START: { 'Fn::Equals': ['a', 'a'] } } }) });
+        return aws.cloudformation('CreateStack', { ...i, TemplateBody: JSON.stringify({ ...template, Conditions: { START: { 'Fn::Equals': ['a', 'a'] } } }) });
       },
-      describeStacks: async (i) => cli('cloudformation', 'describe-stacks', i),
-      describeStackEvents: async (i) => cli('cloudformation', 'describe-stack-events', i),
+      describeStacks: (i) => aws.cloudformation('DescribeStacks', i),
     },
-    jobSecret: { put: async (i) => cli('secretsmanager', 'put-secret-value', i) },
+    // The SDK adds the token itself.
+    jobSecret: { put: (i) => aws.secretsmanager('PutSecretValue', { ClientRequestToken: '0123456789abcdef0123456789abcdef', ...i }) },
     ecs: {
       runTask: async (i) => {
         const { taskDefinition } = await aws.ecs('RegisterTaskDefinition', asEcs(template.Resources.TaskDefinition.Properties));
-        assert.match(i.taskDefinition, /:task-definition\/ci-runner-job-20261224120000-555:1$/, 'the stack\'s output');
-        return aws.ecs('RunTask', { ...i, taskDefinition: taskDefinition.taskDefinitionArn });
+        assert.ok(i.taskDefinition.endsWith(`:task-definition/ci-runner-job-20261224120000-${jobId}:1`), 'the stack\'s output');
+        const r = await aws.ecs('RunTask', { ...i, taskDefinition: taskDefinition.taskDefinitionArn });
+        await running(r.tasks[0].taskArn);
+        return r;
       },
+      describeTasks: (i) => aws.ecs('DescribeTasks', i),
     },
     env: {
       STACK_NAME: 'ci-runner', RUNNER_IMAGE: '000000000000.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest',
@@ -74,11 +72,10 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
     },
     now: Date.now, sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, Math.min(ms, 100)); }), tmp,
   });
-  const tags = { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': 'ci-runner-20261224120000-555', 'ci-runner:job-id': '555', 'ci-runner:job-name': 'build _x64_ a_' };
   const r = await launch({
-    name: 'ci-runner-20261224120000-555', runnerId: 77, arch: 'x64', remaining: () => 450e3,
-    jitConfig: jitConfig({ report: { services }, seen: path.join(tmp, 'seen') }),
-    readJob: async () => ({ status: 'in_progress', runner_id: 77, steps: [{ started_at: '2026-12-24T12:00:50Z' }] }),
+    name: `ci-runner-20261224120000-${jobId}`, runnerId: 77, arch: 'x64', remaining: () => 450e3,
+    jitConfig: jitConfig({ report: { services }, seen }),
+    readJob: async () => ({ status: 'in_progress', runner_id: 77, steps }),
     request: {
       cluster: 'ci-runner', count: 1, capacityProviderStrategy: [{ capacityProvider: 'FARGATE_SPOT', weight: 1 }],
       networkConfiguration: { awsvpcConfiguration: { subnets: net.subnets, securityGroups: [net.sg], assignPublicIp: 'ENABLED' } },
@@ -86,7 +83,12 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
       tags: Object.entries(tags).map(([key, value]) => ({ key, value })),
     },
   });
-  assert.ok(r.task, r.failure);
+  return { r, saw: fs.readFileSync(seen, 'utf8') };
+}
+
+test('AWS accepts a job stack and starts its task, with the services beside the runner', { skip }, async () => {
+  const { r } = await launchJob(555, [{ started_at: '2026-12-24T12:00:50Z' }]);
+  assert.equal(r.handoff, 'taken over', r.why || r.failure);
   const [task] = (await aws.ecs('DescribeTasks', { cluster: 'ci-runner', tasks: [r.task], include: ['TAGS'] })).tasks;
   assert.deepEqual(task.containers.map((c) => c.name).sort(), ['_web-1', 'cache', 'runner']);
   assert.deepEqual(Object.fromEntries(task.tags.map((t) => [t.key, t.value])), tags);
@@ -94,6 +96,12 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
   assert.equal(taskDefinition.family, 'ci-runner-job-20261224120000-555');
   assert.equal(taskDefinition.taskRoleArn, undefined);
   assert.equal(taskDefinition.ephemeralStorage.sizeInGiB, 50);
-  const { SecretString } = cli('secretsmanager', 'get-secret-value', { SecretId: 'ci-runner-job-20261224120000-555' });
+  const { SecretString } = await aws.secretsmanager('GetSecretValue', { SecretId: 'ci-runner-job-20261224120000-555' });
   assert.match(SecretString, /^H4sI/);
+});
+
+test('a task that ECS ends before the job\'s first step fails the job with ECS\'s reason', { skip }, async () => {
+  const { r, saw } = await launchJob(556, [], (task) => aws.ecs('StopTask', { cluster: 'ci-runner', task, reason: 'no such image' }));
+  assert.deepEqual([r.handoff, r.why], ['failed', 'The job\'s task ended before its first step: no such image']);
+  assert.match(saw, /failed The job's task ended before its first step: no such image/);
 });
