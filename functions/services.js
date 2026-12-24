@@ -243,7 +243,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         await closed;
       },
       async close() {
-        if (!exited && has('ready')) {
+        if (has('ready')) {
           // The runner looks for `done` first, and would not report a failure.
           if (!has('failed')) tell('done');
           await until(() => exited, EXIT_MS);

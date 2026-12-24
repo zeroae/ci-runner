@@ -535,12 +535,17 @@ test('a job that arrives just as the wait for it ends is still held and launched
 });
 
 test('a job given to the runner that the runner didn\'t hold in time is logged as failed, and never as unassigned', async () => {
-  // GitHub shows it while the runner still runs, or only once it is stopped.
-  for (const shown of [1, 5]) {
-    const t = setup({ arrives: { shown }, timed: true });
+  for (const arrives of [
+    // GitHub shows it while the runner still runs, or only once it is stopped,
+    // with the first look or a moment late.
+    { shown: 1 }, { shown: 5 }, { shown: 6 },
+    // It would reach a runner that still ran by then.
+    { on: 5, shown: 5 },
+  ]) {
+    const t = setup({ arrives, timed: true });
     assert.equal(await t.deliver(), 0);
     assert.deepEqual([t.of('createStack'), t.sent], [[], []]);
-    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner did not take the job GitHub gave it', unreported: true, version: VERSION }]);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner did not take the job GitHub gave it', unreported: true, version: VERSION }], JSON.stringify(arrives));
   }
 });
 
