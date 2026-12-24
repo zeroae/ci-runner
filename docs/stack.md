@@ -661,6 +661,11 @@ process's environment, and `start.py` drops it, so a step finds it in no process
 That is why the wrapper doesn't stay around, and why the task has no init process,
 as an ordinary one has: either would keep the secret where a step can read it.
 
+Measured live on 2026-12-24, on `ci-fargate-spot` with 2 vCPUs: 48 to 77 s from
+queued to the first step in 4 service jobs, against 24 to 30 s in 3 ordinary ones.
+In those service jobs a step found neither the secret nor the signed link in any
+process's environment or command line.
+
 **Permissions.** The launcher may read the runner bucket; create and read stacks
 named `${stack}-job-*`; have CloudFormation, and only it (`aws:CalledViaLast`),
 create the secret and register the task definition of that name; write that secret,
