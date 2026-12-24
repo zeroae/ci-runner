@@ -27,9 +27,9 @@ const ACCEPT_MS = 180e3;
 // How long the patched runner may take to report a failed job, and to exit.
 const REPORT_MS = 30e3;
 const EXIT_MS = 5e3;
-// The launcher's time left below which no task is started, and below which it
-// stops watching for the takeover.
-const LAUNCH_MARGIN_MS = 30e3;
+// The launcher's time left below which no task is started, so that it can still
+// report the job failed, and below which it stops watching for the takeover.
+const LAUNCH_MARGIN_MS = 60e3;
 const WATCH_MARGIN_MS = 20e3;
 // The signed link to the task's archive is used as soon as the task starts,
 // after ECS has pulled the services' images.
@@ -172,9 +172,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     const holds = () => !exited && !has('stopped');
     return {
       holds,
-      // The job is accepted and renewed; false when GitHub gave it none.
-      async accepted() {
-        await until(() => has('ready') || !holds(), ACCEPT_MS);
+      // The job is accepted and renewed; false when GitHub gave it none by then.
+      async accepted(ms) {
+        await until(() => has('ready') || !holds(), ms);
         if (has('ready')) return true;
         if (holds()) return false;
         throw new Error(`the patched runner stopped before it held the job: ${output.trim().split('\n').slice(-3).join(' | ')}`);
@@ -193,9 +193,12 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         tell('failed', message);
         await until(() => !holds(), REPORT_MS);
       },
+      // One that holds no job is stopped at once, before GitHub gives it one.
       async close() {
-        tell('done');
-        await until(() => exited, EXIT_MS);
+        if (has('ready')) {
+          tell('done');
+          await until(() => exited, EXIT_MS);
+        }
         if (!exited) child.kill('SIGKILL');
         await closed;
         fs.rmSync(root, { recursive: true, force: true });
@@ -207,7 +210,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // as it is: only the sweeper deletes job stacks.
   async function createJobStack(name, template, tags, remaining) {
     await cloudformation.createStack({
-      StackName: name, TemplateBody: JSON.stringify(template), OnFailure: 'DO_NOTHING',
+      // With the token, a call sent twice makes one stack and no error.
+      StackName: name, ClientRequestToken: name, TemplateBody: JSON.stringify(template), OnFailure: 'DO_NOTHING',
       Tags: tags.filter((t) => STACK_TAGS.includes(t.key)).map((t) => ({ Key: t.key, Value: t.value })),
     });
     for (;;) {
@@ -233,9 +237,11 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     }
   }
 
-  // Watches the job until its first step starts in the task: the task's runner
-  // renews the job before it starts a worker, so until then this one must.
+  // Lets the task's runner connect, and watches the job until its first step
+  // starts there: that runner renews the job before it starts a worker, so until
+  // then this one must.
   async function takeover(held, readJob, runnerId, remaining) {
+    held.release();
     while (held.holds() && remaining() > WATCH_MARGIN_MS) {
       const job = await readJob().catch(() => null);
       if (job && job.runner_id === runnerId && (job.steps || []).some((s) => s.started_at)) return 'taken over';
@@ -258,7 +264,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     try {
       const { version, dir } = await patchedRunner();
       held = start(dir, jitConfig);
-      accepted = await held.accepted();
+      const ours = (job) => Boolean(job && job.status === 'in_progress' && job.runner_id === runnerId);
+      // A job that arrives just as the wait ends is seen on GitHub, and waited for.
+      accepted = (await held.accepted(ACCEPT_MS)) || (ours(await readJob()) && (await held.accepted(REPORT_MS)));
       if (!accepted) return { failure: `GitHub gave the runner no job in ${ACCEPT_MS / 1000} s`, accepted, unassigned: true };
 
       const report = held.services();
@@ -273,19 +281,18 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       await jobSecret.put({ SecretId: stack.Secret, SecretString: secret });
 
       // A job cancelled or lost meanwhile gets no task.
-      const job = await readAgain(readJob);
-      if (!held.holds() || !job || job.status !== 'in_progress' || job.runner_id !== runnerId) throw new Error('the job is no longer this runner\'s');
+      if (!ours(await readAgain(readJob)) || !held.holds()) throw new Error('the job is no longer this runner\'s');
+      if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
       const r = await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName });
       const task = r.tasks && r.tasks[0] && r.tasks[0].taskArn;
       if (!task) throw new Error(`no task launched: ${(r.failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`).join('; ') || 'no failure given'}`);
-      held.release();
-      return { task, version, handoff: await takeover(held, readJob, runnerId, remaining) };
+      // From here on nothing may turn a launched task into a failure.
+      return { task, version, handoff: await takeover(held, readJob, runnerId, remaining).catch((e) => `not seen: ${e.message}`) };
     } catch (e) {
       const failure = String(e.message || e);
       if (accepted) await held.fail(failure);
       return { failure, accepted };
     } finally {
-      // Nothing here may turn a launched task into a failure.
       if (held) await held.close().catch(() => {});
     }
   };

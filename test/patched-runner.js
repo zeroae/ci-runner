@@ -5,7 +5,7 @@
 //   report      what `services` says, over a job that declares none
 //   job         the assignment's text
 //   dies        exits before it holds the job
-//   unassigned  is given no job
+//   unassigned  is given no job, or only once the file it names exists
 //   cancelled   loses the job as soon as it holds it
 // Not a test file itself (`make test` runs *.test.js).
 const { execFileSync } = require('node:child_process');
@@ -25,13 +25,15 @@ const saw = (line) => fs.appendFileSync(plan.seen, line + '\\n');
 saw('started ' + JSON.stringify({ argv: process.argv.slice(2, 4), env: process.env, cwd: process.cwd(), root, mode: fs.statSync(root).mode & 0o777 }));
 if (plan.dies) { console.log('Runner version 2.339.1 is deprecated.'); process.exit(1); }
 for (const f of ['.runner', '.credentials', '.credentials_rsaparams']) fs.writeFileSync(path.join(root, f), 'content of ' + f);
-if (!plan.unassigned) {
+function hold() {
   fs.writeFileSync(file('services'), JSON.stringify({ container: false, services: [], error: null, ...plan.report }));
   fs.writeFileSync(file('job'), plan.job || '{"token":"job-token"}');
   fs.writeFileSync(file('ready'), '');
 }
+if (!plan.unassigned) hold();
 let released = false;
 setInterval(() => {
+  if (typeof plan.unassigned === 'string' && !fs.existsSync(file('ready')) && fs.existsSync(plan.unassigned)) hold();
   if (!released && fs.existsSync(file('release'))) { released = true; saw('release'); }
   if (plan.cancelled) { fs.writeFileSync(file('stopped'), ''); process.exit(0); }
   if (fs.existsSync(file('failed'))) { saw('failed ' + fs.readFileSync(file('failed'), 'utf8')); fs.writeFileSync(file('stopped'), ''); process.exit(0); }

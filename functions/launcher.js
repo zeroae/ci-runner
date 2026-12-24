@@ -375,10 +375,12 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, launchServiceJob, now, en
       if (e.accepted) return log(JSON.stringify({ ...job, handoff: 'failed', why: e.message }));
       // Unregister now rather than leave it to the sweeper; the retry mints anew.
       await gh('DELETE', `/orgs/${org}/actions/runners/${r.runner.id}`, token).catch(() => {});
-      // A service job GitHub held back (a concurrency group) is as one whose
-      // runner idled out: it is launched again after the gap, not retried.
       if (!e.unassigned) throw e;
+      // A service job GitHub held back (a concurrency group) is tried again at
+      // the next check. It had no machine, so no launch is counted, and none of
+      // the message's retries is spent.
       log(JSON.stringify({ ...job, unassigned: e.message }));
+      return sqs.sendMessage(checkLater(onward));
     }
     // After the launch, so a failed send here never removes a live runner: the
     // retry then finds it served and sends the check.

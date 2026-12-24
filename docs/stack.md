@@ -608,8 +608,8 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   for any job. With `accepted: true` the module has already failed the job on
   GitHub with that reason, and the launcher only logs it. `unassigned` marks a
   job GitHub gave to no runner in 180 s, one held behind a concurrency group: the
-  launcher treats it as a runner that idled out, and launches again after the
-  relaunch gap.
+  launcher unregisters the runner and tries again at the next check, 5 minutes
+  on, without spending one of the message's 5 receives.
 
 What it does, in order:
 
@@ -632,6 +632,8 @@ What it does, in order:
 7. Tells the patched runner to release its session, and reads the job every 3 s
    until a step has started on this runner. Until then the patched runner keeps
    renewing the job. It gives up watching 20 s before the launcher's time ends.
+   It doesn't look at the task: one that can't start (a wrong image name) is seen
+   only as a step that never starts.
 
 **The job stack** is `${stack}-job-<stamp>-<job id>`: the runner's name with
 `-job` after the main stack's. Its secret and its task definition's family have

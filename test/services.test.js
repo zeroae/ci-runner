@@ -38,9 +38,10 @@ const MSG = {
 
 // `plan` is what the patched runner does, `watch` how many reads after the
 // launch show no started step, `stack` the states the job stack goes through.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], jobNow, run, jitFails, timed } = {}) {
+function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], jobNow, run, jitFails, timed, arrives } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
+  if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
   const saw = () => (fs.existsSync(seen) ? fs.readFileSync(seen, 'utf8').trim().split('\n') : []);
   const calls = [];
   const logs = [];
@@ -61,6 +62,10 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       return res(201, { runner: { id: 77 }, encoded_jit_config: jitConfig({ ...plan, seen }) });
     }
     if (key === 'GET /repos/zeroae/app/actions/jobs/555') {
+      if (arrives && fs.existsSync(seen)) {
+        Object.assign(job, { status: 'in_progress', runner_id: 77 });
+        fs.writeFileSync(plan.unassigned, '');
+      }
       if (calls.some(([op]) => op === 'runTask') && watch-- <= 0 && !job.steps.length) {
         fs.appendFileSync(seen, 'first step\n');
         job.steps.push({ name: 'Set up job', started_at: '2026-12-24T12:00:50Z' });
@@ -97,7 +102,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     ecs, env: ENV, tmp,
     // Waits take a moment, and the clock with them if the test needs time to pass.
     now: () => (timed ? clock : Date.now()),
-    sleep: (ms) => new Promise((resolve) => { clock += ms; setTimeout(resolve, 5); }),
+    sleep: (ms) => new Promise((resolve) => { clock += ms; setTimeout(resolve, timed ? 1 : 5); }),
   });
   const handler = launcher.createHandler({
     secret: { get: async () => ({ app_id: 42, private_key: PEM }) },
@@ -328,13 +333,20 @@ test('a failure before the job is accepted is handled as an ordinary one: unregi
   assert.equal(await unpublished.deliver(), 0);
 });
 
-test('a job GitHub holds back from its runner is launched again after the gap, and never reaches the dead-letter queue', async () => {
+test('a job GitHub holds back from its runner is tried again at the next check, and never reaches the dead-letter queue', async () => {
   const t = setup({ plan: { unassigned: true }, timed: true });
   assert.equal(await t.deliver(), 0);
   assert.equal(t.of('DELETE /orgs/zeroae/actions/runners/77').length, 1);
   assert.deepEqual(t.of('createStack'), []);
-  assert.deepEqual([t.sent[0].launches, t.sent[0].launched_at, t.sent[0].delay, t.sent[0].services], [1, T0, 300, true]);
+  assert.deepEqual(t.sent, [{ ...MSG, first_seen: T0, read: true, delay: 300 }]);
   assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, unassigned: 'GitHub gave the runner no job in 180 s' }]);
+});
+
+test('a job that arrives just as the wait for it ends is still held and launched', async () => {
+  const t = setup({ plan: { report: { services: [redis] } }, arrives: true, timed: true });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.of('runTask').length, 1);
+  assert.equal(t.logs[0].handoff, 'taken over');
 });
 
 test('a failed message comes back after 2 minutes, an ordinary job\'s too, however long the queue would hide it', async () => {
