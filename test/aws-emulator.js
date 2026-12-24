@@ -64,16 +64,28 @@ async function startEmulator() {
     return r.text;
   }
 
+  // What the AWS CLI needs in its environment to talk to the emulator.
+  const cliEnv = {
+    AWS_ENDPOINT_URL: endpoint, AWS_CA_BUNDLE: caFile, AWS_REGION: 'us-east-1',
+    AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test',
+  };
+
+  // CloudFormation speaks the query protocol, so the AWS CLI asks it.
+  function cloudformation(op, input = {}) {
+    const env = { ...process.env, ...cliEnv };
+    delete env.AWS_PROFILE;
+    const r = spawnSync('aws', ['cloudformation', op, '--cli-input-json', JSON.stringify(input), '--output', 'json'], { env, encoding: 'utf8' });
+    if (r.status) throw new Error(r.stderr);
+    return r.stdout.trim() ? JSON.parse(r.stdout) : {};
+  }
+
   return {
     ecs: json('ecs', 'AmazonEC2ContainerServiceV20141113', '1.1'),
     events: json('events', 'AWSEvents', '1.1'),
     sqs: json('sqs', 'AmazonSQS', '1.0'),
     ec2,
-    // What the AWS CLI needs in its environment to talk to the emulator.
-    cliEnv: {
-      AWS_ENDPOINT_URL: endpoint, AWS_CA_BUNDLE: caFile, AWS_REGION: 'us-east-1',
-      AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test',
-    },
+    cloudformation,
+    cliEnv,
     stop: () => proc.kill('SIGTERM'),
   };
 }

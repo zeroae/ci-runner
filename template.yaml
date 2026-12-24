@@ -462,7 +462,7 @@ Resources:
       BatchSize: 1
       FunctionResponseTypes: [ReportBatchItemFailures]
 
-  # --- sweeper: terminates strays, removes orphan registrations -------------
+  # --- sweeper: ends strays, removes orphan registrations and job stacks ----
   SweeperLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -513,12 +513,39 @@ Resources:
               - Effect: Allow
                 Action: [ecs:DescribeTasks, ecs:StopTask]
                 Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"
+              # The stacks of finished service jobs (docs/stack.md), which the
+              # launcher names ${AWS::StackName}-job-*, as it does what is in
+              # them. DescribeStacks with no name lists every stack, which takes
+              # both of these, and AWS can't scope that.
+              - Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:ListStacks]
+                Resource: "*"
+              - Effect: Allow
+                Action: cloudformation:DeleteStack
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*"
+              # CloudFormation deletes what is in a stack with this role's
+              # rights, and only it may use these.
+              - Effect: Allow
+                Action: [secretsmanager:DeleteSecret, secretsmanager:DescribeSecret]
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*"
+                Condition:
+                  StringEquals:
+                    aws:CalledViaLast: cloudformation.amazonaws.com
+              # AWS can't scope these two to a task definition: they take no
+              # resource. The condition leaves only the deletion of a stack, and
+              # this role may delete only job stacks.
+              - Effect: Allow
+                Action: [ecs:DeregisterTaskDefinition, ecs:DescribeTaskDefinition]
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:CalledViaLast: cloudformation.amazonaws.com
 
   SweeperFunction:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-sweeper"
-      Description: Terminates CI runner instances and stops tasks over 2 hours old; removes offline runner registrations with neither.
+      Description: Terminates CI runner instances and stops tasks over 2 hours old; removes offline runner registrations with neither, and the stacks of finished service jobs.
       Runtime: nodejs22.x
       Handler: index.handler
       Role: !GetAtt SweeperRole.Arn
