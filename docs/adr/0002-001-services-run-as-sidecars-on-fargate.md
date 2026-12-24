@@ -8,7 +8,7 @@ Each such job gets its own CloudFormation stack, holding its task definition and
 
 ## Considered Options
 
-- **No services on Fargate** ([0001](0001-fargate-capacities-have-no-docker.md)): what we do today. It makes a job that needs only a database wait for an EC2 machine. This ADR replaces 0001, which is deleted with the change that builds this.
+- **No services on Fargate**: what we did before (ADR 0001, which this one replaced). It made a job that needs only a database wait for an EC2 machine.
 - **Services in a second Fargate task**: they would have their own IP address and could not share a volume with the job.
 - **A rootless Docker daemon, or a remote builder**: a moving part in every job, for Docker features these jobs don't use.
 - **Creating each job's task definition and secret directly**: it would save most of the 10 s a stack takes to create, but the launcher would have to undo a half-finished launch itself.

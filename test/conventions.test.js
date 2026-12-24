@@ -52,7 +52,8 @@ test('no runner has a role a job can reach (CODING_STANDARDS.md, IAM)', () => {
 });
 
 // Read but deliberately not set by the template: a test or hand-run override.
-const OPTIONAL_ENV = new Set(['IDLE_SECONDS']);
+// PATH is Lambda's own.
+const OPTIONAL_ENV = new Set(['IDLE_SECONDS', 'PATH']);
 
 test('every env var a function reads is set on that function in the template', () => {
   const fns = resources.filter((r) => r.type === 'AWS::Lambda::Function');

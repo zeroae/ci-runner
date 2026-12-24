@@ -10,6 +10,8 @@ const crypto = require('node:crypto');
 const CAPACITY = ['ci-spot', 'ci-ondemand', 'ci-fargate-spot', 'ci-fargate'];
 const SIZE = { 'ci-cpu-2': 2, 'ci-cpu-4': 4, 'ci-cpu-8': 8, 'ci-cpu-16': 16 };
 const ARCH = ['x64', 'arm64'];
+// The service label: the job declares services. It matters on Fargate alone.
+const SERVICES = 'ci-services';
 
 function reply(statusCode, text) {
   return { statusCode, headers: { 'content-type': 'text/plain; charset=utf-8' }, body: text + '\n' };
@@ -29,9 +31,9 @@ function signatureOk(key, raw, sig) {
 }
 
 // The label contract: `self-hosted`, exactly one capacity label, exactly one
-// size label, exactly one architecture label, and optionally `linux`. None has
-// a default. The job label, checked by jobLabelFault after, is no part of the
-// shape.
+// size label, exactly one architecture label, and optionally `linux` and one
+// service label. None has a default. The job label, checked by jobLabelFault
+// after, is no part of the shape.
 // Returns the job's shape, or null outside it.
 function shapeOf(labels) {
   const ls = (labels || []).filter((l) => !isJobLabel(l)).map((l) => String(l).toLowerCase());
@@ -40,9 +42,11 @@ function shapeOf(labels) {
   const sizes = of(Object.keys(SIZE));
   const archs = of(ARCH);
   if (!ls.includes('self-hosted') || capacities.length !== 1 || sizes.length !== 1 || archs.length !== 1) return null;
-  const known = ['self-hosted', 'linux', ...CAPACITY, ...Object.keys(SIZE), ...ARCH];
+  const services = of([SERVICES]).length;
+  if (services > 1) return null;
+  const known = ['self-hosted', 'linux', SERVICES, ...CAPACITY, ...Object.keys(SIZE), ...ARCH];
   if (!ls.every((l) => known.includes(l))) return null;
-  return { capacity: capacities[0], vcpus: SIZE[sizes[0]], arch: archs[0] };
+  return { capacity: capacities[0], vcpus: SIZE[sizes[0]], arch: archs[0], services: services === 1 };
 }
 
 // The job label (ADR-0004), `ci-job-<run_id>-<run_attempt>-<job key>-<matrix
@@ -139,8 +143,9 @@ function createHandler({ secret, queue, notifier, env, log = console.log }) {
     }
 
     // The shape as the queue message carries it. The message's `label` is the
-    // capacity label, as queued messages carry it.
-    const queuedShape = { label: shape.capacity, vcpus: shape.vcpus, arch: shape.arch };
+    // capacity label, as queued messages carry it. `services` is there only for
+    // a job with the service label.
+    const queuedShape = { label: shape.capacity, vcpus: shape.vcpus, arch: shape.arch, ...(shape.services && { services: true }) };
     const msg = {
       repo: repo.full_name, job_id: job.id, run_id: job.run_id, head_sha: job.head_sha,
       job_name: job.name, ...queuedShape, labels: job.labels, installation_id: p.installation && p.installation.id,

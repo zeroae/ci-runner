@@ -270,7 +270,7 @@ test('in_progress from outside the fence is refused', async () => {
   assert.deepEqual(sent, []);
 });
 
-// The Fargate capacities (#29): Docker-free jobs, ADR-0001.
+// The Fargate capacities (#29): jobs with no Docker daemon, ADR-0002-001.
 test('both Fargate capacities are enqueued with every size and architecture', async () => {
   for (const cap of ['ci-fargate-spot', 'ci-fargate']) {
     for (const [size, vcpus] of [['ci-cpu-2', 2], ['ci-cpu-4', 4], ['ci-cpu-8', 8], ['ci-cpu-16', 16]]) {
@@ -374,4 +374,27 @@ test('a queued job without a job label is ignored, and the log says why', async 
   const res = await handler(delivery(job({ labels: SHAPE, jobLabel: false })));
   assert.deepEqual([res.statusCode, res.body, sent.length], [200, 'ignored: labels\n', 0]);
   assert.deepEqual(logs, [{ ignored: 'zeroae/app', job_id: 555, why: 'no job label' }]);
+});
+
+// The service label (#78).
+test('ci-services is allowed once on every capacity, and the message says the job carries it', async () => {
+  for (const cap of ['ci-spot', 'ci-ondemand', 'ci-fargate-spot', 'ci-fargate']) {
+    for (const label of ['ci-services', 'CI-Services']) {
+      const labels = ['self-hosted', cap, 'ci-cpu-2', 'x64', label];
+      const { handler, sent, logs } = setup();
+      assert.equal((await handler(delivery(job({ labels })))).statusCode, 202, labels.join(','));
+      assert.equal(sent[0].services, true);
+      assert.deepEqual(sent[0].labels, [...labels, JOB_LABEL], 'the runner must carry it too');
+      assert.equal(logs[0].services, true);
+    }
+  }
+});
+
+test('ci-services twice is outside the contract, and a job without it is an ordinary one', async () => {
+  const { handler, sent } = setup();
+  const labels = ['self-hosted', 'ci-fargate-spot', 'ci-cpu-2', 'x64'];
+  assert.equal((await handler(delivery(job({ labels: [...labels, 'ci-services', 'ci-services'] })))).statusCode, 200);
+  assert.deepEqual(sent, []);
+  await handler(delivery(job({ labels })));
+  assert.equal(sent[0].services, undefined);
 });

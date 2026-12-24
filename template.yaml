@@ -145,12 +145,14 @@ Resources:
 
   # --- the job queue: webhook -> launcher -----------------------------------
   # A message that fails 5 receives (2 minutes apart) goes to the DLQ. A job
-  # left queued that long is GitHub's to time out.
+  # left queued that long is GitHub's to time out. The launcher sets those 2
+  # minutes itself: the timeout here must outlast its longest run, or a service
+  # job's message would be handed out twice.
   JobQueue:
     Type: AWS::SQS::Queue
     Properties:
       QueueName: !Sub "${AWS::StackName}-jobs"
-      VisibilityTimeout: 120
+      VisibilityTimeout: 600
       MessageRetentionPeriod: 86400
       SqsManagedSseEnabled: true
       RedrivePolicy:
@@ -344,6 +346,39 @@ Resources:
                 Condition:
                   ArnEquals:
                     ecs:cluster: !GetAtt RunnerCluster.Arn
+              # A service job (docs/stack.md): the patched runner's versions, then
+              # the job's stack, whose name starts with ${AWS::StackName}-job-, as
+              # do its secret and its task definition. CloudFormation makes both
+              # with this role's rights. Only the sweeper deletes a job stack.
+              # AWS can scope every action here.
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: [!Sub "${RunnerBucket.Arn}/live", !Sub "${RunnerBucket.Arn}/versions/*"]
+              - Effect: Allow
+                Action: [cloudformation:CreateStack, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents]
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*"
+              - Effect: Allow
+                Action: [secretsmanager:CreateSecret, secretsmanager:TagResource, secretsmanager:DescribeSecret]
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*"
+                Condition:
+                  StringEquals:
+                    aws:CalledViaLast: cloudformation.amazonaws.com
+              # Written here, never read: only the execution role reads it.
+              - Effect: Allow
+                Action: secretsmanager:PutSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*"
+              - Effect: Allow
+                Action: [ecs:RegisterTaskDefinition, ecs:TagResource]
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-job-*:*"
+                Condition:
+                  StringEquals:
+                    aws:CalledViaLast: cloudformation.amazonaws.com
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-job-*:*"
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt RunnerCluster.Arn
               # The only role a task gets: its execution role (no task role).
               - Effect: Allow
                 Action: iam:PassRole
@@ -376,12 +411,18 @@ Resources:
       Runtime: nodejs22.x
       Handler: index.handler
       Role: !GetAtt LauncherRole.Arn
-      Timeout: 60
+      # For a service job, which it holds until the job's task has taken over.
+      # An ordinary job takes it a few seconds.
+      Timeout: 450
       # A waiting job goes back on the launcher's own queue, on purpose, until
       # GitHub no longer has it queued. By default Lambda takes that for a
       # runaway loop and stops it after about 16 rounds, with no log line.
       RecursiveLoop: Allow
-      MemorySize: 256
+      # Unpacking the patched runner takes a new copy 410 MB, and less time with
+      # more CPU, which comes with the memory.
+      MemorySize: 1536
+      # It is 75 MB unpacked, and each job runs it in a second copy.
+      EphemeralStorage: { Size: 512 }
       LoggingConfig:
         LogGroup: !Ref LauncherLogGroup
       Environment:
@@ -404,6 +445,11 @@ Resources:
           SECURITY_GROUP_ID: !Ref RunnerSecurityGroup
           # In SUBNET_IDS' order: arm64 tasks skip a subnet in use1-az3.
           SUBNET_AZ_IDS: !Join [",", [!GetAtt Subnet0.AvailabilityZoneId, !GetAtt Subnet1.AvailabilityZoneId, !GetAtt Subnet2.AvailabilityZoneId]]
+          # For a service job: the patched runner, and what its task definition names.
+          RUNNER_BUCKET: !Ref RunnerBucket
+          RUNNER_IMAGE: !Sub "${ImageRepository.RepositoryUri}:latest"
+          RUNNER_LOG_GROUP: !Ref RunnerTaskLogGroup
+          EXECUTION_ROLE_ARN: !GetAtt RunnerExecutionRole.Arn
       Code:
         ZipFile: |
           //@inline functions/launcher.js
@@ -766,8 +812,9 @@ Resources:
               - { Key: ci-runner:stack, Value: !Ref AWS::StackName }
 
   # --- Fargate: the cluster and task definitions of the Fargate capacities --
-  # No Docker daemon (ADR-0001) and no task role: a job finds no AWS
-  # credentials, as on EC2. The launcher runs one task per job.
+  # No Docker daemon (ADR-0002-001) and no task role: a job finds no AWS
+  # credentials, as on EC2. The launcher runs one task per job. A service job's
+  # task definition is in its own stack, made by the launcher (functions/services.js).
   RunnerCluster:
     Type: AWS::ECS::Cluster
     Properties:
@@ -783,7 +830,8 @@ Resources:
       LogGroupName: !Sub "/ecs/${AWS::StackName}-runner"
       RetentionInDays: 7
 
-  # Used by ECS to start a task, never by the job: pull the image, write the log.
+  # Used by ECS to start a task, never by the job: pull the image, write the
+  # log, and hand a service job's secret to its runner container.
   RunnerExecutionRole:
     Type: AWS::IAM::Role
     Properties:
@@ -813,6 +861,9 @@ Resources:
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !GetAtt RunnerTaskLogGroup.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*"
 
   # x64 and arm64 are two task definitions: RunTask can't override the platform.
   RunnerTaskDefinition:

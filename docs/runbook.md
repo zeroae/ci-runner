@@ -375,6 +375,9 @@ of:
 | `"dropped": "job not found"` with no `never_readable_s` | GitHub answered 404 for a job read before (it had a launch, or was deferred or served before): the job is gone, such as a deleted run |
 | `"dropped": "queued too long"`, `"queued_h"` | GitHub still had the job queued 25 hours after the launcher first had it, past GitHub's own 24-hour limit; the launcher gave up. Cancel and re-run it |
 | `"dropped": "malformed message"` | a message it can't read, consumed |
+| `"handoff": "taken over"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows. Any other `handoff` with a `version` says why the launcher stopped watching before it saw a step start |
+| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also on the job in GitHub. Its message is consumed: re-run the job |
+| `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group. It is launched again after the relaunch gap |
 | `"error": "..."` | the attempt failed; the message comes back in 120 s, and after 5 failures it goes to the dead-letter queue. `no instance launched: <code>: <message>` carries EC2 Fleet's errors |
 
 To count what is waiting, and what has failed for good:
@@ -389,7 +392,8 @@ done
 ```
 
 **A Fargate task's runner** logs to `/ecs/ci-runner-runner` (kept 7 days),
-one stream per task, `runner/runner/<task id>`: `Listening for Jobs`, then
+one stream per task, `runner/runner/<task id>` (a service of a service job
+has its own, `runner/<service id>/<task id>`): `Listening for Jobs`, then
 `Running job: <name>`, or the idle exit's `ci-runner: no job within 900s,
 stopping`. The launcher's `launched` line names the task's ARN; its last part
 is the task id.
@@ -529,6 +533,16 @@ git -C build/patched-runner/src diff -- src/Runner.Listener src/Test > patched-r
 ```bash
 make runner-versions
 make runner-live VERSION=<version>
+```
+
+A running copy of the launcher keeps the version it fetched at its first
+service job; new copies take the live one. To make every service job use it from
+now on, replace the running copies. Any configuration change does that, and the
+next deploy that changes the function brings its description back:
+
+```bash
+$AWS lambda update-function-configuration --function-name ci-runner-launcher \
+  --description "restarted $(date -u +%FT%TZ) for another patched runner" >/dev/null
 ```
 
 If an upload stops halfway, the next `make runner-publish` refuses and prints

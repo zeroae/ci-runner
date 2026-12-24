@@ -1,0 +1,52 @@
+'use strict';
+// A stand-in for the patched runner, packed as a version's launcher.tar.gz is.
+// It writes the files docs/stack.md describes ("The patched runner"), as the
+// plan in its JIT config says, and notes in the plan's `seen` file what it saw:
+//   report      what `services` says, over a job that declares none
+//   job         the assignment's text
+//   dies        exits before it holds the job
+//   unassigned  is given no job
+//   cancelled   loses the job as soon as it holds it
+// Not a test file itself (`make test` runs *.test.js).
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { gzipSync } = require('node:zlib');
+
+// Runner.Listener run --jitconfig <config>
+const FAKE_RUNNER = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.dirname(__dirname);
+const plan = JSON.parse(Buffer.from(process.argv[4], 'base64'));
+const file = (name) => path.join(process.env.CI_HANDOFF_DIR, name);
+const saw = (line) => fs.appendFileSync(plan.seen, line + '\\n');
+saw('started ' + JSON.stringify({ argv: process.argv.slice(2, 4), env: process.env, cwd: process.cwd(), root, mode: fs.statSync(root).mode & 0o777 }));
+if (plan.dies) { console.log('Runner version 2.339.1 is deprecated.'); process.exit(1); }
+for (const f of ['.runner', '.credentials', '.credentials_rsaparams']) fs.writeFileSync(path.join(root, f), 'content of ' + f);
+if (!plan.unassigned) {
+  fs.writeFileSync(file('services'), JSON.stringify({ container: false, services: [], error: null, ...plan.report }));
+  fs.writeFileSync(file('job'), plan.job || '{"token":"job-token"}');
+  fs.writeFileSync(file('ready'), '');
+}
+let released = false;
+setInterval(() => {
+  if (!released && fs.existsSync(file('release'))) { released = true; saw('release'); }
+  if (plan.cancelled) { fs.writeFileSync(file('stopped'), ''); process.exit(0); }
+  if (fs.existsSync(file('failed'))) { saw('failed ' + fs.readFileSync(file('failed'), 'utf8')); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
+  if (fs.existsSync(file('done'))) { saw('done'); process.exit(0); }
+}, 5);
+`;
+const archive = (() => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-'));
+  fs.mkdirSync(path.join(dir, 'bin'));
+  fs.writeFileSync(path.join(dir, 'bin/Runner.Listener'), FAKE_RUNNER, { mode: 0o755 });
+  const tar = gzipSync(execFileSync('tar', ['--format=ustar', '-C', dir, '-cf', '-', '.']));
+  fs.rmSync(dir, { recursive: true });
+  return tar;
+})();
+
+const jitConfig = (plan) => Buffer.from(JSON.stringify(plan)).toString('base64');
+
+module.exports = { archive, jitConfig };

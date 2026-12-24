@@ -3,9 +3,13 @@
 // installation token, a check that the job is still queued, a JIT config in
 // the runner group, and one machine: on EC2 the #cloud-config and one instance
 // from the launch template, on Fargate one task of the runner's task
-// definition. Inlined into the template; the build bundles ./cloud-config.js.
+// definition, or, for a job with the service label, one made for the job.
+// Inlined into the template; the build bundles ./cloud-config.js and
+// ./services.js.
 const crypto = require('node:crypto');
+const os = require('node:os');
 const { renderCloudConfig } = require('./cloud-config.js');
+const { createServices } = require('./services.js');
 
 const API = 'https://api.github.com';
 // A size label's vCPUs -> the instance size, at 4 GB per vCPU, per family.
@@ -46,6 +50,9 @@ const UNREADABLE_BOUND_MS = 5 * 60e3;
 // paid relaunches, for one it never does, since Lambda's recursive loop
 // detection is off (RecursiveLoop in the template).
 const QUEUED_BOUND_MS = 25 * 3600e3;
+// A failed message comes back this many seconds later. The queue alone would
+// hold it for its visibility timeout, which is longer than the launcher can run.
+const RETRY_SECONDS = 120;
 
 const b64u = (s) => Buffer.from(s).toString('base64url');
 
@@ -67,7 +74,7 @@ function valid(m, org) {
     && Object.hasOwn(FAMILIES, shapeOf(m).arch);
 }
 
-function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.log }) {
+function createHandler({ secret, fetch, ec2, ecs, sqs, launchServiceJob, now, env, log = console.log }) {
   const org = env.GITHUB_ORG;
   const subnets = env.SUBNET_IDS.split(',');
   const budgets = { spot: env.SPOT_VCPU_CAP, 'on-demand': env.ONDEMAND_VCPU_CAP, 'fargate-spot': env.FARGATE_SPOT_VCPU_CAP, fargate: env.FARGATE_VCPU_CAP };
@@ -150,9 +157,9 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     ];
   }
 
-  // One Fargate task. The image's entrypoint (ci-runner-idle-exit, named by
-  // the task definition) runs the command and gives it the idle exit.
-  async function launchTask(m, name, runnerId, jitConfig) {
+  // The RunTask of a job's one Fargate task, but for its task definition and
+  // its command, which differ for a service job.
+  function taskRequest(m, name, runnerId) {
     const { vcpus, arch } = shapeOf(m);
     const azs = env.SUBNET_AZ_IDS.split(',');
     // Inside a task nproc can report the host's CPUs, not the task's, so
@@ -163,9 +170,8 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     // CI_RUNNER_VCPUS into cargo's jobs in ~/.cargo/config.toml instead.
     const environment = [['CI_RUNNER_VCPUS', vcpus], ['MAKEFLAGS', `-j${vcpus}`],
       ...(env.IDLE_SECONDS ? [['IDLE_SECONDS', env.IDLE_SECONDS]] : [])].map(([n, v]) => ({ name: n, value: String(v) }));
-    const r = await ecs.runTask({
+    return {
       cluster: env.CLUSTER, count: 1,
-      taskDefinition: arch === 'arm64' ? env.ARM64_TASK_DEFINITION : env.TASK_DEFINITION,
       capacityProviderStrategy: [{ capacityProvider: PROVIDER[m.label], weight: 1 }],
       networkConfiguration: { awsvpcConfiguration: {
         subnets: subnets.filter((s, i) => arch !== 'arm64' || azs[i] !== NO_ARM64_AZ),
@@ -173,17 +179,33 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
       } },
       overrides: {
         cpu: String(vcpus * 1024), memory: String(vcpus * 4096),
-        containerOverrides: [{ name: 'runner', command: ['./run.sh', '--jitconfig', jitConfig], environment }],
+        containerOverrides: [{ name: 'runner', environment }],
       },
       // Labels joined by spaces: ECS refuses a comma in a tag.
       tags: [['ci-runner:stack', env.STACK_NAME], ...jobTags(m, name, runnerId, ' ')].map(ecsTag),
-    });
+    };
+  }
+
+  // One Fargate task. The image's entrypoint (ci-runner-idle-exit, named by
+  // the task definition) runs the command and gives it the idle exit.
+  async function launchTask(m, name, runnerId, jitConfig) {
+    const request = taskRequest(m, name, runnerId);
+    request.overrides.containerOverrides[0].command = ['./run.sh', '--jitconfig', jitConfig];
+    const r = await ecs.runTask({ ...request, taskDefinition: shapeOf(m).arch === 'arm64' ? env.ARM64_TASK_DEFINITION : env.TASK_DEFINITION });
     const arn = r.tasks && r.tasks[0] && r.tasks[0].taskArn;
     if (!arn) {
       const errs = [...new Set((r.failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`))];
       throw new Error(`no task launched: ${errs.join('; ') || 'no failure given'}`);
     }
     return arn;
+  }
+
+  // One Fargate task holding the job and its services (./services.js).
+  async function launchServiceTask(m, name, runnerId, jitConfig, { readJob, remaining }) {
+    const r = await launchServiceJob({ name, runnerId, jitConfig, arch: shapeOf(m).arch, request: taskRequest(m, name, runnerId), readJob, remaining });
+    if (!r.task) throw Object.assign(new Error(r.failure), { accepted: r.accepted, unassigned: r.unassigned });
+    log(JSON.stringify({ repo: m.repo, job_id: m.job_id, handoff: r.handoff, version: r.version }));
+    return r.task;
   }
 
   // The cluster's tasks, one record each, as instancesLive. A task holds its
@@ -255,7 +277,7 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     return Boolean(r && r.busy);
   }
 
-  async function handle(received) {
+  async function handle(received, remaining) {
     // GitHub sends queued before it can read the job (#60). A job never read
     // yet that reads 404 is tried again on a new message, as a deferral is, so
     // waiting never counts towards the dead-letter queue; past the bound it is
@@ -269,8 +291,9 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     // A message re-sent with no launch yet carries that its job was read.
     const onward = launches ? m : { ...m, read: true };
     const token = await installationToken(m.installation_id);
-    // The job as GitHub has it, or nothing on a 404.
-    const read = () => gh('GET', `/repos/${m.repo}/actions/jobs/${m.job_id}`, token).catch((e) => { if (e.status !== 404) throw e; });
+    // The job as GitHub has it, or nothing on a 404. A service job is read for
+    // minutes, so the token is looked up each time.
+    const read = async () => gh('GET', `/repos/${m.repo}/actions/jobs/${m.job_id}`, await installationToken(m.installation_id)).catch((e) => { if (e.status !== 404) throw e; });
     // Whether GitHub still has the job queued; a job it hasn't is dropped, logged.
     const queued = (j) => {
       const dropped = !j ? 'job not found' : j.status !== 'queued' && j.status;
@@ -342,13 +365,20 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     });
 
     try {
-      const launch = PROVIDER[m.label] ? launchTask : launchInstance;
-      const machine = await launch(m, name, r.runner.id, r.encoded_jit_config);
+      // On EC2 a job's services run in Docker, so the service label changes nothing.
+      const launch = !PROVIDER[m.label] ? launchInstance : m.services === true ? launchServiceTask : launchTask;
+      const machine = await launch(m, name, r.runner.id, r.encoded_jit_config, { readJob: read, remaining });
       log(JSON.stringify({ ...job, launched: machine, runner: name, label: m.label, ...shapeOf(m), ...(swapped.length && { swapped }) }));
     } catch (e) {
+      // A service job that was accepted never queues again: it has been failed
+      // on GitHub with this reason, and a retry could not serve it.
+      if (e.accepted) return log(JSON.stringify({ ...job, handoff: 'failed', why: e.message }));
       // Unregister now rather than leave it to the sweeper; the retry mints anew.
       await gh('DELETE', `/orgs/${org}/actions/runners/${r.runner.id}`, token).catch(() => {});
-      throw e;
+      // A service job GitHub held back (a concurrency group) is as one whose
+      // runner idled out: it is launched again after the gap, not retried.
+      if (!e.unassigned) throw e;
+      log(JSON.stringify({ ...job, unassigned: e.message }));
     }
     // After the launch, so a failed send here never removes a live runner: the
     // retry then finds it served and sends the check.
@@ -356,16 +386,21 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
     await sqs.sendMessage(checkLater({ ...m, launches: launches + 1, launched_at: now(), ...(remembered.length && { swapped: remembered }) }));
   }
 
-  return async (event) => {
+  return async (event, context) => {
     const batchItemFailures = [];
     for (const rec of event.Records || []) {
       let m;
       try { m = JSON.parse(rec.body); } catch { m = null; }
       if (!valid(m, org)) { log(JSON.stringify({ dropped: 'malformed message', messageId: rec.messageId })); continue; }
       try {
-        await handle(m);
+        await handle(m, () => context.getRemainingTimeInMillis());
       } catch (e) {
         log(JSON.stringify({ repo: m.repo, job_id: m.job_id, error: String(e.message || e) }));
+        try {
+          await sqs.changeMessageVisibility({ QueueUrl: env.QUEUE_URL, ReceiptHandle: rec.receiptHandle, VisibilityTimeout: RETRY_SECONDS });
+        } catch (err) {
+          log(JSON.stringify({ repo: m.repo, job_id: m.job_id, retry: `only after the queue's visibility timeout: ${err.message}` }));
+        }
         batchItemFailures.push({ itemIdentifier: rec.messageId });
       }
     }
@@ -375,8 +410,40 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, now, env, log = console.l
 
 module.exports = { createHandler };
 
+// The service path's own adapters, made at the first service job of this copy,
+// so that ordinary jobs never wait for their SDK clients to load.
+function liveServices(ecs) {
+  const S3 = require('@aws-sdk/client-s3');
+  const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+  const CF = require('@aws-sdk/client-cloudformation');
+  const sm = require('@aws-sdk/client-secrets-manager');
+  const s3c = new S3.S3Client({});
+  // An accepted job is lost if a call for it is throttled for good.
+  const cfc = new CF.CloudFormationClient({ maxAttempts: 8 });
+  const smc = new sm.SecretsManagerClient({ maxAttempts: 8 });
+  const object = (Key) => new S3.GetObjectCommand({ Bucket: process.env.RUNNER_BUCKET, Key });
+  return createServices({
+    s3: {
+      get: async (key) => Buffer.from(await (await s3c.send(object(key))).Body.transformToByteArray()),
+      link: (key, expiresIn) => getSignedUrl(s3c, object(key), { expiresIn }),
+    },
+    cloudformation: {
+      createStack: (i) => cfc.send(new CF.CreateStackCommand(i)),
+      describeStacks: (i) => cfc.send(new CF.DescribeStacksCommand(i)),
+      describeStackEvents: (i) => cfc.send(new CF.DescribeStackEventsCommand(i)),
+    },
+    jobSecret: { put: (i) => smc.send(new sm.PutSecretValueCommand(i)) },
+    ecs,
+    env: process.env,
+    now: Date.now,
+    sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+    tmp: os.tmpdir(),
+  });
+}
+
 let live;
-module.exports.handler = async (event) => {
+let services;
+module.exports.handler = async (event, context) => {
   if (!live) {
     const sm = require('@aws-sdk/client-secrets-manager');
     const EC2 = require('@aws-sdk/client-ec2');
@@ -386,24 +453,31 @@ module.exports.handler = async (event) => {
     const ecsc = new ECS.ECSClient({});
     const smc = new sm.SecretsManagerClient({});
     const ec2c = new EC2.EC2Client({});
+    const ecs = {
+      runTask: (i) => ecsc.send(new ECS.RunTaskCommand(i)),
+      listTasks: (i) => ecsc.send(new ECS.ListTasksCommand(i)),
+      describeTasks: (i) => ecsc.send(new ECS.DescribeTasksCommand(i)),
+    };
     live = createHandler({
       secret: { get: async () => JSON.parse((await smc.send(new sm.GetSecretValueCommand({ SecretId: process.env.SECRET_ARN }))).SecretString) },
-      fetch: globalThis.fetch,
+      // The launcher may run for minutes, for a service job; a GitHub call that
+      // hangs must not take an ordinary job's launch as long.
+      fetch: (url, init) => globalThis.fetch(url, { ...init, signal: AbortSignal.timeout(30e3) }),
       ec2: {
         createLaunchTemplateVersion: (i) => ec2c.send(new EC2.CreateLaunchTemplateVersionCommand(i)),
         createFleet: (i) => ec2c.send(new EC2.CreateFleetCommand(i)),
         deleteLaunchTemplateVersions: (i) => ec2c.send(new EC2.DeleteLaunchTemplateVersionsCommand(i)),
         describeInstances: (i) => ec2c.send(new EC2.DescribeInstancesCommand(i)),
       },
-      ecs: {
-        runTask: (i) => ecsc.send(new ECS.RunTaskCommand(i)),
-        listTasks: (i) => ecsc.send(new ECS.ListTasksCommand(i)),
-        describeTasks: (i) => ecsc.send(new ECS.DescribeTasksCommand(i)),
+      ecs,
+      sqs: {
+        sendMessage: (i) => sqsc.send(new SQS.SendMessageCommand(i)),
+        changeMessageVisibility: (i) => sqsc.send(new SQS.ChangeMessageVisibilityCommand(i)),
       },
-      sqs: { sendMessage: (i) => sqsc.send(new SQS.SendMessageCommand(i)) },
+      launchServiceJob: (i) => (services ??= liveServices(ecs))(i),
       now: Date.now,
       env: process.env,
     });
   }
-  return live(event);
+  return live(event, context);
 };
