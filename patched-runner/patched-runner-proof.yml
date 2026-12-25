@@ -1,0 +1,44 @@
+# The proof job of the patched runner, for the canary repo: copy this file to
+# its .github/workflows/, on main, under this name. prove.js starts it and waits
+# for it. GitHub doesn't run it here.
+name: patched-runner-proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version of the patched runner that must run the job
+        required: true
+
+permissions: {}
+
+jobs:
+  proof:
+    # On-Demand, so that a Spot reclaim can't fail a good version.
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-proof-${{ strategy.job-index }}"]
+    timeout-minutes: 10
+    services:
+      redis:
+        image: public.ecr.aws/docker/library/redis:7-alpine
+        ports: ['6379:6379']
+    steps:
+      - name: The job runs on the version under test
+        run: |
+          echo "runs on ${CI_RUNNER_VERSION:-no patched runner}, under test: $VERSION"
+          test "${CI_RUNNER_VERSION:-}" = "$VERSION"
+        env:
+          VERSION: ${{ inputs.version }}
+      - name: Its service answers
+        run: |
+          for _ in {1..15}; do
+            if exec 3<>"/dev/tcp/localhost/$PORT"; then
+              echo PING >&3
+              read -r -t 5 answer <&3 || true
+              [[ $answer == +PONG* ]] && exit 0
+            fi 2>/dev/null
+            sleep 1
+          done
+          echo "redis doesn't answer"
+          exit 1
+        env:
+          PORT: ${{ job.services.redis.ports['6379'] }}

@@ -179,8 +179,15 @@ test('for a service job the launcher may make and read the job\'s own resources 
   // Nothing of the kind outside those resources.
   for (const s of all.filter((x) => !st.includes(x))) assert.doesNotMatch(s, /cloudformation:|CreateSecret|PutSecretValue|RegisterTask/, s);
   const read = all.filter((s) => /s3:/.test(s));
-  assert.equal(read.length, 1);
-  assert.match(read[0], /^Allow\n {16}Action: s3:GetObject\n {16}Resource: \[!Sub "\$\{RunnerBucket\.Arn\}\/live", !Sub "\$\{RunnerBucket\.Arn\}\/versions\/\*"\]\n?$/);
+  assert.equal(read.length, 2);
+  assert.match(read[0], /^Allow\n {16}Action: s3:GetObject\n {16}Resource: \[!Sub "\$\{RunnerBucket\.Arn\}\/live", !Sub "\$\{RunnerBucket\.Arn\}\/candidate", !Sub "\$\{RunnerBucket\.Arn\}\/versions\/\*"\]\n/);
+  // So that S3 says "not found" for a candidate that isn't there.
+  assert.match(read[1], /^Allow\n {16}Action: s3:ListBucket\n {16}Resource: !GetAtt RunnerBucket\.Arn\n?$/);
+});
+
+test('no repo gets the candidate unless the stack is told which one, by a parameter that is empty by default', () => {
+  assert.match(template, /\n {2}CanaryRepo:\n {4}Type: String\n {4}Default: ""\n/);
+  assert.match(resource('LauncherFunction'), /\n {10}CANARY_REPO: !Ref CanaryRepo\n/);
 });
 
 test('the queue hides a message for longer than the launcher can run', () => {

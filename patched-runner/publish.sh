@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Publishes the patched runner, and says which published version is live. No
-# command here deploys the stack.
+# Publishes the patched runner, and says which published version is live and
+# which is the candidate. No command here deploys the stack.
 #
 #   publish.sh publish [<folder>]  build the version, or take the folder build.sh made,
-#                                  then upload it and make it live
-#   publish.sh live <version>      make a published version live again (a rollback)
+#                                  then upload it. Nobody uses it yet
+#   publish.sh candidate <version> have the canary repo's service jobs try a published version
+#   publish.sh clear-candidate     have them use the live version again
+#   publish.sh live <version>      make a published version live, a newer or an earlier one.
+#                                  Going back to an earlier one refuses the one it leaves
 #   publish.sh live --update <version>
 #                                  the same, but as the weekly update and not a person:
 #                                  never a refused version
@@ -80,6 +83,9 @@ look() {
 }
 since() { awk -F'\t' -v key="$1" '$2 == key { print $1 }' <<<"$objects"; }
 has() { [[ -n $(since "$1") ]]; }
+must_be_published() {
+  has "versions/$1/launcher.tar.gz" || { echo "$1 is not published; publish.sh list shows what is" >&2; exit 1; }
+}
 
 # The live pointer: the version it names, its ETag, and its metadata, which
 # holds what the record's entry for it says.
@@ -129,7 +135,7 @@ live() { # <version> <person|update>
   look
   read_live
   look
-  has "versions/$1/launcher.tar.gz" || { echo "$1 is not published; publish.sh list shows what is" >&2; exit 1; }
+  must_be_published "$1"
   if [[ $2 == update ]] && has "refused/$1"; then
     echo "$1 is refused: someone rolled back from it. To accept it again: publish.sh live $1" >&2; exit "$NO"
   fi
@@ -156,6 +162,20 @@ live() { # <version> <person|update>
   echo "live: $1"
 }
 
+# The version under test, or nothing when there is none.
+read_candidate() {
+  if has candidate; then "${aws[@]}" s3 cp --only-show-errors "s3://$bucket/candidate" -; fi
+}
+
+candidate() {
+  check_name "$1"
+  look
+  must_be_published "$1"
+  echo "$1" > "$tmp/pointer"
+  "${aws[@]}" s3api put-object --bucket "$bucket" --key candidate --body "$tmp/pointer" --content-type text/plain >/dev/null
+  echo "candidate: $1"
+}
+
 clean() {
   # Until all that must stay is known, any way out of here says so.
   trap 'rm -rf "$tmp"; echo "nothing was removed" >&2' EXIT
@@ -167,11 +187,8 @@ clean() {
   # version before the live one is the newer of the two.
   [[ $last_version == "$now" ]] \
     || { echo "the record does not end with $now, which is live, so the version before it is unknown" >&2; exit 1; }
-  local candidate=
-  if has candidate; then
-    candidate=$("${aws[@]}" s3 cp --only-show-errors "s3://$bucket/candidate" -)
-    is_name "$candidate" || { echo "the candidate pointer names no version" >&2; exit 1; }
-  fi
+  local candidate; candidate=$(read_candidate)
+  if has candidate && ! is_name "$candidate"; then echo "the candidate pointer names no version" >&2; exit 1; fi
   local before versions v at
   before=$(date -u -d "@$(($(date -d "${NOW:-now}" +%s) - 90 * 86400))" +%FT%T)
   # A version is as old as its newest file, also when its upload stopped halfway.
@@ -200,7 +217,12 @@ case ${1:-} in
     fi
     upload "$version" task.tar.gz "$dir"
     upload "$version" launcher.tar.gz "$dir"
-    live "$version" person ;;
+    echo "published: $version" ;;
+  candidate) candidate "${2:-}" ;;
+  # S3 takes it for done if there is none.
+  clear-candidate)
+    "${aws[@]}" s3api delete-object --bucket "$bucket" --key candidate >/dev/null
+    echo "no candidate" ;;
   live)
     if [[ ${2:-} == --update ]]; then live "${3:-}" update; else live "${2:-}" person; fi ;;
   refused)
@@ -220,14 +242,15 @@ case ${1:-} in
   list)
     look
     read_live
+    next=$(read_candidate)
     sed -n 's|^\(.*\)\tversions/\(.*\)/launcher\.tar\.gz$|\2 \1|p' <<<"$objects" \
       | while read -r v at; do
-        echo "$v $at$([[ $v == "$now" ]] && echo ' live')$(has "refused/$v" && echo ' refused')"
+        echo "$v $at$([[ $v == "$now" ]] && echo ' live')$([[ $v == "$next" ]] && echo ' candidate')$(has "refused/$v" && echo ' refused')"
       done
     # A mark outlasts its version.
     sed -n 's|^.*\trefused/||p' <<<"$objects" | while read -r v; do
       has "versions/$v/launcher.tar.gz" || echo "$v removed refused"
     done ;;
   clean) clean ;;
-  *) echo "usage: publish.sh publish [<folder>] | live [--update] <version> | list | refused <version> | record | clean" >&2; exit 2 ;;
+  *) echo "usage: publish.sh publish [<folder>] | candidate <version> | clear-candidate | live [--update] <version> | list | refused <version> | record | clean" >&2; exit 2 ;;
 esac

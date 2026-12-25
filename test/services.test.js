@@ -45,8 +45,10 @@ const MSG = {
 // and a report that the job failed never reaches GitHub if `lost`. The job
 // reaches a runner still waiting for it with the launcher's read number
 // `arrives.on` of it from GitHub, if it does, which shows it from read number
-// `arrives.shown`; reads fail while `unreadable` has their number.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, unreadable = [], outOfTime, lost } = {}) {
+// `arrives.shown`; reads fail while `unreadable` has their number. `canary` is
+// the stack's canary repo, and `meanwhile` runs while the job stack is made.
+function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, unreadable = [], outOfTime, lost, canary = '', meanwhile = () => {} } = {}) {
+  const env = { ...ENV, CANARY_REPO: canary };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -71,7 +73,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       if (!plan.unassigned && (!plan.dies || jobNow)) Object.assign(job, { status: 'in_progress', runner_id: 77 }, jobNow);
       return res(201, { runner: { id: 77 }, encoded_jit_config: jitConfig({ ...plan, seen }) });
     }
-    if (key === 'GET /repos/zeroae/app/actions/jobs/555') {
+    if (/^GET \/repos\/zeroae\/[\w-]+\/actions\/jobs\/555$/.test(key)) {
       if (fs.existsSync(seen)) {
         reads++;
         if (unreadable.includes(reads)) return res(502, { message: 'Bad Gateway' });
@@ -115,11 +117,16 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   const states = [...stack];
   const launchServiceJob = createServices({
     s3: {
-      get: async (key) => { call('s3.get', key); if (!(key in objects)) throw new Error('NoSuchKey'); return Buffer.from(objects[key]); },
+      get: async (key) => { call('s3.get', key); 
+        // As the SDK names S3's answers.
+        if (!(key in objects)) throw Object.assign(new Error('The specified key does not exist.'), { name: 'NoSuchKey' });
+        if (objects[key] instanceof Error) throw objects[key];
+        return Buffer.from(objects[key]);
+      },
       link: async (key, seconds) => `https://signed.example/${key}?for=${seconds}`,
     },
     cloudformation: {
-      createStack: async (i) => { call('createStack', i); if (stack[0] instanceof Error) throw stack[0]; return {}; },
+      createStack: async (i) => { call('createStack', i); meanwhile(objects); if (stack[0] instanceof Error) throw stack[0]; return {}; },
       describeStacks: async (i) => {
         if (plan.cancelled === true || plan.crashes === true) await gone();
         return { Stacks: [{ StackName: i.StackName, StackStatus: states.length > 1 ? states.shift() : states[0],
@@ -134,7 +141,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       ] }),
     },
     jobSecret: { put: async (i) => { call('putSecret', i); } },
-    ecs, env: ENV, tmp,
+    ecs, env, tmp,
     // A wait takes a moment. If the test needs time to pass, it takes none and the
     // clock moves on, but not while the patched runner has something to do.
     now: () => (timed ? clock : Date.now()),
@@ -146,7 +153,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   });
   const handler = launcher.createHandler({
     secret: { get: async () => ({ app_id: 42, private_key: PEM }) },
-    fetch, ecs, launchServiceJob, env: ENV, now: () => T0, log: (l) => logs.push(JSON.parse(l)),
+    fetch, ecs, launchServiceJob, env, now: () => T0, log: (l) => logs.push(JSON.parse(l)),
     ec2: {
       describeInstances: async () => ({ Reservations: [] }),
       createLaunchTemplateVersion: async () => ({ LaunchTemplateVersion: { VersionNumber: 9 } }),
@@ -165,6 +172,16 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   const template = () => JSON.parse(of('createStack')[0].TemplateBody);
   return {
     deliver, calls, of, logs, sent, objects, saw, template, job, tmp,
+    // Delivers one more job to this copy of the launcher; answers the version it ran on.
+    next: async (m) => {
+      Object.assign(job, { status: 'queued', steps: [], conclusion: undefined, runner_id: undefined });
+      fs.rmSync(seen, { force: true });
+      logs.length = 0;
+      const failures = await deliver(m);
+      return failures ? logs.at(-1).error : logs[0].version;
+    },
+    fetched: () => of('s3.get').filter((k) => k.startsWith('versions/')).map((k) => k.split('/')[1]),
+    unpacked: () => fs.readdirSync(path.join(tmp, 'ci-runner-services')).sort(),
     runners: () => fs.readdirSync(path.join(tmp, 'ci-runner-services')).filter((d) => d.startsWith('job-')),
     definition: () => template().Resources.TaskDefinition.Properties,
     failed: () => (saw().find((l) => l.startsWith('failed ')) || '').slice(7),
@@ -252,17 +269,74 @@ test('the job stack is named after the main stack, its tags name both, and nothi
   assert.equal(Buffer.from(secret['.credentials_rsaparams'], 'base64').toString(), 'content of .credentials_rsaparams');
 });
 
-test('the launcher and the task use the same version, though the live one changes in between', async () => {
-  const t = setup({ plan: { report: { services: [redis] } } });
-  await t.deliver();
-  t.objects.live = '2.340.0-ba9876543210\n';
-  Object.assign(t.job, { status: 'queued', steps: [] });
-  await t.deliver();
-  assert.deepEqual(t.of('s3.get'), ['live', `versions/${VERSION}/launcher.tar.gz`], 'read and fetched once per copy');
-  for (const put of t.of('putSecret')) {
-    const { archive: link } = JSON.parse(gunzipSync(Buffer.from(put.SecretString, 'base64')));
-    assert.equal(link, `https://signed.example/versions/${VERSION}/task.tar.gz?for=900`);
-  }
+// Which version of the patched runner a job gets.
+const [V1, V2, V3] = [VERSION, '2.340.0-ba9876543210', '2.341.0-00112233aabb'];
+const published = (t) => { for (const v of [V1, V2, V3]) t.objects[`versions/${v}/launcher.tar.gz`] = archive; return t; };
+const CANARY = { repo: 'zeroae/canary' };
+
+test('a job uses one version from the launcher to its task, though the pointer changes while it starts', async () => {
+  const t = published(setup({ plan: { report: { services: [redis] } }, meanwhile: (objects) => { objects.live = `${V2}\n`; } }));
+  assert.equal(await t.next(), V1);
+  assert.deepEqual(t.fetched(), [V1]);
+  const { archive: link } = JSON.parse(gunzipSync(Buffer.from(t.of('putSecret')[0].SecretString, 'base64')));
+  assert.equal(link, `https://signed.example/versions/${V1}/task.tar.gz?for=900`);
+  assert.equal(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'CI_RUNNER_VERSION').Value, V1);
+});
+
+test('the next job of the same launcher copy gets the version that is live by then, and a version is fetched once', async () => {
+  const t = published(setup());
+  assert.equal(await t.next(), V1);
+  assert.equal(await t.next(), V1);
+  assert.deepEqual(t.fetched(), [V1]);
+  t.objects.live = `${V2}\n`;
+  assert.equal(await t.next(), V2);
+  assert.deepEqual(t.fetched(), [V1, V2]);
+});
+
+test('only the canary repo\'s jobs get the candidate, and the live version when there is none', async () => {
+  const t = published(setup({ canary: 'canary' }));
+  assert.equal(await t.next(CANARY), V1);
+  t.objects.candidate = `${V2}\n`;
+  assert.equal(await t.next(CANARY), V2);
+  assert.equal(await t.next(), V1);
+  assert.equal(await t.next({ repo: 'zeroae/canary-two' }), V1);
+  delete t.objects.candidate;
+  assert.equal(await t.next(CANARY), V1);
+  assert.deepEqual(t.fetched(), [V1, V2], 'each fetched once');
+});
+
+test('without a canary repo no job looks at the candidate', async () => {
+  const t = published(setup());
+  t.objects.candidate = `${V2}\n`;
+  assert.equal(await t.next(CANARY), V1);
+  assert.ok(!t.of('s3.get').includes('candidate'));
+});
+
+test('a candidate that can\'t be read fails the canary repo\'s launch, which is retried, and no other repo\'s', async () => {
+  const t = published(setup({ canary: 'canary' }));
+  t.objects.candidate = Object.assign(new Error('Access Denied'), { name: 'AccessDenied' });
+  assert.equal(await t.next(CANARY), 'the candidate can\'t be read: Access Denied');
+  assert.equal(t.of('runTask').length, 0);
+  assert.equal(await t.next(), V1);
+});
+
+test('a launcher copy keeps only the versions that the pointers name', async () => {
+  const t = published(setup({ canary: 'canary' }));
+  // What a copy that was cut off left in the same place.
+  fs.mkdirSync(path.join(t.tmp, 'ci-runner-services', 'job-left'), { recursive: true });
+  t.objects.candidate = V2;
+  await t.next();
+  await t.next(CANARY);
+  assert.deepEqual(t.unpacked(), [V1, V2]);
+  t.objects.candidate = V3;
+  await t.next(CANARY);
+  assert.deepEqual(t.unpacked(), [V1, V3]);
+  // V3 passes: it goes live, and there is no candidate any more.
+  t.objects.live = V3;
+  delete t.objects.candidate;
+  assert.equal(await t.next(CANARY), V3);
+  assert.deepEqual(t.unpacked(), [V3]);
+  assert.deepEqual(t.fetched(), [V1, V2, V3]);
 });
 
 test('an ordinary job never fetches the patched runner, on EC2 even with the service label', async () => {

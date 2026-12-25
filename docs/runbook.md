@@ -55,7 +55,7 @@ with no changes does nothing. `make deploy` never passes parameters, so a new
 stack takes the defaults (`SpotVcpuCap` 24, `OnDemandVcpuCap` 8,
 `FargateSpotVcpuCap` 48, `FargateVcpuCap` 8, `AppName`
 `zeroae-ci-runner`, `RunnerGroup` `ci-runner`, `LogRetentionDays` 30,
-`ExistingOidcProviderArn` empty), and an existing stack keeps whatever values
+`ExistingOidcProviderArn` empty, `CanaryRepo` empty), and an existing stack keeps whatever values
 it already has. In `zeroae-code` GitHub's OIDC provider already exists, so
 the first deploy that adds the image push must pass its ARN (see "Push the
 image to ECR"); an empty value would try to create a second provider for the
@@ -90,6 +90,20 @@ budget for a test, restore it explicitly, as above. To see the current values:
 ```bash
 $AWS cloudformation describe-stacks --stack-name ci-runner \
   --query 'Stacks[0].Parameters' --output table
+```
+
+`CanaryRepo` names the repo whose service jobs try a candidate of the patched
+runner (see "Publish, prove or roll back the patched runner"). Give its name
+without the org, spelled as on GitHub. Empty, no repo gets a candidate, and no
+proof can pass. The name must not be written in this repo, so take it from the
+wizard's `.env`, and leave the parameter's value out of anything you post:
+
+```bash
+. ./.env
+$AWS cloudformation deploy --stack-name ci-runner \
+  --template-file build/template.yaml --s3-bucket "$B" --s3-prefix ci-runner \
+  --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
+  --parameter-overrides CanaryRepo="$CI_RUNNER_CANARY_REPO"
 ```
 
 Before raising a budget, check its quota still covers it (see "Measured
@@ -518,13 +532,14 @@ The bucket isn't versioned, so that empties it. A stack created again with
 the same name and account would try to create the same bucket name and fail
 while the old one remains.
 
-## Publish or roll back the patched runner
+## Publish, prove or roll back the patched runner
 
 The **patched runner** is GitHub's runner with our patch, for service jobs
 (see "The patched runner" in [stack.md](stack.md)). Its versions sit in the
-stack's bucket `RunnerBucketName`, and the object `live` names the one in use.
-Publishing and rolling back never deploy the stack. Both need Docker, for the
-.NET SDK, and work from an x64 or an arm64 machine.
+stack's bucket `RunnerBucketName`. The object `live` names the one in use, and
+`candidate` the one under test, which only the canary repo's service jobs use.
+None of this deploys the stack. Publishing needs Docker, for the .NET SDK, and
+works from an x64 or an arm64 machine.
 
 **GitHub sets a deadline.** It stops giving jobs to a runner 63 days after a
 newer version is available, or sooner for a critical security fix. Publish an
@@ -535,10 +550,10 @@ update before then: nothing does it for you yet.
 1. To move to a newer GitHub release, put its version, commit and x64 SHA-256
    in `patched-runner/release.env` (the file says where each comes from;
    `gh release list -R actions/runner -L 3` shows the newest).
-2. Build, test, publish and make it live, in about 6 minutes:
+2. Build, test and publish it, in about 6 minutes. Nobody uses it yet:
 
    ```bash
-   make runner-publish
+   make runner-publish      # ends with "published: <version>"
    make runner-versions     # every published version, oldest first; one says "live"
    ```
 
@@ -558,7 +573,64 @@ git -C build/patched-runner/src add -N .
 git -C build/patched-runner/src diff -- src/Runner.Listener src/Test > patched-runner/listener.patch
 ```
 
-**Roll back** to any published version, at once:
+**Prove it**, with a real service job in the canary repo. This uses the live
+stack, so agree who holds it first (see "Proving a change live"):
+
+1. Make it the candidate. From then on every service job of the canary repo runs
+   on it, and no other repo's:
+
+   ```bash
+   make runner-candidate VERSION=<version>
+   ```
+
+2. Start the proof, which waits up to 20 minutes for the job:
+
+   ```bash
+   make runner-prove VERSION=<version>
+   gh run list --workflow patched-runner.yml --event workflow_dispatch --limit 1
+   gh run watch <run id> --exit-status
+   ```
+
+   Its log ends with `proof passed`, or with the reason and `proof failed`. It
+   doesn't link to the job, since this repo's logs are public: `make canary-runs`
+   lists the canary repo's runs. Until the GitHub App for the proof exists
+   ([#87](https://github.com/zeroae/ci-runner/issues/87) has the owner's steps),
+   the proof fails with `PROOF_APP_ID is not set`. Start the job by hand
+   instead, and look at how it ends:
+
+   ```bash
+   . ./.env
+   gh workflow run patched-runner-proof.yml --repo "zeroae/$CI_RUNNER_CANARY_REPO" -f version=<version>
+   make canary-runs
+   ```
+
+3. If it passed, make it live. The next service job of every repo uses it; a job
+   that has started keeps its version to its end:
+
+   ```bash
+   make runner-live VERSION=<version>
+   ```
+
+4. Passed or not, end the test:
+
+   ```bash
+   make runner-candidate-clear
+   ```
+
+**The proof needs, once:**
+
+- the stack's parameter `CanaryRepo` (see "Deploy and update the stack"). Without
+  it the job runs on the live version, and fails for that.
+- the workflow [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml)
+  in the canary repo, in `.github/workflows/` on `main`. Copy it again when it
+  changes here.
+
+**A patch that needs a newer launcher fails its proof until that launcher is
+deployed**, because the job goes through the live one. The version stays off
+meanwhile. Deploy, then prove it again: it needs no new build.
+
+**Roll back** to any published version, at once. The next service job uses it,
+with no launcher restart:
 
 ```bash
 make runner-versions
@@ -602,17 +674,7 @@ When it says that the record does not end with the live version, run
 `make runner-live VERSION=<the live version>`, which adds the entry. Before
 the first change of version there is no record yet, so there is nothing to
 clean by. A refused mark stays when its version is removed. Don't make a
-version older than 90 days live while a clean-up runs.
-
-A running copy of the launcher keeps the version it fetched at its first
-service job; new copies take the live one. To make every service job use it from
-now on, replace the running copies. Any configuration change does that, and the
-next deploy that changes the function brings its description back:
-
-```bash
-$AWS lambda update-function-configuration --function-name ci-runner-launcher \
-  --description "restarted $(date -u +%FT%TZ) for another patched runner" >/dev/null
-```
+version older than 90 days live, or the candidate, while a clean-up runs.
 
 If an upload stops halfway, the next `make runner-publish` refuses and prints
 the command that removes the half. The bucket has `DeletionPolicy: Retain`, so
