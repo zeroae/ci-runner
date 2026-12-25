@@ -3,7 +3,7 @@
 // as its workflow does, on a fake GitHub. Each test reads the issues afterwards.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { LIVE, NEW, RUN, BOT, RELEASES, failed, setup, run } = require('./update-run.js');
+const { OURS, LIVE, NEW, RUN, BOT, RELEASES, done, failed, setup, run } = require('./update-run.js');
 
 const releases = (...names) => RELEASES.filter((r) => names.includes(r.tag_name.slice(1)));
 
@@ -214,6 +214,40 @@ test('an old run that would put an older release live neither opens nor closes t
   w.broken = undefined;
   assert.equal((await run(w, { again: first })).results.report, 'success');
   assert.deepEqual([w.github.issues, w.github.comments], before);
+});
+
+// An old run that failed at `prove` or `decide`, whose failed jobs are run again once
+// a later run has put a newer release live. `then` changes the world in between.
+async function runAgain(broken, input, then = () => {}) {
+  const w = setup({ broken, proof: () => (broken ? done() : failed('no')) });
+  const first = await run(w, input);
+  assert.deepEqual(first.failed, [broken ? 'decide' : 'prove']);
+  Object.assign(w, { broken: undefined, newest: '2.341.0', proof: () => done() });
+  await run(w);
+  assert.deepEqual([w.bucket.live, w.github.open()], [`2.341.0-${OURS}`, []]);
+  const before = structuredClone([w.github.issues, w.github.comments]);
+  w.proof = () => failed('not the candidate');
+  then(w);
+  const again = await run(w, { ...input, again: first });
+  assert.equal(again.results.report, 'success', again.say);
+  return { w, again, before };
+}
+
+test('an old run that fails again, or finds its version refused, leaves the issue alone once a newer release is live', async () => {
+  const failing = await runAgain();
+  assert.deepEqual(failing.again.failed, ['prove']);
+  assert.deepEqual([failing.w.github.issues, failing.w.github.comments], failing.before);
+
+  const refused = await runAgain('list', {}, (w) => w.bucket.refused.push(NEW));
+  assert.equal(refused.again.next, 'refused');
+  assert.deepEqual([refused.w.github.issues, refused.w.github.comments], refused.before);
+});
+
+test('an old run that fails again is reported if the live version can\'t be read, or if a person named its release', async () => {
+  const unread = await runAgain(undefined, {}, (w) => { w.broken = 'list'; });
+  assert.match(unread.w.github.open()[0].body, /2\.340\.0 failed at \*\*proving\*\*/);
+  const named = await runAgain(undefined, { release: '2.340.0' });
+  assert.match(named.w.github.open()[0].body, /2\.340\.0 failed at \*\*proving\*\*/);
 });
 
 test('an update to a named release that fails names that release, and a mistyped one is not repeated', async () => {

@@ -1028,6 +1028,10 @@ up to date:
   stays as it is, as it does after a proof by hand and after a run that stopped because
   `main` has newer files or a newer release is live. When that older version goes live,
   an open issue stays open and gives the new live version and its date; none is opened.
+- An old run whose failed jobs are run again leaves the issue as it is when a newer
+  release than its own is live, whether it fails once more or finds its version refused.
+  Not if a person named its release, or if the live version can't be read: then it
+  reports as any run does.
 - When GitHub's list of releases can't be read, nobody knows whether a named release is
   the newest. A refused version is still reported then, and no issue is closed.
 - A `tidy` that fails after a version went live opens nothing and doesn't keep the
@@ -1115,7 +1119,7 @@ runbook says what they mean to the owner.
 - `live` replaces only the pointer it read (`If-Match`), so two changes at once
   can't undo each other unseen. It writes the pointer first and the entry
   second. The pointer's metadata holds the entry, so if the second write fails,
-  the command fails, and the next `live` adds the missing entry.
+  the command only warns, and the next `live` adds the missing entry.
 - A version needed help (`helped=yes`) if a person made it live, or if its hash
   isn't the hash of the version it replaced: our own files changed.
 - `publish --update <folder>` is for the update: it replaces an upload that stopped

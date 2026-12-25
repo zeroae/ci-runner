@@ -87,6 +87,13 @@ async function report({ fetch, env, now, explain }) {
   const { end, where } = outcome(needs);
   if (end === 'outdated') { explain('main has newer files of ours, or a newer release is live: this run is outdated, and the issue stays as it is'); return; }
   const version = like(VERSION, output('find', 'version'));
+  const live = like(VERSION, output('current', 'live'));
+  // "Re-run failed jobs" on an old run, after a later one: this says nothing of the
+  // newest release. Once a version went live, nothing asks which one is.
+  if (!env.NAMED && end !== 'live' && live && version && isNewer(releaseOf(live), releaseOf(version))) {
+    explain(`${live} is live, of a newer release than ${version}: the issue stays as it is`);
+    return;
+  }
 
   // The newest hundred go back years. The issue is made without them if need be.
   const wanted = end === 'failed' || end === 'refused' || env.NAMED;
@@ -141,7 +148,7 @@ async function report({ fetch, env, now, explain }) {
       MARK,
       `${what} [This run](${runUrl}) has the log.`,
       ...(end !== 'live' && (tidied === 'failure' || tidied === 'cancelled') ? ['The candidate was not cleared either, so the canary repo\'s service jobs may still use it: `make runner-candidate-clear`.'] : []),
-      deadline(like(VERSION, output('current', 'live')), like(/^\d{4}-\d{2}-\d{2}$/, output('deadline', 'stops')), releases, now()),
+      deadline(live, like(/^\d{4}-\d{2}-\d{2}$/, output('deadline', 'stops')), releases, now()),
       `**What to do:** "When the update opens an issue" in [the runbook](${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/blob/main/docs/runbook.md#when-the-update-opens-an-issue) has the steps.`,
       'Each update that fails writes this text anew, so put notes in a comment. The issue closes by itself once the patched runner is up to date.',
     ].join('\n\n'),

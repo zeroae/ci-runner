@@ -590,7 +590,7 @@ files started a run of its own.
 
 **So does a run that would go back to an older GitHub release**, just before it puts
 its version live. Its log says `is live, of a newer release`, and the issue stays as it
-is. A release that you named may be older.
+is, also if the run fails before that. A release that you named may be older.
 
 **Hold the updates** while someone proves a branch on the live stack: an update
 takes over the candidate, and its proof would run through that branch's launcher.
