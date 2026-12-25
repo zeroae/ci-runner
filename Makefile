@@ -82,7 +82,9 @@ runner-candidate: ## Have the canary repo's service jobs try a published patched
 runner-candidate-clear: ## Have the canary repo's service jobs use the live patched runner again
 	$(RUNNER) clear-candidate
 
+# Without a version, the workflow would run a whole update.
 runner-prove: ## Start the workflow that proves the candidate, VERSION, with the canary repo's service job
+	@test -n "$(VERSION)" || { echo "give the version to prove: make runner-prove VERSION=<version>" >&2; exit 1; }
 	gh workflow run patched-runner.yml --ref main -f version=$(VERSION)
 
 runner-live: ## Make a published patched runner live, a newer or an earlier one, e.g. VERSION=2.339.1-0123456789ab. Going back refuses the one it leaves
