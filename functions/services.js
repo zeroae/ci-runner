@@ -113,6 +113,10 @@ function wordsOf(text) {
   return word === undefined ? words : [...words, word];
 }
 
+// A service's command: as words. On EC2 it ends docker's arguments, which GitHub's
+// runner trims, so a newline at its end is lost there.
+const commandOf = ({ command = '' }) => wordsOf(command.trimEnd());
+
 // Whether CloudFormation would replace something in one of these texts, with the
 // launcher's rights, if it were in a template.
 const resolves = (...texts) => texts.some((text) => /\{\{\s*resolve/i.test(text));
@@ -217,7 +221,7 @@ function refusal({ container, services, error }, arch) {
       if (!Object.keys(env).every((name) => /^[\w.-]+$/.test(name))) return `the service ${id} sets env with a name that is not made of letters, digits, _, . and -`;
       const { problem } = healthOf({ options });
       if (problem) return `the service ${id} ${problem}`;
-      if (resolves(command, ...wordsOf(command))) return `the service ${id} sets command ${RESOLVES}`;
+      if (resolves(command, ...commandOf({ command }))) return `the service ${id} sets command ${RESOLVES}`;
       if (resolves(entrypoint)) return `the service ${id} sets entrypoint ${RESOLVES}`;
       const volumeProblem = volumesProblem(volumes);
       if (volumeProblem) return `the service ${id} sets volumes ${volumeProblem}`;
@@ -261,23 +265,32 @@ function stoppedBefore(task, checked) {
   return ids.length ? [`${ids.length > 1 ? 'one of the ' : 'the '}${plural(ids, 'stopped', 'stopped')} while the job waited for its services to be healthy`] : [];
 }
 
+// What a service that ECS can't start is told with, in place of ECS's reason, which
+// quotes its settings; nothing for one that sets none, or that started.
+const START_SETTINGS = ['entrypoint', 'command', 'volumes'];
+const START_ERRORS = /no such file or directory|permission denied|executable file not found in \$PATH|exec format error|not a directory|is a directory|read-only file system/g;
+function unstartable({ name, reason = '' }, services) {
+  const settings = START_SETTINGS.filter((s) => (services.find(({ id }) => id === name) || {})[s]?.length);
+  if (!settings.length || !reason.startsWith('CannotStartContainerError')) return undefined;
+  const error = (reason.match(START_ERRORS) || []).pop();
+  return `the service ${name} could not be started${error ? ` (${error})` : ''}: check its ${settings.join(' and ')}`;
+}
+
 // Why a task that has ended did, in ECS's words, or nothing for one that may
 // still run the job. One told to stop may: its runner has not ended yet.
-function endOf(task, checked) {
+function endOf(task, checked, services) {
   if (!task || !(task.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(task.lastStatus))) return undefined;
   const containers = task.containers || [];
-  // ECS quotes the settings that a service can't be started with. The system's own
-  // reason comes last.
-  const unstartable = containers.filter((c) => c.name !== RUNNER && /^CannotStartContainerError/.test(c.reason));
-  if (unstartable.length) {
-    return unstartable.map((c) => `the service ${c.name} could not be started: ${c.reason.split(': ').pop()}. Check its entrypoint:, command: and volumes:`).join('; ');
-  }
+  const ours = containers.map((c) => unstartable(c, services)).filter(Boolean);
+  // The task then has the same reason.
+  const stoppedReason = ours.length && /^CannotStartContainerError/.test(task.stoppedReason) ? '' : task.stoppedReason || task.stopCode || 'no reason given';
   const runner = containers.find((c) => c.name === RUNNER);
   return [
-    task.stoppedReason || task.stopCode || 'no reason given',
+    ...(stoppedReason ? [stoppedReason] : []),
+    ...ours,
     // The container a task fails for has the task's own reason.
     ...stoppedBefore({ ...task, containers }, checked),
-    ...containers.filter((c) => c.reason && !(task.stoppedReason || '').includes(c.reason)).map((c) => `${c.name}: ${c.reason}`),
+    ...containers.filter((c) => c.reason && !unstartable(c, services) && !(task.stoppedReason || '').includes(c.reason)).map((c) => `${c.name}: ${c.reason}`),
     ...(runner && Number.isInteger(runner.exitCode) ? [`the runner exited with code ${runner.exitCode}`] : []),
   ].join('; ');
 }
@@ -346,7 +359,7 @@ function jobTemplate(name, services, { cpu, memory }, env) {
           ...services.map((service) => {
             const entries = entriesOf(service);
             const { check } = healthOf(service);
-            const words = wordsOf(service.command || '');
+            const words = commandOf(service);
             return { Name: service.id, Image: service.image, Essential: false, LogConfiguration,
               Environment: always(entries.map((e) => e.name)), Secrets: entries.map((e) => fromSecret(e.name, e.entry)),
               // One program, as on EC2. ECS then drops the image's default command.
@@ -498,12 +511,13 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // the assignment still lasts for minutes, so only GitHub and the task tell how it
   // went. Answers how the handoff ended, or throws the reason if the job is still to
   // be failed.
-  // ECS starts the task's runner once the `checked` services are healthy, for which
+  // ECS starts the task's runner once the services with a health check are healthy, for which
   // nothing in the task can fail the job. Until then this runner keeps its session
   // too, so that GitHub tells it of a cancellation. A runner that connects before
   // the session is released tries again 30 s later.
-  async function takeover(held, task, checked, { request, runnerId, readJob, remaining }) {
+  async function takeover(held, task, services, { request, runnerId, readJob, remaining }) {
     const began = now();
+    const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
     let released = false;
     // Those that ECS has not shown as healthy, by its last word.
     let waiting = checked;
@@ -516,7 +530,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     while (remaining() > WATCH_MARGIN_MS) {
       // The task is read first: a job with no step after its task's end gets none.
       const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
-      const end = endOf(shown, checked);
+      const end = endOf(shown, checked, services);
       const health = checkedIn(shown, checked);
       if (health.length) waiting = health.filter((c) => c.healthStatus !== 'HEALTHY').map((c) => c.name);
       // ECS shows a service's health up to 10 s late, but not that it started the
@@ -662,8 +676,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
       task = startedTask(await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }));
-      const checked = report.services.filter((s) => healthOf(s).check).map((s) => s.id);
-      return await ended(await takeover(held, task, checked, launch));
+      return await ended(await takeover(held, task, report.services, launch));
     } catch (e) {
       const why = String(e.message || e);
       return given ? await ended(await giveUp(held, why, launch)) : { failure: why };

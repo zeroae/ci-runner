@@ -470,6 +470,8 @@ const serviceWith = async (settings) => {
 test('command: replaces the image\'s default arguments, split into words as options: is', async () => {
   for (const [command, words] of [
     ['redis-server --appendonly yes', ['redis-server', '--appendonly', 'yes']],
+    // As YAML's | and > end one: GitHub's runner trims docker's arguments, which end with it.
+    ['redis-server\n--appendonly yes\n', ['redis-server\n--appendonly', 'yes']],
     // What .NET 8 on Linux gives a program, as for options: above.
     ['sh -c "echo \'a  b\' | grep $X" \'one two\' a\\"b ""', ['sh', '-c', "echo 'a  b' | grep $X", "'one", "two'", 'a"b', '']],
   ]) {
@@ -491,7 +493,7 @@ test('entrypoint: replaces the image\'s start program, and is one program name, 
 });
 
 test('a command: of spaces only leaves the image\'s own, as on EC2', async () => {
-  assert.ok(!('Command' in await serviceWith({ command: ' \t ' })));
+  for (const command of [' \t ', '\n']) assert.ok(!('Command' in await serviceWith({ command })));
 });
 
 test('services share a named volume, which the job\'s steps find at /mnt/services/<name>, and :ro is for the service only', async () => {
@@ -652,13 +654,9 @@ test('a job stack that can\'t be made, or a task that ECS refuses, fails the acc
 
 // ECS's words for a task that ends, once it has stopped or is about to.
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
-const EXEC = 'CannotStartContainerError: ResourceInitializationError: failed to create new container runtime task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "/bin/s3cret -c": stat /bin/s3cret -c: no such file or directory';
 for (const [what, task, why] of [
   ['can\'t start, for a wrong image name', { desiredStatus: 'STOPPED', lastStatus: 'PENDING', stopCode: 'TaskFailedToStart', stoppedReason: PULL, containers: [{ name: 'cache', reason: PULL }, { name: 'runner' }] },
     `The job's task ended before its first step: ${PULL}`],
-  // As seen live on 2026-12-25 for an entrypoint: of two words.
-  ['can\'t start a service with its settings', { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: EXEC, containers: [{ name: 'runner' }, { name: 'cache', reason: EXEC }] },
-    'The job\'s task ended before its first step: the service cache could not be started: no such file or directory. Check its entrypoint:, command: and volumes:'],
   ['finds no capacity', { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Capacity is unavailable at this time.' },
     'The job\'s task ended before its first step: Capacity is unavailable at this time.'],
   ['stops with its runner', { desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name: 'cache', exitCode: 137, reason: 'OutOfMemoryError: container killed' }, { name: 'runner', exitCode: 22 }] },
@@ -671,6 +669,25 @@ for (const [what, task, why] of [
     assert.deepEqual(t.saw().slice(1), ['release', `failed ${why}`]);
     assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why, task: TASK, version: VERSION }]);
     assert.deepEqual(t.sent, [], 'GitHub never queues it again');
+  });
+}
+
+// ECS's words for an entrypoint: that isn't in the image, as seen live on 2026-12-25.
+const cannotStart = (why) => `CannotStartContainerError: ResourceInitializationError: failed to create new container runtime task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: ${why}`;
+for (const [what, settings, reason, others, why] of [
+  ['its settings', { entrypoint: '/bin/s3cret -c', volumes: ['a:/s3cret'] }, cannotStart('exec: "/bin/s3cret -c": stat /bin/s3cret -c: no such file or directory'), [],
+    'the service cache could not be started (no such file or directory): check its entrypoint and volumes'],
+  ['a reason that ends otherwise', { command: 's3cret' }, cannotStart('exec: "s3cret": permission denied: unknown'), [{ name: 'web', exitCode: 137, reason: 'OutOfMemoryError: container killed' }],
+    'the service cache could not be started (permission denied): check its command; web: OutOfMemoryError: container killed'],
+  ['a reason nobody knows yet', { command: 's3cret' }, cannotStart('exec: "s3cr'), [], 'the service cache could not be started: check its command'],
+  ['nothing of its own', {}, cannotStart('exec: "/entry.sh": permission denied'), [], cannotStart('exec: "/entry.sh": permission denied')],
+]) {
+  test(`a service that can't be started, with ${what}, fails the job by name, without the values that ECS quotes`, async () => {
+    const task = { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: reason, containers: [{ name: 'runner' }, { name: 'cache', reason }, ...others] };
+    const t = setup({ plan: { report: { services: [{ ...redis, ...settings }] } }, watch: Infinity, task });
+    await t.deliver();
+    assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
+    assert.equal(t.logs[0].why, t.failed());
   });
 }
 

@@ -673,8 +673,8 @@ What it does, in order:
    release its session at once, or, if a service has a health check, when they are
    all healthy (below). A task that ends first (a wrong image name, no
    capacity) fails the job with ECS's reason, but for a service that can't be started:
-   there ECS quotes the settings, so the message keeps only the system's own reason,
-   which comes last. One told to stop but still running,
+   there ECS quotes the settings, so the message names those it sets and keeps only the
+   system's error, such as `permission denied`. One told to stop but still running,
    as in a Spot reclaim's 2-minute warning, has not ended.
 8. Stops the task (`StopTask`) of a job that failed or was cancelled before its
    first step: its services, or its wait for them, would go on. If it can't, the
@@ -1009,7 +1009,10 @@ doesn't know one still runs the jobs without it, and refuses the others by name.
 `settings` names what is set but not given: `credentials`. A version from before
 `env:` was supported names all six there, and the launcher refuses those by name
 too. So the launcher and the patched runner can be deployed or rolled back one
-without the other. A service whose image is empty is left out, as GitHub
+without the other. With a version from before `volumes.py`, though, a job that sets
+`command:` or `entrypoint:` fails in its task unless GitHub has switched them on, and
+steps need `sudo` to write to a volume: publish the patched runner before the launcher
+that takes these settings, and don't roll it back further. A service whose image is empty is left out, as GitHub
 does. If the services don't evaluate, `error` is GitHub's message, with the
 job's secrets masked. The runner refuses nothing itself: what is unsupported is
 the launcher's to decide.
