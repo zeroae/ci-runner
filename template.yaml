@@ -982,9 +982,9 @@ Resources:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
-          # Only image.yml on this repo's main (a push, the schedule or a
-          # dispatch there). Any other branch, a pull request, a tag or
-          # another repo has a different sub.
+          # Only image.yml and patched-runner.yml on this repo's main (a push,
+          # the schedule or a dispatch there). Any other branch, a pull request,
+          # a tag, another repo or a job in an environment has a different sub.
           - Effect: Allow
             Principal:
               Federated: !If [CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]
@@ -1018,6 +1018,22 @@ Resources:
                   - ecr:BatchGetImage
                   - ecr:GetDownloadUrlForLayer
                 Resource: !GetAtt ImageRepository.Arn
+              # The weekly update of the patched runner (patched-runner/publish.sh).
+              # It sees the refused marks in the bucket's listing, and never writes
+              # or removes one: that is a person's to do.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt RunnerBucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: [!Sub "${RunnerBucket.Arn}/live", !Sub "${RunnerBucket.Arn}/candidate", !Sub "${RunnerBucket.Arn}/record/*"]
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: [!Sub "${RunnerBucket.Arn}/versions/*", !Sub "${RunnerBucket.Arn}/live", !Sub "${RunnerBucket.Arn}/candidate", !Sub "${RunnerBucket.Arn}/record/*"]
+              # Old versions and the candidate, but never the live pointer.
+              - Effect: Allow
+                Action: s3:DeleteObject
+                Resource: [!Sub "${RunnerBucket.Arn}/versions/*", !Sub "${RunnerBucket.Arn}/candidate"]
 
   # Each build tags one image index (:latest and :<date>-<sha>), and the
   # rule keeps the last 4 of those. It counts only tagged images: the index's
@@ -1251,7 +1267,7 @@ Outputs:
     Description: The repo variable ECR_IMAGE, which image.yml pushes to on main.
     Value: !GetAtt ImageRepository.RepositoryUri
   ImagePushRoleArn:
-    Description: The repo variable AWS_IMAGE_PUSH_ROLE_ARN, which image.yml assumes on main.
+    Description: The repo variable AWS_IMAGE_PUSH_ROLE_ARN, which image.yml and patched-runner.yml assume on main.
     Value: !GetAtt ImagePushRole.Arn
   ClusterName:
     Value: !Ref RunnerCluster
@@ -1266,7 +1282,7 @@ Outputs:
     Description: The artifact broker, which a job invokes for a presigned URL.
     Value: !Ref ArtifactBrokerFunction
   RunnerBucketName:
-    Description: The patched runner's published versions, and the pointers to the live one and the candidate (docs/runbook.md).
+    Description: The repo variable RUNNER_BUCKET, the patched runner's published versions and the pointers to the live one and the candidate (docs/runbook.md).
     Value: !Ref RunnerBucket
   ArtifactBucketName:
     Description: The artifact store's bucket, reachable only through the stack's VPC.

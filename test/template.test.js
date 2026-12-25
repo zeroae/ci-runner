@@ -59,14 +59,31 @@ test('the image push role trusts only zeroae/ci-runner\'s main, through whicheve
   assert.doesNotMatch(trust, /StringLike|\*/, 'no wildcard in the trust');
 });
 
+const publishing = () => resource('ImagePushRole').split('PolicyDocument:')[2].split(/\n {14}- Effect: /).slice(1);
+
 test('the image push role may push only to the stack\'s image repo', () => {
-  const policy = resource('ImagePushRole').split('PolicyDocument:')[2];
-  const statements = policy.split(/\n {14}- Effect: /).slice(1);
+  const statements = publishing().filter((s) => /ecr:/.test(s));
   assert.equal(statements.length, 2);
   assert.match(statements[0], /^Allow\n {16}Action: ecr:GetAuthorizationToken\n {16}Resource: "\*"/);
-  assert.match(statements[1], /Resource: !GetAtt ImageRepository\.Arn\n$/);
+  assert.match(statements[1], /Resource: !GetAtt ImageRepository\.Arn(\n {14}#.*)*\n?$/);
   assert.doesNotMatch(statements[1], /ecr:\*|Delete|SetRepositoryPolicy|PutLifecyclePolicy/);
   assert.match(statements[1], /ecr:PutImage/);
+});
+
+// What publish.sh does as the weekly update, and no more: it never deletes the
+// live pointer, and never writes or removes a refused mark.
+test('the same role may do on the runner bucket what the update does, and nothing else', () => {
+  const list = (v) => v.replace(/^\[|\]$/g, '').split(', ');
+  const rights = publishing().filter((s) => !/ecr:/.test(s)).map((s) => {
+    const [, actions, resources] = s.match(/^Allow\n {16}Action: (.+)\n {16}Resource: (.+)(?:\n {14}#.*)*\n?$/);
+    return [list(actions), list(resources).map((r) => r.replace(/^!Sub "\$\{RunnerBucket\.Arn\}(.*)"$/, '$1'))];
+  });
+  assert.deepEqual(rights, [
+    [['s3:ListBucket'], ['!GetAtt RunnerBucket.Arn']],
+    [['s3:GetObject'], ['/live', '/candidate', '/record/*']],
+    [['s3:PutObject'], ['/versions/*', '/live', '/candidate', '/record/*']],
+    [['s3:DeleteObject'], ['/versions/*', '/candidate']],
+  ]);
 });
 
 test('the image repo keeps the last 4 tagged images', () => {

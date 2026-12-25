@@ -11,7 +11,8 @@ functions/<name>.js         one Lambda each: one CommonJS file, no npm deps. clo
 test/<name>.test.js         node --test tests, run against functions/<name>.js
 scripts/build-template.js   template.yaml -> build/template.yaml (git-ignored)
 patched-runner/             GitHub's runner with our patch, for service jobs: the patch, the
-                            task's start script and hook, their tests, build, publish and proof
+                            task's start script and hook, their tests, build, publish, proof and
+                            weekly update
 ```
 
 ## Adding a Lambda
@@ -854,6 +855,9 @@ an instance has no instance profile, so it can't pull from private ECR.
 
 The outputs `ImageRepositoryUri` and `ImagePushRoleArn` are the repo
 variables `ECR_IMAGE` and `AWS_IMAGE_PUSH_ROLE_ARN` that `image.yml` reads.
+`patched-runner.yml` assumes the same role, for the runner bucket (see "The weekly
+update" under "The patched runner"), and reads the output `RunnerBucketName` as the
+variable `RUNNER_BUCKET`.
 There is nothing to rotate: the push uses a short-lived OIDC token, and no
 AWS key or GitHub token is stored anywhere.
 
@@ -892,30 +896,39 @@ can be accepted in one place and run in a task that starts later
 launcher uses it for service jobs (see "A service job"). The runbook's "Publish,
 prove or roll back the patched runner" has the commands.
 
-- **`release.env`** names the GitHub release: version, commit and the x64
-  archive's SHA-256. The build checks all three.
 - **`listener.patch`** touches only the listener. Its logic is in the new file
   `Handoff.cs`, called from `Runner.cs` and `JobDispatcher.cs`; its tests are
   `HandoffL0.cs`, inside GitHub's own suite.
 - **`start.py`** and **`hook.js`** run in the task (below).
-- **`build.sh`** makes a version. **`publish.sh`** publishes it, which moves no
-  pointer, and moves the pointers.
-  `.github/workflows/patched-runner.yml` tests and builds it on the pull
-  requests that touch it.
-- **`prove.js`** proves a version (below).
+- **`build.sh`** makes a version, of GitHub's newest full release or of one it is
+  given. It asks GitHub for the release's commit and its x64 archive's SHA-256,
+  and checks both. **`publish.sh`** publishes a version, which moves no pointer,
+  and moves the pointers.
+- **`prove.js`** proves a version, and **`update.js`** decides what the weekly
+  update does (both below).
+- **`.github/workflows/patched-runner.yml`** runs the update on `main`. On a pull
+  request that touches `patched-runner/` or the workflow, it runs the scripts'
+  tests and GitHub's suite, and builds. For the other files it watches (the
+  Makefile, the S3 emulator's), it runs only the scripts' tests, so a GitHub
+  release that our patch doesn't fit can't fail them.
 
-**A version** is two files, because the listener runs without the worker and
-is a quarter of the size. Everything in them is GitHub's own build, but for
-our `Runner.Listener.dll` and `handoff/`:
+**A version** is two archives, because the listener runs without the worker and
+is a quarter of the size, and a record of the release. Everything in the archives
+is GitHub's own build, but for our `Runner.Listener.dll` and `handoff/`:
 
 | Object in `RunnerBucketName` | Holds |
 |---|---|
 | `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
 | `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
+| `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256}`, the last of the x64 archive. `build.sh` takes this JSON in place of a release, and then builds from exactly that. The versions made before the weekly update have none |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab`. Its metadata holds what the record says of it (below) |
 | `candidate` | the same for the version under test. There is no such object when nothing is |
 | `refused/<version>` | nothing: the mark itself says that someone rolled back from this version |
 | `record/<number>` | one entry per time a version went live, from `000001`. JSON: `{version, replaced, at, by}`, where `by` is `person` or `update`, and `replaced` is `none` for a first version |
+
+**Its name** is `<release>-<hash>`. The hash covers our own files that decide what
+it holds (`listener.patch`, `start.py`, `hook.js` and `build.sh`) and nothing of
+GitHub's, so two versions with the same hash differ only by the GitHub release.
 
 `functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
 `tar` or `gzip`. Downloading and unpacking it takes a new copy at 1,536 MiB
@@ -936,12 +949,41 @@ that a Spot reclaim can't fail it, and it fails unless `CI_RUNNER_VERSION` is th
 version under test. The proof runs through the live launcher, on purpose: a patch
 that needs a newer launcher fails until that launcher is deployed.
 
-The workflow `patched-runner.yml`, started by hand, runs it from the GitHub
+The workflow `patched-runner.yml` runs it, in an update or by hand, from the GitHub
 environment `runner-proof`, which admits only `main`. The environment holds a
 GitHub App's id and key (`PROOF_APP_ID`, `PROOF_APP_PRIVATE_KEY`) and the canary
 repo's name (`PROOF_CANARY_REPO`). The App may only read and write Actions, in the
 canary repo alone. This repo's own token can't start a job in another repo, and the
 `ci-runner` App would need that right in every repo it serves.
+
+**The weekly update.** `patched-runner.yml` runs it on `main`: each Monday, when a
+change under `patched-runner/` reaches `main`, and by hand. Each step is a job of
+its own, so a job's result says which step failed, and only the jobs that need a
+credential hold it:
+
+| Job | Does | Credential |
+|---|---|---|
+| `find` | finds the release, and names the version it makes with our files | none |
+| `decide` | looks at the bucket: the version is live or refused (nothing more happens), published but not live (it is proved again), or new | publishing role |
+| `patch` | applies the patch | none |
+| `test` | the scripts' tests, and GitHub's suite with ours in it | none |
+| `build` | builds the version | none |
+| `publish` | uploads it, unless an earlier run did, and makes it the candidate | publishing role |
+| `prove` | runs `prove.js` | the proof's App |
+| `live` | puts it live, only after a passed proof | publishing role |
+| `tidy` | clears the candidate, whatever became of the update, and removes old versions if a new one went live. If it fails, the update stands | publishing role |
+
+`update.js` makes the decisions, one command per job, and its header lists them.
+Its tests run the jobs in order on fakes, and on the real `publish.sh` with
+aws-emulator. The runs on `main` take turns, in one concurrency group: there is one
+candidate. `image.yml` is a workflow of its own, so neither can stop the other.
+
+The publishing role is `ImagePushRole` (see "The runner image in ECR"). On the
+runner bucket it may list, read the pointers and the record, write versions,
+pointers and record entries, and delete versions and the candidate. It can't delete
+the live pointer, and can't write or remove a refused mark. It doesn't trust a job
+in an environment, whose OIDC token has another `sub`, so `prove` can't publish and
+the other jobs can't reach the App's key.
 
 **Holding a job.** Run `<root>/bin/Runner.Listener run --jitconfig <config>`
 with `CI_HANDOFF_DIR` naming an empty folder, and with
@@ -1015,8 +1057,9 @@ runbook says what they mean to the owner.
   second. The pointer's metadata holds the entry, so if the second write fails,
   the command fails, and the next `live` adds the missing entry.
 - A version needed help (`helped=yes`) if a person made it live, or if its hash
-  isn't the hash of the version it replaced. `release.env` is part of the hash
-  today, so every new version counts as helped.
+  isn't the hash of the version it replaced: our own files changed.
+- `publish --update <folder>` is for the update: it replaces an upload that stopped
+  halfway, where a person is told to look first.
 - `clean` works from one listing of the bucket, so a candidate that isn't there
   is told apart from one that can't be read. It takes the version live before
   from the record's last entry, and removes nothing unless that entry is for

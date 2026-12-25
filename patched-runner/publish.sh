@@ -4,6 +4,10 @@
 #
 #   publish.sh publish [<folder>]  build the version, or take the folder build.sh made,
 #                                  then upload it. Nobody uses it yet
+#   publish.sh publish --update <folder>
+#                                  the same, but as the weekly update: it replaces an
+#                                  upload that stopped halfway, and a version that is
+#                                  already published is done
 #   publish.sh candidate <version> have the canary repo's service jobs try a published version
 #   publish.sh clear-candidate     have them use the live version again
 #   publish.sh live <version>      make a published version live, a newer or an earlier one.
@@ -23,6 +27,7 @@
 # In the stack's RunnerBucketName bucket:
 #   versions/<version>/launcher.tar.gz   what the launcher needs
 #   versions/<version>/task.tar.gz       what the job's task needs
+#   versions/<version>/release.json      the GitHub release it was built from
 #   live                                 the live version's name, and a newline
 #   candidate                            the same for the version under test, if there is one
 #   refused/<version>                    empty: someone rolled back from this version
@@ -30,6 +35,7 @@
 # launcher.tar.gz goes up last, so a version that has it is whole.
 #
 # Overrides: STACK PROFILE REGION RUNNER_BUCKET (BUCKET is the Makefile's deploy bucket)
+#            RELEASE (the GitHub release to build, not the newest: build.sh says how)
 #            NOW (the clock clean goes by, for the tests)
 set -euo pipefail
 
@@ -54,6 +60,10 @@ published() {
     | tr '\t' '\n' | sed -n "s|^versions/$1/||p"
 }
 
+usage() {
+  echo "usage: publish.sh publish [[--update] <folder>] | candidate <version> | clear-candidate | live [--update] <version> | list | refused <version> | record | clean" >&2; exit 2
+}
+
 is_name() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$ ]]; }
 
 check_name() {
@@ -67,6 +77,18 @@ refuse_published() {
     echo "$1 is already published, and is never overwritten. To make it live: publish.sh live $1" >&2; exit 1
   elif [[ -n $files ]]; then
     echo "an upload of $1 stopped halfway. Remove it, then publish again: ${aws[*]} s3 rm --recursive s3://$bucket/versions/$1/" >&2; exit 1
+  fi
+}
+
+# For the update, which nobody may be there to help. Two updates never overlap,
+# so half a version is what an earlier one left, and nobody uses it.
+make_way() {
+  check_name "$1"
+  local files; files=$(published "$1")
+  if grep -qx launcher.tar.gz <<<"$files"; then echo "$1 is already published"; exit 0; fi
+  if [[ -n $files ]]; then
+    "${aws[@]}" s3 rm --only-show-errors --recursive "s3://$bucket/versions/$1/"
+    echo "removed an upload of $1 that stopped halfway"
   fi
 }
 
@@ -207,14 +229,21 @@ clean() {
 
 case ${1:-} in
   publish)
-    if [[ -n ${2:-} ]]; then
+    if [[ ${2:-} == --update && -n ${3:-} ]]; then
+      dir=$3 version=$(basename "$3")
+      make_way "$version"
+    elif [[ ${2:-} == --update ]]; then usage
+    elif [[ -n ${2:-} ]]; then
       dir=$2 version=$(basename "$2")
       refuse_published "$version"
     else
-      version=$("$here/build.sh" version)
+      # Looked up once: GitHub's newest release could change before the build.
+      release=$("$here/build.sh" release "${RELEASE:-}")
+      version=$("$here/build.sh" version "$release")
       refuse_published "$version"
-      dir=$("$here/build.sh" build)
+      dir=$("$here/build.sh" build "$release")
     fi
+    upload "$version" release.json "$dir"
     upload "$version" task.tar.gz "$dir"
     upload "$version" launcher.tar.gz "$dir"
     echo "published: $version" ;;
@@ -252,5 +281,5 @@ case ${1:-} in
       has "versions/$v/launcher.tar.gz" || echo "$v removed refused"
     done ;;
   clean) clean ;;
-  *) echo "usage: publish.sh publish [<folder>] | candidate <version> | clear-candidate | live [--update] <version> | list | refused <version> | record | clean" >&2; exit 2 ;;
+  *) usage ;;
 esac

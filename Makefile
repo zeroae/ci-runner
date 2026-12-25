@@ -6,7 +6,7 @@ AWS      = aws --profile $(PROFILE) --region $(REGION)
 # The deploy bucket, made outside the stack (docs/runbook.md). Looked up only when used.
 BUCKET  ?= $(STACK)-deploy-$(shell $(AWS) sts get-caller-identity --query Account --output text)
 
-.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-candidate runner-candidate-clear runner-prove runner-live runner-versions runner-record runner-clean
+.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-update runner-candidate runner-candidate-clear runner-prove runner-live runner-versions runner-record runner-clean
 .DEFAULT_GOAL := help
 
 help: ## List the targets
@@ -55,15 +55,26 @@ consumers: ## List every job, in the runner group's repos, whose runs-on names a
 
 RUNNER = STACK=$(STACK) PROFILE=$(PROFILE) REGION=$(REGION) patched-runner/publish.sh
 
-runner-test: ## Run the patched runner's tests, and GitHub's own suite with ours in it (needs Docker, about 4 minutes)
+# The GitHub release to build, such as 2.339.1; empty is the newest. The recipes
+# read it from the environment, as it can also be the JSON of `build.sh release`.
+export RELEASE ?=
+
+runner-test: ## Run the patched runner's tests, and GitHub's own suite with ours in it (needs Docker, about 4 minutes); RELEASE=2.339.1 for that release
 	node --test patched-runner/test/*.test.js
-	patched-runner/build.sh test
+	patched-runner/build.sh test "$$RELEASE"
 
-runner-build: ## Build the patched runner into build/patched-runner/<version> (needs Docker)
-	patched-runner/build.sh
+runner-build: ## Build the patched runner into build/patched-runner/<version> (needs Docker); RELEASE=2.339.1 for that release
+	patched-runner/build.sh build "$$RELEASE"
 
-runner-publish: runner-test ## Build and publish the patched runner. Nobody uses it until it is the candidate or live
-	$(RUNNER) publish
+# The release is looked up once, so that what was tested is what is published.
+# No $(MAKE) here: `make -n` runs a line that has it, and would publish.
+runner-publish: ## Test, build and publish the patched runner, which nobody uses until it is the candidate or live; RELEASE=2.339.1 for that release
+	node --test patched-runner/test/*.test.js
+	RELEASE=$$(patched-runner/build.sh release "$$RELEASE") && export RELEASE \
+	  && patched-runner/build.sh test "$$RELEASE" && $(RUNNER) publish
+
+runner-update: ## Start the weekly update now, on main: to GitHub's newest release, or RELEASE=2.339.1 for that one
+	gh workflow run patched-runner.yml --ref main -f release="$$RELEASE"
 
 runner-candidate: ## Have the canary repo's service jobs try a published patched runner, e.g. VERSION=2.339.1-0123456789ab
 	$(RUNNER) candidate $(VERSION)

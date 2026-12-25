@@ -117,7 +117,8 @@ prints its size and fails at the limit).
 The live stack runs whatever branch was deployed last, for every consumer
 repo. Whoever deploys a branch owns the stack until they report back.
 
-- **One prover at a time.** Agree who holds the stack before deploying.
+- **One prover at a time.** Agree who holds the stack before deploying, and hold
+  the patched runner's updates (see "Keep the patched runner up to date").
 - **Deploy on top of the latest work.** Merge the integration branch's tip
   (or `main`) into your branch first, so your deploy carries everyone's
   changes, not an older stack.
@@ -542,20 +543,79 @@ None of this deploys the stack. Publishing needs Docker, for the .NET SDK, and
 works from an x64 or an arm64 machine.
 
 **GitHub sets a deadline.** It stops giving jobs to a runner 63 days after a
-newer version is available, or sooner for a critical security fix. Publish an
-update before then: nothing does it for you yet.
+newer version is available, or sooner for a critical security fix. The weekly
+update keeps ahead of it, so the commands from "Publish" on are for when you want
+to do a step yourself.
 
-**Publish:**
+### Keep the patched runner up to date
 
-1. To move to a newer GitHub release, put its version, commit and x64 SHA-256
-   in `patched-runner/release.env` (the file says where each comes from;
-   `gh release list -R actions/runner -L 3` shows the newest).
-2. Build, test and publish it, in about 6 minutes. Nobody uses it yet:
+Every Monday the workflow `patched-runner.yml` takes GitHub's newest release,
+applies our patch, tests, publishes, proves it with the canary repo's service job,
+and puts it live. A change under `patched-runner/` that reaches `main` starts the
+same. If any step fails, the live version stays, and the run is red. If the newest
+version is already live, or is refused, nothing happens.
 
-   ```bash
-   make runner-publish      # ends with "published: <version>"
-   make runner-versions     # every published version, oldest first; one says "live"
-   ```
+**Set it up once.** After a deploy that has the role's rights on the runner bucket,
+set the repo variable it reads (`out` is in "Push the image to ECR"):
+
+```bash
+gh variable set RUNNER_BUCKET --repo zeroae/ci-runner --body "$(out RunnerBucketName)"
+```
+
+It also needs what a proof needs, listed below.
+
+**Start an update by hand**, for example the same day as a critical security fix:
+
+```bash
+make runner-update                     # to GitHub's newest release
+make runner-update RELEASE=2.339.1     # to that release, an older one too
+gh run list --workflow patched-runner.yml --branch main --limit 3
+```
+
+Only `main` can run it. An update that starts while another runs waits for it. To
+try a failed one again, start a new update: "Re-run failed jobs" proves a version
+that is no longer the candidate, and fails. A version that was published but not
+proved is proved again without a new build. After an update to an older release, the
+next weekly one goes back to the newest.
+
+**Hold the updates** while someone proves a branch on the live stack: an update
+takes over the candidate, and its proof would run through that branch's launcher.
+
+```bash
+gh run list --workflow patched-runner.yml --branch main --limit 3     # none in progress or queued
+gh workflow disable patched-runner.yml
+# ... the proof ...
+gh workflow enable patched-runner.yml
+make runner-update                     # what was missed meanwhile
+```
+
+While it is disabled, nothing starts it: not the schedule, a change on `main` or
+`make runner-prove`. Pull requests that touch the patched runner aren't built.
+
+**A patch change that needs a newer launcher goes live only once that launcher is
+deployed.** Merging it starts an update, whose proof runs through the live launcher
+and fails. Deploy, then start an update: `make runner-update`.
+
+**GitHub turns the schedule off after 60 days without activity in a public repo.**
+`gh workflow list --all` then shows `disabled_inactivity`. Turn it on again, and
+catch up:
+
+```bash
+gh workflow enable patched-runner.yml
+make runner-update
+```
+
+`image.yml` has a schedule too, and is turned off the same way.
+
+### Publish by hand
+
+Build, test and publish a version, in about 6 minutes. Nobody uses it yet:
+
+```bash
+make runner-publish                    # GitHub's newest release; ends with "published: <version>"
+make runner-publish RELEASE=2.339.1    # that release
+make runner-versions                   # every published version, oldest first; one says "live"
+```
 
 A version is named `<release>-<hash>`, for example `2.339.1-0123456789ab`: the
 hash covers the patch and every other file in `patched-runner/` that decides
@@ -563,10 +623,24 @@ what the version holds, so any change to them makes a new name. A published
 version is never overwritten: publishing it again is refused, by the script
 and by the bucket's policy.
 
+**Trace a version, or build it again.** Each one keeps the GitHub release it was
+built from, with its commit and the archive's checksum. `build.sh` takes that record
+and builds from exactly the same. Check out the commit of this repo that made the
+hash first; `build.sh version` shows it:
+
+```bash
+RUNNERS=$($AWS cloudformation describe-stacks --stack-name ci-runner \
+  --query "Stacks[0].Outputs[?OutputKey=='RunnerBucketName'].OutputValue" --output text)
+RECORD=$($AWS s3 cp "s3://$RUNNERS/versions/<version>/release.json" -)
+patched-runner/build.sh version "$RECORD"
+patched-runner/build.sh build "$RECORD"
+```
+
 If the patch no longer applies, or a test fails, nothing is published and the
-live version stays. To mend the patch, run `patched-runner/build.sh source`,
-which leaves the patched source in `build/patched-runner/src` (apply it by
-hand there if it doesn't apply), edit it, then write it back:
+live version stays. To mend the patch, run `patched-runner/build.sh source`
+(for GitHub's newest release, or name one after it), which leaves the patched
+source in `build/patched-runner/src` (apply it by hand there if it doesn't
+apply), edit it, then write it back:
 
 ```bash
 git -C build/patched-runner/src add -N .
@@ -574,7 +648,9 @@ git -C build/patched-runner/src diff -- src/Runner.Listener src/Test > patched-r
 ```
 
 **Prove it**, with a real service job in the canary repo. This uses the live
-stack, so agree who holds it first (see "Proving a change live"):
+stack, so agree who holds it first (see "Proving a change live"). An update that
+starts between steps 1 and 2 takes the candidate over, and this proof then fails;
+do both again:
 
 1. Make it the candidate. From then on every service job of the canary repo runs
    on it, and no other repo's:
@@ -656,13 +732,13 @@ make runner-record
 
 `by` says whether a person or the weekly update made it live. `helped=no`
 means that the update did it and that our own files hadn't changed since the
-version it replaced: a GitHub release that went through untouched. Until the
-weekly update exists, every line says `helped=yes`. The version that was live
+version it replaced: a GitHub release that went through untouched. The version that was live
 before the record began has no line of its own; the first line names it under
 `replaced`.
 
 **Remove old versions**, those published more than 90 days ago, and uploads
-that stopped halfway that long ago:
+that stopped halfway that long ago. The update does this each time it puts a version
+live. By hand:
 
 ```bash
 make runner-clean
@@ -677,7 +753,7 @@ clean by. A refused mark stays when its version is removed. Don't make a
 version older than 90 days live, or the candidate, while a clean-up runs.
 
 If an upload stops halfway, the next `make runner-publish` refuses and prints
-the command that removes the half. The bucket has `DeletionPolicy: Retain`, so
+the command that removes the half; the update removes it itself. The bucket has `DeletionPolicy: Retain`, so
 deleting the stack leaves it; empty and delete it as under "Find an artifact".
 
 ## Delete a job stack that won't go
