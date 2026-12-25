@@ -725,6 +725,23 @@ for (const [what, settings, reason, others, why] of [
   });
 }
 
+test('when two services can\'t be started, both are named, whichever of them ECS gives the task\'s reason for', async () => {
+  const [of, other] = [cannotStart('exec: "s3cret": permission denied'), cannotStart('exec: "/entry.sh": exec format error')];
+  const pull = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
+  for (const [stoppedReason, reason, why] of [
+    [other, other, `the service cache could not be started (permission denied): check its command; web: ${other}`],
+    [of, other, `the service cache could not be started (permission denied): check its command; web: ${other}`],
+    [pull, pull, `the service cache could not be started (permission denied): check its command; web: ${pull}`],
+    // A reason of the task's own.
+    ['Capacity is unavailable at this time.', other, `Capacity is unavailable at this time.; the service cache could not be started (permission denied): check its command; web: ${other}`],
+  ]) {
+    const task = { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason, containers: [{ name: 'cache', reason: of }, { name: 'web', reason }, { name: 'runner' }] };
+    const t = setup({ plan: { report: { services: [{ ...redis, command: 's3cret' }, { ...redis, id: 'web', ports: [] }] } }, watch: Infinity, task });
+    await t.deliver();
+    assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
+  }
+});
+
 // What ECS says of a task whose runner waits for its services' health checks, as
 // seen live on 2026-12-25; each service is given as its health, or as more.
 const shownAs = (task, runner, services) => ({ desiredStatus: 'RUNNING', ...task, containers: [

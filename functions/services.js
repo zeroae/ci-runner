@@ -302,15 +302,16 @@ function endOf(task, checked, services) {
   if (!task || !(task.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(task.lastStatus))) return undefined;
   const containers = task.containers || [];
   const ours = containers.map((c) => unstartable(c, services)).filter(Boolean);
-  // The task then has the same reason.
-  const stoppedReason = ours.length && /^CannotStartContainerError/.test(task.stoppedReason) ? '' : task.stoppedReason || task.stopCode || 'no reason given';
+  // The task repeats the reason of the container it failed for, not always one of
+  // ours. Each then gets its own reason, with its name.
+  const repeated = (c) => c.reason && task.stoppedReason && (task.stoppedReason.includes(c.reason) || c.reason.includes(task.stoppedReason));
+  const stoppedReason = ours.length && containers.some(repeated) ? '' : task.stoppedReason || task.stopCode || 'no reason given';
   const runner = containers.find((c) => c.name === RUNNER);
   return [
     ...(stoppedReason ? [stoppedReason] : []),
     ...ours,
-    // The container a task fails for has the task's own reason.
     ...stoppedBefore({ ...task, containers }, checked),
-    ...containers.filter((c) => c.reason && !unstartable(c, services) && !(task.stoppedReason || '').includes(c.reason)).map((c) => `${c.name}: ${c.reason}`),
+    ...containers.filter((c) => c.reason && !unstartable(c, services) && !stoppedReason.includes(c.reason)).map((c) => `${c.name}: ${c.reason}`),
     ...(runner && Number.isInteger(runner.exitCode) ? [`the runner exited with code ${runner.exitCode}`] : []),
   ].join('; ');
 }
