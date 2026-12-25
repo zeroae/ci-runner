@@ -24,8 +24,7 @@
 #
 # Exit status: 0 done, or yes; 3 no (not refused, or refused to the update); anything
 # else is a failure, and says neither. A live or a clean that failed can be run again.
-# A live that failed left the pointer alone; one that only missed the record is done,
-# and warns.
+# A live that moved the pointer and only missed the record's entry is done, and warns.
 #
 # In the stack's RunnerBucketName bucket:
 #   versions/<version>/launcher.tar.gz   what the launcher needs

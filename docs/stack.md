@@ -952,7 +952,7 @@ in its run's name. `cancel` finds the run by either, waits 60 s for the ordinary
 cancellation, and then cancels by force. It takes less than 4 of the 5 minutes that
 GitHub gives a cancelled job, and leaves the jobs of other runs alone.
 
-Since this repo's logs are public, it prints no link, no
+Since this repo's logs are public, `prove.js` prints no link, no
 name of the canary repo, and nothing that GitHub answers but the status.
 
 The proof job is the workflow

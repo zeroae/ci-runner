@@ -672,7 +672,8 @@ again. Find out which of these it is:
   and update the stack"), then `make runner-update`.
 - **The proof itself couldn't run**: its log says `PROOF_APP_ID is not set`, or that
   GitHub answered 401, 403, 404 or 422 (the canary repo's copy of the proof workflow
-  is an old one). Check what the proof needs, at the end of "Publish by hand". Meanwhile, prove the version by hand as described there, and
+  is an old one). Check what the proof needs, at the end of "Publish by hand".
+  Meanwhile, prove the version by hand as described there, and
   make it live.
 - **The job ran, and failed.** Read its log in the canary repo, and the launcher's
   (see "Read the logs"). If the fault is in the patch, mend it. If it passes when
