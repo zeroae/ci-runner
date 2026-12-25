@@ -925,7 +925,7 @@ is GitHub's own build, but for our `Runner.Listener.dll` and `handoff/`:
 | `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256}`, the last of the x64 archive. `build.sh` takes this JSON in place of a release, and then builds from exactly that. The versions made before the weekly update have none |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab`. Its metadata holds what the record says of it (below) |
 | `candidate` | the same for the version under test. There is no such object when nothing is |
-| `refused/<version>` | nothing: the mark itself says that someone rolled back from this version. `publish.sh live` writes it when a person goes to an older GitHub release or, of the same release, to a version published earlier or live before. Going forward again after a rollback writes none |
+| `refused/<version>` | nothing: the mark itself says that someone rolled back from this version. `publish.sh live` writes it when a person goes to an older GitHub release or, of the same release, to a version published earlier or live before. The first move forward after a rollback writes none; a second one, to a version that was live before and isn't refused itself, marks the version it leaves |
 | `record/<number>` | one entry per time a version went live, from `000001`. JSON: `{version, replaced, at, by}`, where `by` is `person` or `update`, and `replaced` is `none` for a first version. An entry that can't be written is a warning, since the version is live by then. The next change of version adds it from the pointer's metadata, and until then no old version is removed |
 
 **Its name** is `<release>-<hash>`. The hash covers our own files that decide what
@@ -1021,19 +1021,23 @@ up to date:
 
 - It opens, with `needs-triage`, when a step fails, crashes, runs out of time or is
   cancelled, and when GitHub's newest release makes a refused version. A later
-  failure rewrites it. It closes when a version goes live, and when a run finds the
-  newest one live.
+  failure rewrites it. It closes when a run puts a version of GitHub's newest release
+  live, or finds it live.
 - An update to a release that someone named, and that is older than GitHub's newest,
   says nothing of the newest when it finds that version live or refused. The issue then
   stays as it is, as it does after a proof by hand and after a run that stopped because
   `main` has newer files or a newer release is live. When that older version goes live,
   an open issue stays open and gives the new live version and its date; none is opened.
-- An old run whose failed jobs are run again leaves the issue as it is when a newer
-  release than its own is live, whether it fails once more or finds its version refused.
-  Not if a person named its release, or if the live version can't be read: then it
-  reports as any run does.
-- When GitHub's list of releases can't be read, nobody knows whether a named release is
-  the newest. A refused version is still reported then, and no issue is closed.
+- An old run whose failed jobs are run again leaves the issue as it is when its own
+  version or a newer release is live, whether it fails once more or finds its version
+  refused. Not if a person named its release, or if the live version can't be read: then
+  it reports as any run does. So a run that loses its `live` after the pointer moved
+  opens nothing either: it is red, and its version is live.
+- An old run that ends well, with its version live, leaves the issue as it is too when
+  GitHub has a newer release by then: a later run may have opened it for that one.
+- When GitHub's list of releases can't be read, nobody knows whether a run's release is
+  the newest. A refused version is still reported then, and no issue is closed. The next
+  weekly run that finds all well closes it.
 - A `tidy` that fails after a version went live opens nothing and doesn't keep the
   issue open: the patched runner is up to date, the run is red, and the next update
   that puts a version live cleans up again. So does a record entry that couldn't be

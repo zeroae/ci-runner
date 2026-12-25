@@ -13,7 +13,8 @@
 #   publish.sh live <version>      make a published version live. Going back refuses the one
 #                                  it leaves: to an older GitHub release or, of the same
 #                                  release, to a version published earlier or live before.
-#                                  Going forward again after that refuses nothing
+#                                  The first move forward after that refuses nothing; a
+#                                  second one can refuse the version it leaves
 #   publish.sh live --update <version>
 #                                  the same, but as the weekly update and not a person:
 #                                  never a refused version

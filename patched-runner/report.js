@@ -89,30 +89,31 @@ async function report({ fetch, env, now, explain }) {
   const version = like(VERSION, output('find', 'version'));
   const live = like(VERSION, output('current', 'live'));
   // "Re-run failed jobs" on an old run, after a later one: this says nothing of the
-  // newest release. Once a version went live, nothing asks which one is.
-  if (!env.NAMED && end !== 'live' && live && version && isNewer(releaseOf(live), releaseOf(version))) {
-    explain(`${live} is live, of a newer release than ${version}: the issue stays as it is`);
+  // newest release, and a version that is live is no failed update. Once this run put
+  // a version live, nothing asks which one is.
+  if (!env.NAMED && end !== 'live' && live && version && (live === version || isNewer(releaseOf(live), releaseOf(version)))) {
+    explain(`${live} is live, ${live === version ? 'this run\'s own version' : `of a newer release than ${version}`}: the issue stays as it is`);
     return;
   }
 
   // The newest hundred go back years. The issue is made without them if need be.
-  const wanted = end === 'failed' || end === 'refused' || env.NAMED;
-  const releases = !wanted ? [] : await ask('reading the runner\'s releases', 'GET', '/repos/actions/runner/releases?per_page=100')
+  const releases = await ask('reading the runner\'s releases', 'GET', '/repos/actions/runner/releases?per_page=100')
     .then((all) => all.filter((r) => !r.prerelease && !r.draft).map((r) => ({ release: r.tag_name.replace(/^v/, ''), at: Date.parse(r.published_at) })).filter((r) => RELEASE.test(r.release) && r.at))
     .catch((e) => { explain(`${e.message}: no date can be estimated`); return []; });
   const newest = releases.map((r) => r.release).reduce((a, b) => (a && isNewer(a, b) ? a : b), undefined);
 
-  // Unless a person named the release, it is the newest, which the update looked up.
-  // An issue that is closed on a guess would hide that something is wrong.
-  const named = env.NAMED && end !== 'failed';
-  const unsure = named && !newest;
-  const older = named && newest && isNewer(newest, releaseOf(version));
+  // The run's release may not be the newest: a person named it, or the run is an old
+  // one whose failed jobs are run again, after a later run opened the issue. An issue
+  // that is closed on a guess would hide that something is wrong.
+  const compared = end === 'live' || end === 'nothing' || (end === 'refused' && env.NAMED);
+  const unsure = compared && !newest;
+  const older = compared && newest && isNewer(newest, releaseOf(version));
   if (unsure && end !== 'refused') {
-    explain('whether the release that was named is GitHub\'s newest is not known: the issue stays as it is');
+    explain(`whether ${version} is of GitHub's newest release is not known: the issue stays as it is`);
     return;
   }
-  if (older && end !== 'live') {
-    explain('the release that was named is not GitHub\'s newest: the issue stays as it is');
+  if (older && !(end === 'live' && env.NAMED)) {
+    explain(`${newest} is GitHub's newest release, and this run's version is ${version}: the issue stays as it is`);
     return;
   }
 
