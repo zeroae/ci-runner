@@ -184,7 +184,9 @@ jobs:
 - **`env:`** takes the same expressions as on EC2, `${{ secrets.X }}` included,
   and each value arrives exactly as written, to that service only. The values
   are kept in a secret that is deleted soon after the job, and we write them to no
-  other AWS setting and no log. Every service also gets `CI=true`, unless its
+  other AWS setting and no log. The other settings can be read in AWS, so a job that
+  puts `${{ github.token }}` in one of them fails before its first step: pass it
+  through `env:`. Every service also gets `CI=true`, unless its
   `env:` sets `CI`, and `GITHUB_ACTIONS=true`. What differs from EC2:
   - An empty value arrives as an empty value; there, GitHub's runner normally
     leaves the variable unset.

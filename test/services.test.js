@@ -309,6 +309,40 @@ test('an env: value is in the job\'s secret and in nothing else sent to AWS or G
   }
 });
 
+// The assignment as the patched runner writes it, whose github.token is this one.
+const TOKEN = 'ghs_16C7e42F292c6912E7710c838347Ae178B4a';
+const assignment = JSON.stringify({ variables: { 'system.github.token': { value: TOKEN, isSecret: true }, PORT: { value: '5432', isSecret: true } } });
+
+test('a job that puts its GitHub token anywhere but in a value under env: is failed before AWS is told of it, by setting and service', async () => {
+  const cache = 'the service cache sets';
+  for (const [settings, where] of [
+    [{ command: `serve --token "${TOKEN}"` }, `${cache} command with the job's GitHub token`],
+    [{ entrypoint: TOKEN }, `${cache} entrypoint with the job's GitHub token`],
+    [{ options: `--health-cmd "check ${TOKEN}"` }, `${cache} options with the job's GitHub token`],
+    [{ options: `--${TOKEN}` }, `${cache} options with the job's GitHub token`],
+    [{ volumes: ['ok:/ok', `${TOKEN}:/data`] }, `${cache} volumes with the job's GitHub token`],
+    [{ image: `redis:${TOKEN}` }, `${cache} image with the job's GitHub token`],
+    [{ ports: [TOKEN] }, `${cache} ports with the job's GitHub token`],
+    [{ env: { [`A_${TOKEN}`]: 'x' } }, `${cache} env with the job's GitHub token in a variable's name`],
+    [{ id: `x-${TOKEN}` }, 'a service has the job\'s GitHub token in its name'],
+  ]) {
+    const t = setup({ plan: { job: assignment, report: { services: [{ ...redis, id: 'db', ports: ['1'] }, { ...redis, ...settings }] } } });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.failed(), `This job can't run with its services on a Fargate capacity: ${where}, which AWS would show. Pass it as a value under env: instead.`);
+    assert.deepEqual([t.of('createStack'), t.of('putSecret'), t.of('runTask')], [[], [], []]);
+    assert.ok(!JSON.stringify([t.calls, t.logs, t.sent]).includes(TOKEN));
+  }
+});
+
+test('the job\'s GitHub token reaches a service through env:, and a secret as short as a port refuses no job', async () => {
+  const services = [{ ...redis, ports: ['5432'], command: 'serve --port 5432', env: { GH_TOKEN: TOKEN } }];
+  const t = setup({ plan: { job: assignment, report: { services } } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.failed(), '');
+  assert.equal(environment(t, 'cache').GH_TOKEN, TOKEN);
+  assert.ok(!JSON.stringify([t.of('createStack'), t.of('runTask'), t.logs]).includes(TOKEN));
+});
+
 test('the job stack is named after the main stack, its tags name both, and nothing secret is in its template', async () => {
   const t = setup({ plan: { report: { services: [redis] }, job: '{"token":"job-token"}' } });
   await t.deliver();
@@ -614,7 +648,7 @@ const REFUSED = [
   ['container:', { report: { container: true } }, cant('container: needs Docker')],
   ['arm64', { report: { services: [redis] } }, cant('ci-services is not supported on arm64 yet'), { arch: 'arm64' }],
   ['services that don\'t evaluate', { report: { error: 'Unrecognized function' } }, 'GitHub could not evaluate this job\'s services: Unrecognized function'],
-  ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }, tooLarge('')],
+  ['a job too large for the secret', { job: JSON.stringify(crypto.randomBytes(60000).toString('base64')) }, tooLarge('')],
   ['env: values too large for the secret', { report: { services: [{ ...redis, env: { A: 'x'.repeat(40000), B: 'x'.repeat(26000) } }] } }, TOO_LARGE],
   ['a command that a template can\'t hold', { report: { services: [{ ...redis, command: 's3cret '.repeat(5000) }] } },
     /^This job's services are too large for one Fargate task: \d{5,} bytes of at most 51,200 in its CloudFormation template\. Declare less for them: .* a shorter command:/],

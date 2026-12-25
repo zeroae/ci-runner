@@ -197,15 +197,36 @@ function volumesProblem(volumes) {
 // Where the job's steps find a named volume.
 const inRunner = (name) => `/mnt/services/${name}`;
 
+// What is wrong with services that hold the job's GitHub token where the template
+// would show it, or nothing. GitHub takes `github.token` in every setting, but the
+// `secrets` context only under env: and credentials:, and drops an earlier job's
+// output that holds a secret. The masked secrets aren't looked for: one as short as
+// a port would refuse good jobs. Whatever is named here may hold the token itself.
+const CANT = 'This job can\'t run with its services on a Fargate capacity';
+function exposure(services, token) {
+  const holds = (value) => Boolean(token) && JSON.stringify(value ?? '').includes(JSON.stringify(token).slice(1, -1));
+  for (const { id, env = {}, ...declared } of services) {
+    const setting = Object.keys(declared).find((name) => holds(declared[name]));
+    const where = holds(id) ? 'a service has the job\'s GitHub token in its name'
+      : setting ? `the service ${id} sets ${setting} with the job's GitHub token`
+        : holds(Object.keys(env)) && `the service ${id} sets env with the job's GitHub token in a variable's name`;
+    if (where) return `${CANT}: ${where}, which AWS would show. Pass it as a value under env: instead.`;
+  }
+  return undefined;
+}
+
 // Why the job can't run with its services in one Fargate task, or nothing: the
 // message it is failed with, which names services and settings, never a value.
 // What passes here goes into a CloudFormation template, which would resolve a
 // {{resolve:...}} in it with the launcher's rights: so ids, images, ports and the
 // names of variables and volumes must be made of the characters such names have, and
 // options:, command:, entrypoint: and the paths of volumes must not have one.
-function refusal({ container, services, error }, arch) {
+function refusal({ container, services, error }, arch, token) {
   // GitHub's own words, with the job's secrets masked.
   if (error) return `GitHub could not evaluate this job's services: ${error}`;
+  // First, since the messages below show names.
+  const exposed = exposure(services, token);
+  if (exposed) return exposed;
   const why = () => {
     if (arch !== 'x64') return `ci-services is not supported on ${arch} yet`;
     if (container) return 'container: needs Docker';
@@ -235,7 +256,7 @@ function refusal({ container, services, error }, arch) {
     return undefined;
   };
   const reason = why();
-  return reason && `This job can't run with its services on a Fargate capacity: ${reason}. ${ELSEWHERE}`;
+  return reason && `${CANT}: ${reason}. ${ELSEWHERE}`;
 }
 
 // The ARN of the task that RunTask started, or its reasons for none, thrown.
@@ -437,6 +458,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         return has('ready');
       },
       services: () => JSON.parse(fs.readFileSync(path.join(files, 'services'), 'utf8')),
+      // The job's github.token: where the runner that evaluated the services took it
+      // from. If the assignment has none, that is empty for them too.
+      token: () => JSON.parse(fs.readFileSync(path.join(files, 'job'), 'utf8')).variables?.['system.github.token']?.value,
       // The runner's entry of the job's secret, as start.py reads it, with the task's archive.
       bootstrap: (archive) => gzipSync(JSON.stringify({
         job: fs.readFileSync(path.join(files, 'job'), 'utf8'), archive,
@@ -661,7 +685,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (wait.why) throw new Error(wait.why);
 
       const report = held.services();
-      const refused = refusal(report, arch);
+      const refused = refusal(report, arch, held.token());
       if (refused) throw new Error(refused);
       const secret = secretOf(held.bootstrap(await s3.link(`versions/${version}/task.tar.gz`, LINK_SECONDS)), report.services);
 

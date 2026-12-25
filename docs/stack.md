@@ -663,6 +663,11 @@ What it does, in order:
    which would be resolved with the launcher's rights, so nothing a job declares
    may reach the template without passing it: ids, images, ports, the names of
    the variables under `env:`, `options:`, `command:`, `entrypoint:` and `volumes:`.
+   GitHub takes `${{ github.token }}` in all of these, and the template would show it,
+   so a job with that token in one of them is refused. The launcher finds the token in
+   the assignment (`job`, below). No other secret can get there: GitHub takes the
+   `secrets` context only under `env:` and `credentials:`, and drops a job's output
+   that holds a secret.
 4. Creates the **job stack** and waits for it, about 10 s.
 5. Writes the job's secret (below). The runner's entry holds the assignment, the
    runner's configuration, and a link to `task.tar.gz`, signed for 15 minutes.
@@ -987,7 +992,7 @@ root. It never starts a worker. The two sides talk through files in the folder:
 |---|---|---|
 | `ready` | runner | the job is accepted and renewed once; `services` and `job` can be read |
 | `services` | runner | JSON: `{container, services: [{id, image, ports, settings, env, options, entrypoint, command, volumes}], error}`. The values can be secret |
-| `job` | runner | the assignment, for the task. It holds the job's secrets |
+| `job` | runner | the assignment, for the task. It holds the job's secrets; the launcher reads the GitHub token in it (`variables`, `system.github.token`) |
 | `renewed` | runner | the time the assignment now lasts until, ISO 8601 in UTC; rewritten every minute |
 | `release` | launcher | the task's runner is about to start: close the GitHub session, keep renewing |
 | `failed` | launcher | give up: report the job failed with this file's text |

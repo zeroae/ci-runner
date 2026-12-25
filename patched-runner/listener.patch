@@ -433,10 +433,10 @@ index a3693f8..9d33314 100644
                                      runOnceJobCompleted = true;
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..408a602
+index 0000000..594f345
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,656 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -643,6 +643,19 @@ index 0000000..408a602
 +            {
 +                Assert.DoesNotContain(value, Read("services"));
 +            }
++        }
++
++        // The launcher refuses services that hold the token where AWS would show it, and
++        // looks for the one in the assignment.
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task TheTokenThatServicesMayReadIsTheAssignments()
++        {
++            var report = await ReportAsync(Map(("db", Map(("image", Text("postgres:17")), ("command", Expr("github.token"))))));
++
++            Assert.Equal("ghs_token", (string)report["services"][0]["command"]);
++            Assert.Equal("ghs_token", (string)JObject.Parse(Read("job"))["variables"]["system.github.token"]["value"]);
 +        }
 +
 +        [Theory]
