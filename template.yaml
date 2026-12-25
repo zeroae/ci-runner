@@ -48,6 +48,11 @@ Parameters:
     Type: String
     Default: ""
     Description: Leave empty to create GitHub's OIDC provider. An account holds one provider per URL, so if `aws iam list-open-id-connect-providers` already shows token.actions.githubusercontent.com, give its ARN here.
+  CanaryRepo:
+    Type: String
+    Default: ""
+    AllowedPattern: "[A-Za-z0-9._-]*"
+    Description: The repo of GitHubOrg whose service jobs try the candidate version of the patched runner, by its name alone, as GitHub writes it. Empty means no repo does.
 
 Conditions:
   CreateProvider: !Equals [!Ref ExistingOidcProviderArn, ""]
@@ -353,7 +358,12 @@ Resources:
               # AWS can scope every action here.
               - Effect: Allow
                 Action: s3:GetObject
-                Resource: [!Sub "${RunnerBucket.Arn}/live", !Sub "${RunnerBucket.Arn}/versions/*"]
+                Resource: [!Sub "${RunnerBucket.Arn}/live", !Sub "${RunnerBucket.Arn}/candidate", !Sub "${RunnerBucket.Arn}/versions/*"]
+              # Without it S3 answers "access denied" for a candidate that isn't
+              # there, as it does for one that can't be read.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt RunnerBucket.Arn
               - Effect: Allow
                 Action: [cloudformation:CreateStack, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents]
                 Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*"
@@ -447,6 +457,7 @@ Resources:
           SUBNET_AZ_IDS: !Join [",", [!GetAtt Subnet0.AvailabilityZoneId, !GetAtt Subnet1.AvailabilityZoneId, !GetAtt Subnet2.AvailabilityZoneId]]
           # For a service job: the patched runner, and what its task definition names.
           RUNNER_BUCKET: !Ref RunnerBucket
+          CANARY_REPO: !Ref CanaryRepo
           RUNNER_IMAGE: !Sub "${ImageRepository.RepositoryUri}:latest"
           RUNNER_LOG_GROUP: !Ref RunnerTaskLogGroup
           EXECUTION_ROLE_ARN: !GetAtt RunnerExecutionRole.Arn
@@ -1171,7 +1182,7 @@ Resources:
                 Action: lambda:InvokeFunction
                 Resource: !GetAtt ArtifactBrokerFunction.Arn
 
-  # The patched runner's published versions, and the pointer to the live one
+  # The patched runner's published versions, and the pointers to two of them
   # (patched-runner/publish.sh). Not the artifact bucket: that one forgets its
   # objects after 7 days, and is read only from inside the VPC.
   RunnerBucket:
@@ -1254,7 +1265,7 @@ Outputs:
     Description: The artifact broker, which a job invokes for a presigned URL.
     Value: !Ref ArtifactBrokerFunction
   RunnerBucketName:
-    Description: The patched runner's published versions and the pointer to the live one (docs/runbook.md).
+    Description: The patched runner's published versions, and the pointers to the live one and the candidate (docs/runbook.md).
     Value: !Ref RunnerBucket
   ArtifactBucketName:
     Description: The artifact store's bucket, reachable only through the stack's VPC.
