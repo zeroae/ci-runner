@@ -725,12 +725,14 @@ starts, whichever container mounts the volume first:
 
 So a service of another user, or a step, often couldn't write there. A job with volumes
 has one more container for that, `0-volumes`: it runs `chmod a+rwx` on the volumes' top
-directories and ends, before the services that mount them start (`DependsOn`
+directories, but for one that an image keeps closed to other users (such as Solr's 770:
+some programs insist on it), and ends, before the services that mount them start (`DependsOn`
 `SUCCESS`). It has the runner's image, which the task pulls anyway, runs as root in
 its container, as many services do, and gets no secret and no `env:` value. A service's
 id can't start with a digit, so none can have its name. It isn't in `SERVICE_LAYOUT`, and
 no health is expected of it. A service may close its volume again, as Postgres does,
-which insists on mode 700.
+which insists on mode 700. ECS takes 10 containers in a task, so `refusal()` lets a job
+have 9 services, or 8 if one has volumes.
 
 If it fails, the launcher fails the job as soon as `DescribeTasks` shows it: ECS never
 starts the services that wait for it, but was seen on 2026-12-25 to keep the task
@@ -1026,7 +1028,8 @@ without the other. What a mix does with `command:`, `entrypoint:` and
 | Launcher | Patched runner | A job that sets one of them |
 |---|---|---|
 | from before they were supported | any | fails before its task starts, with the setting's name |
-| this one | from before they were supported | `volumes:` work. `command:` and `entrypoint:` fail in the task with GitHub's `The key 'command' is not allowed`, unless GitHub has switched them on. The hook doesn't compare the three. |
+| this one | from before `env:` was supported | fails before its task starts, with the setting's name |
+| this one | from after that, but before they were supported | `volumes:` work. `command:` and `entrypoint:` fail in the task with GitHub's `The key 'command' is not allowed`, unless GitHub has switched them on. The hook doesn't compare the three. |
 
 A service whose image is empty is left out, as GitHub
 does. If the services don't evaluate, `error` is GitHub's message, with the

@@ -5,6 +5,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -535,7 +536,7 @@ test('a container of its own makes the volumes writable before the services that
   const { LogConfiguration, ...opener } = container(d, OPENER);
   assert.deepEqual(opener, {
     Name: OPENER, Image: ENV.RUNNER_IMAGE, Essential: false, User: '0',
-    EntryPoint: ['chmod', 'a+rwx', '/mnt/services/site', '/mnt/services/data'],
+    EntryPoint: ['find', '/mnt/services/site', '/mnt/services/data', '-maxdepth', '0', '-perm', '/007', '-exec', 'chmod', 'a+rwx', '{}', '+'],
     MountPoints: [{ SourceVolume: 'site', ContainerPath: '/mnt/services/site' }, { SourceVolume: 'data', ContainerPath: '/mnt/services/data' }],
   });
   assert.deepEqual(LogConfiguration, container(d, 'web').LogConfiguration);
@@ -544,6 +545,32 @@ test('a container of its own makes the volumes writable before the services that
   // The runner waits for the services only, and the hook knows of them only.
   assert.deepEqual(container(d, 'runner').DependsOn.map((x) => x.ContainerName), ['web', 'db', 'plain']);
   assert.deepEqual(JSON.parse(container(d, 'runner').Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value).map((x) => x.id), ['web', 'db', 'plain']);
+});
+
+test('only a volume\'s top directory is opened, and not one that its image keeps closed to other users', async () => {
+  const t = setup({ plan: { report: { services: [{ ...redis, volumes: ['fresh:/a', 'image:/b', 'sticky:/c', 'closed:/d', 'group:/e'] }] } } });
+  await t.deliver();
+  // Its command, on folders with the modes that volumes have on Fargate.
+  const volumes = path.join(t.tmp, 'volumes');
+  const modes = { fresh: 0o755, image: 0o750 | 0o001, sticky: 0o1777, closed: 0o700, group: 0o770 };
+  for (const [name, mode] of Object.entries({ ...modes, 'fresh/inside': 0o755 })) {
+    fs.mkdirSync(path.join(volumes, name), { recursive: true });
+    fs.chmodSync(path.join(volumes, name), mode);
+  }
+  const [program, ...args] = container(t.definition(), OPENER).EntryPoint.map((a) => a.replace('/mnt/services', volumes));
+  execFileSync(program, args);
+  const mode = (name) => (fs.statSync(path.join(volumes, name)).mode & 0o7777).toString(8);
+  assert.deepEqual([...Object.keys(modes), 'fresh/inside'].map(mode), ['777', '777', '1777', '700', '770', '755']);
+  fs.rmSync(path.join(volumes, 'fresh'), { recursive: true });
+  assert.throws(() => execFileSync(program, args, { stdio: 'ignore' }), 'it fails if it can\'t open one');
+});
+
+test('a task has room for 9 services, or 8 with volumes', async () => {
+  for (const [length, volumes] of [[9, undefined], [8, ['a:/a']]]) {
+    const t = setup({ plan: { report: { services: Array.from({ length }, (_, i) => ({ ...redis, id: `s${i}`, ports: [], volumes })) } } });
+    await t.deliver();
+    assert.equal(t.definition().ContainerDefinitions.length, 10);
+  }
 });
 
 test('a job without volumes gets no container but its services\' and the runner\'s', async () => {
@@ -624,6 +651,9 @@ const REFUSED = [
   ['a port out of range', { report: { services: [{ ...redis, ports: ['70000'] }] } }, cant('the service cache sets ports that are not like 6379 or 6379:6379')],
   ['two services on one port', { report: { services: [redis, { ...redis, id: 'other', ports: ['6379:6379'] }] } }, cant('the services cache and other use the same port')],
   // GitHub's ids start with a letter or _.
+  // ECS takes 10 containers in a task.
+  ['more services than a task holds', { report: { services: Array.from({ length: 10 }, (_, i) => ({ ...redis, id: `s${i}`, ports: [] })) } }, cant('it has 10 services, and a task holds at most 9')],
+  ['more services than a task with volumes holds', { report: { services: Array.from({ length: 9 }, (_, i) => ({ ...redis, id: `s${i}`, ports: [], ...(i === 5 && { volumes: ['a:/a'] }) })) } }, cant('it has 9 services, and a task holds at most 8 if one has volumes')],
   ['a service named as the container that opens the volumes', { report: { services: [{ ...redis, id: '0-volumes' }] } }, cant('a service can\'t be named 0-volumes')],
   ['a service named as our own container', { report: { services: [{ ...redis, id: 'runner' }] } }, cant('a service can\'t be named runner')],
   // CloudFormation would resolve it, with the launcher's rights.
@@ -719,6 +749,9 @@ for (const [what, task, why] of [
   ['ends with an error, while a service still runs', opening({ exitCode: 1 }), `${NOT_OPENED}: 0-volumes ended with code 1`],
   ['ends with an error, and the task with it', opening({ exitCode: 1 }, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Task failed to start' }), `${NOT_OPENED}: 0-volumes ended with code 1`],
   ['can\'t start', opening({ reason: cannotStart('exec: "chmod": executable file not found in $PATH') }), `${NOT_OPENED}: ${cannotStart('exec: "chmod": executable file not found in $PATH')}`],
+  // Killed, or without its image, while the task goes on.
+  ['is killed', opening({ exitCode: 137 }), `${NOT_OPENED}: 0-volumes ended with code 137`],
+  ['alone gets no image', opening({ reason: PULL }), `${NOT_OPENED}: ${PULL}`],
   // Not its fault.
   ['is stopped with its task', opening({ exitCode: 143 }, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'SpotInterruption', stoppedReason: 'Your Spot Task was interrupted.' }), 'The job\'s task ended before its first step: Your Spot Task was interrupted.'],
   ['has no image, like the runner', opening({ reason: PULL }, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: PULL }), `The job's task ended before its first step: ${PULL}`],

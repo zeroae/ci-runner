@@ -227,10 +227,12 @@ jobs:
     copy them.
   - A service can write to its volume from its start, whichever user it runs as, and
     the steps can without `sudo`. That goes for the volume's top directory: what an image
-    or a service puts in it keeps its owner and mode, and a service may close the top one
-    too, as Postgres does with its data. Use `sudo` for those.
+    or a service puts in it keeps its owner and mode. A service may close the top one
+    too, as Postgres does with its data, or its image may with `VOLUME`, as Solr's does.
+    Use `sudo` in the steps for those.
   - A name can hold only letters, digits, `_` and `-`, and needs to be there: a path
     alone, a host folder and the Docker socket don't work.
+- **A job can have 9 services**, or 8 if one has `volumes:`.
 - **The size label is shared**: the job and its services run on its vCPUs and
   memory.
 - **A service that stops doesn't stop the job** once its steps have started.

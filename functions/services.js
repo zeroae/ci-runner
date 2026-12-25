@@ -16,6 +16,8 @@ const RUNNER = 'runner';
 // services that mount them start. No service can have its name: a service's id, by
 // GitHub's rule, starts with a letter or _.
 const OPENER = '0-volumes';
+// The most containers that ECS takes in one task.
+const CONTAINERS = 10;
 // What the patched runner writes beside its bin/, and the task's needs back.
 const CONFIGURATION = ['.runner', '.credentials', '.credentials_rsaparams'];
 // The most a Secrets Manager secret holds, in bytes.
@@ -236,6 +238,9 @@ function refusal({ container, services, error }, arch) {
         taken.set(port, id);
       }
     }
+    const withVolumes = services.some((s) => s.volumes?.length);
+    const most = CONTAINERS - (withVolumes ? 2 : 1);
+    if (services.length > most) return `it has ${services.length} services, and a task holds at most ${most}${withVolumes ? ' if one has volumes' : ''}`;
     return undefined;
   };
   const reason = why();
@@ -269,11 +274,12 @@ function stoppedBefore(task, checked) {
   return ids.length ? [`${ids.length > 1 ? 'one of the ' : 'the '}${plural(ids, 'stopped', 'stopped')} while the job waited for its services to be healthy`] : [];
 }
 
-// Why the volumes could not be opened, or nothing. An image that can't be pulled is the
-// runner's too, and the task ends with that reason.
+// Why the volumes could not be opened, or nothing. If the task is ending, one that was
+// stopped with it, or has no image, as the runner then, leaves the reason to the task.
 function notOpened(task) {
   const { reason, exitCode } = ((task && task.containers) || []).find((c) => c.name === OPENER) || {};
-  const failed = reason ? !reason.startsWith('CannotPull') : exitCode && !ASKED_TO_END.includes(exitCode);
+  const ending = task && (task.desiredStatus === 'STOPPED' || task.stopCode);
+  const failed = ending ? (reason ? !reason.startsWith('CannotPull') : exitCode && !ASKED_TO_END.includes(exitCode)) : reason || exitCode;
   return failed ? `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason || `${OPENER} ended with code ${exitCode}`}` : undefined;
 }
 
@@ -369,10 +375,10 @@ function jobTemplate(name, services, { cpu, memory }, env) {
             // ECS doesn't start it if one of them ends first.
             DependsOn: services.map((service) => ({ ContainerName: service.id, Condition: healthOf(service).check ? 'HEALTHY' : 'START' })) },
           // Fargate gives a volume to root, or to the owner that a service's image has for
-          // it, so no other user could write there. Only the top directory changes, and
-          // all that is added is the right to write: a service can still set its own.
+          // it, so no other user could write there. This opens the top directory to every
+          // user, unless the image keeps it closed to others: its service may insist on it.
           ...(volumes.length ? [{ Name: OPENER, Image: env.RUNNER_IMAGE, Essential: false, User: '0', LogConfiguration,
-            EntryPoint: ['chmod', 'a+rwx', ...volumes.map(inRunner)], MountPoints: opened }] : []),
+            EntryPoint: ['find', ...volumes.map(inRunner), ...'-maxdepth 0 -perm /007 -exec chmod a+rwx {} +'.split(' ')], MountPoints: opened }] : []),
           ...services.map((service) => {
             const entries = entriesOf(service);
             const { check } = healthOf(service);
