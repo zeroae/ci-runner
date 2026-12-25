@@ -677,8 +677,9 @@ What it does, in order:
    runner. Until then the patched runner keeps renewing the job. It is told to
    release its session at once, or, if a service has a health check, when they are
    all healthy (below). A task that ends first (a wrong image name, no
-   capacity) fails the job with ECS's reason, but for a service that can't be started:
-   there ECS quotes the settings, so the message names those it sets and keeps only the
+   capacity) fails the job with ECS's reason, and names each service that failed ("Why a
+   service job didn't start", below). For a service that can't be started,
+   ECS quotes the settings, so the message names those it sets and keeps only the
    system's error, such as `permission denied`. In any other reason or error that ECS or
    CloudFormation gives, `withoutValues()` puts the setting's name, as
    `[command of cache]`, in place of a declared `command`, `entrypoint`, `options` or
@@ -708,7 +709,7 @@ service that never gets there. The launcher does, from what `DescribeTasks` show
   says which was first. A service that ECS stops may end with any exit code, so an
   error points to none. Only one that was healthy and ended by a signal (137 or 143)
   is ruled out; the message names the service that is left, or says "one of the
-  services" if several are.
+  services" if several are, each with its exit code.
 - One that isn't healthy 60 s before the launcher's time runs out fails the job too.
   In those 60 s each read of GitHub, and each call to ECS, is cut off after 5 s, so the
   job is failed and its task is stopped in time even if they all hang.
@@ -722,6 +723,27 @@ GitHub sends a cancellation only to an open session, and the task's runner opens
 own only after that. ECS shows a service's health up to 10 s late (seen on
 2026-12-25), so a runner's container that is `RUNNING` also counts as all healthy. If
 the task's runner still finds the session taken, it tries again 30 s later.
+
+**Why a service job didn't start.** `failureOf()` tells how one service failed, from its
+container in `DescribeTasks`, and `endOf()` why the task ended. `KINDS` is the one place
+that tells AWS's reasons apart by their words. The message begins with what happened to
+the job. Each service that ran and failed then has a line, which ends with a link to its
+log stream, made of the region, the log group and the stream only.
+
+- A service whose image can't be pulled, or that can't be started, never ran, so it gets
+  no link.
+- One without a health check that exits is left out, since it may be a one-off that
+  prepares files. If ECS gives a reason, such as `OutOfMemoryError`, it is told of, with
+  a word that this by itself doesn't fail the job.
+- If something else ended the task, such as a wrong image, a service with a health check
+  that exited with an error is told of too, "maybe only because the task ended".
+
+`messageOf()` keeps a message within 4,096 characters, where GitHub's worker cuts one off
+because a longer one can't become an annotation (`_maxIssueMessageLength` in
+actions/runner 2.339.1). The patched runner reports through the listener, which cuts
+nothing, and GitHub documents 64 KB for an annotation, so this is the strictest limit
+known. AWS's reasons lose their middle first. If names are so long that even then the
+links don't fit, the message says instead where the logs are.
 
 **Command and entry point.** `wordsOf()` splits `command:` too. `entrypoint:` stays one
 word, because GitHub's runner passes it as `--entrypoint "<value>"`. ECS then

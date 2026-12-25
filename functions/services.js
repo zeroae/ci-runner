@@ -282,24 +282,12 @@ function startedTask({ tasks, failures }, services = []) {
   throw new Error(`no task launched: ${[...why].join('; ') || 'no failure given'}`);
 }
 
-const plural = (ids, one, more) => (ids.length > 1 ? `services ${ids.join(', ')} ${more}` : `service ${ids[0]} ${one}`);
 // A task's containers that the runner waits for: `checked` names the services with
 // a health check.
 const checkedIn = (task, checked) => ((task && task.containers) || []).filter((c) => checked.includes(c.name));
 
-// Who ended a task that ECS could not start the runner in, for a service it waited
-// for stopped. ECS says neither that nor which, and by then it has stopped them all.
-// A service may answer that with any exit code, so an error doesn't point to one. Only
-// a service that was healthy and ended by a signal was surely stopped by ECS: one that
-// ran out of memory has a reason. All the others are named.
+// How a container ends that was told to: by one of these signals.
 const BY_SIGNAL = [137, 143];
-function stoppedBefore(task, checked) {
-  if (task.stopCode !== 'TaskFailedToStart' || task.containers.some((c) => c.reason)) return [];
-  const ended = checkedIn(task, checked).filter((c) => Number.isInteger(c.exitCode));
-  const suspects = ended.filter((c) => c.healthStatus !== 'HEALTHY' || !BY_SIGNAL.includes(c.exitCode));
-  const ids = (suspects.length ? suspects : ended).map((c) => c.name);
-  return ids.length ? [`${ids.length > 1 ? 'one of the ' : 'the '}${plural(ids, 'stopped', 'stopped')} while the job waited for its services to be healthy`] : [];
-}
 
 // Why the volumes could not be opened, or nothing. If the task is ending, one that was
 // stopped with it, or has no image, as the runner then, leaves the reason to the task.
@@ -373,24 +361,122 @@ function withoutValues(reason, services) {
 // What a call to AWS answers, or its error, without the values that it quotes.
 const quotingNone = (call, services) => call.catch((e) => { throw new Error(withoutValues(String(e.message || e), services)); });
 
-// Why a task that has ended did, in ECS's words, or nothing for one that may
-// still run the job. One told to stop may: its runner has not ended yet.
-function endOf(task, checked, services) {
+// The kinds of reason that AWS gives, by its words: the one place that tells them
+// apart. Any other reason is `other`.
+const KINDS = [
+  ['image', /^CannotPullContainerError/],
+  ['start', /^Cannot(?:Start|Create)ContainerError/],
+];
+const kindOf = (reason) => (KINDS.find(([, words]) => words.test(reason)) || ['other'])[0];
+
+// What is said of a service that exited, wherever it is said: the place for a word on
+// its image, where that may be why, as on another architecture.
+const exitOf = ({ name, exitCode }) => `${name} exited with code ${exitCode}`;
+
+// How a service failed, as ECS shows its container, or nothing: { name, kind, say, ran,
+// blamed }. `kind` is the kind of ECS's reason, or without one `exit` or `unhealthy`.
+// `say(cut)` tells it, with AWS's text as `cut` leaves it. One that isn't `blamed` has no
+// health check and exited, which by itself never fails the job: it may be a one-off
+// that prepares files. So it is only told of if ECS gives a reason.
+function failureOf(c, { checked, services }) {
+  const exited = Number.isInteger(c.exitCode);
+  const blamed = checked.includes(c.name) || !exited;
+  const kind = c.reason ? kindOf(c.reason) : exited ? 'exit' : 'unhealthy';
+  if (!c.reason && !(exited ? blamed : c.healthStatus === 'UNHEALTHY')) return undefined;
+  const reason = withoutValues(c.reason || '', services);
+  const say = {
+    image: (cut) => `the image of the service ${c.name} could not be pulled: ${cut(reason)}`,
+    start: (cut) => unstartable(c, services) || `${c.name}: ${cut(reason)}`,
+    exit: () => exitOf(c),
+    unhealthy: () => `${c.name} is unhealthy: its --health-cmd kept failing`,
+    other: (cut) => (exited ? `${exitOf(c)} (${cut(reason)})${blamed ? '' : ', which by itself doesn\'t fail the job'}` : `${c.name}: ${cut(reason)}`),
+  }[kind];
+  return { name: c.name, kind, say, blamed, ran: !['image', 'start'].includes(kind) && hasRun(c) };
+}
+const hasRun = (c) => Number.isInteger(c.exitCode) || c.lastStatus === 'RUNNING';
+// Those of a task's services, the ones that are blamed first.
+function failuresIn(task, about) {
+  const all = ((task && task.containers) || []).filter((c) => about.services.some(({ id }) => id === c.name))
+    .map((c) => failureOf(c, about)).filter(Boolean);
+  return [...all.filter((f) => f.blamed), ...all.filter((f) => !f.blamed)];
+}
+
+// Where a service's own log is, a stream that the awslogs driver names, and where that
+// opens in the CloudWatch console, which reads a name encoded twice, with $ for %.
+const LOG_PREFIX = 'runner';
+const streamOf = (id, task) => `${LOG_PREFIX}/${id}/${task.split('/').pop()}`;
+function logLink(id, { group, task }) {
+  const region = task.split(':')[3];
+  const [g, stream] = [group, streamOf(id, task)].map((name) => encodeURIComponent(encodeURIComponent(name)).replaceAll('%', '$'));
+  return `https://${region}.console.aws.amazon.com/cloudwatch/home?region=${region}#logsV2:log-groups/log-group/${g}/log-events/${stream}`;
+}
+
+// The message for a job that didn't start: what happened, which `what(cut)` tells, and
+// each service that failed on a line of its own. A link ends its line, so that nothing
+// after it is taken for a part of it.
+// GitHub's worker cuts a message off after 4,096 characters, since a longer one can't
+// become an annotation on the job's page (actions/runner 2.339.1, ExecutionContext.cs,
+// _maxIssueMessageLength). The patched runner's listener sends ours as it is, so it is
+// kept within that here: AWS's reasons lose their middle, as an end like "not found"
+// says the most, and only names far longer than usual cost the links.
+const MESSAGE_LIMIT = 4096;
+function messageOf(what, failures, where) {
+  let message;
+  for (const [most, links] of [[Infinity, true], [1000, true], [500, true], [250, true], [120, true], [60, true], [60, false]]) {
+    const cut = (text) => (text.length <= most ? text : `${text.slice(0, most / 2)} ... ${text.slice(-most / 2)}`);
+    message = [
+      what(cut),
+      ...failures.map((f) => `${f.say(cut)}${f.ran && links ? `. Its log: ${logLink(f.name, where)}` : ''}`),
+      ...(links ? [] : [`Their logs are in ${where.group}, each in the stream ${streamOf('<service>', where.task)}.`]),
+    ].join('\n');
+    if (message.length <= MESSAGE_LIMIT) break;
+  }
+  return message;
+}
+
+// Why a task that has ended did, as the message for its job, or nothing for one that
+// may still run the job. One told to stop may: its runner has not ended yet.
+function endOf(task, about) {
   if (!task || !(task.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(task.lastStatus))) return undefined;
+  const { services } = about;
   const containers = task.containers || [];
-  const ours = containers.map((c) => unstartable(c, services)).filter(Boolean);
-  // The task repeats the reason of the container it failed for, not always one of
-  // ours. Each then gets its own reason, with its name.
-  const repeated = (c) => c.reason && task.stoppedReason && (task.stoppedReason.includes(c.reason) || c.reason.includes(task.stoppedReason));
-  const stoppedReason = ours.length && containers.some(repeated) ? '' : task.stoppedReason || task.stopCode || 'no reason given';
-  const runner = containers.find((c) => c.name === RUNNER);
-  return [
-    ...(stoppedReason ? [withoutValues(stoppedReason, services)] : []),
-    ...ours,
-    ...stoppedBefore({ ...task, containers }, checked),
-    ...containers.filter((c) => c.reason && !unstartable(c, services) && !stoppedReason.includes(c.reason)).map((c) => `${c.name}: ${withoutValues(c.reason, services)}`),
-    ...(runner && Number.isInteger(runner.exitCode) ? [`the runner exited with code ${runner.exitCode}`] : []),
-  ].join('; ');
+  const failures = failuresIn(task, about);
+  const reasons = failures.filter((f) => f.kind !== 'exit');
+  const others = containers.filter((c) => c.reason && !services.some(({ id }) => id === c.name));
+  // The task repeats the reason of the container it failed for, not always all of it. A
+  // service's is told with its name instead.
+  const { stoppedReason } = task;
+  const repeats = (c) => c.reason && stoppedReason && !others.includes(c)
+    && (c.reason.includes(stoppedReason) || (unstartable(c, services) && stoppedReason.includes(c.reason)));
+  const ownReason = containers.some(repeats) ? '' : stoppedReason || task.stopCode || 'no reason given';
+
+  // ECS ends a task that it can't start the runner in, for a service it waited for
+  // stopped, and says neither that nor which: by then it has stopped them all. A
+  // service may answer that with any exit code, so an error doesn't point to one. Only
+  // a service that was healthy and ended by a signal was surely stopped by ECS: one
+  // that ran out of memory has a reason. All the others are named.
+  let exits = task.stopCode === 'TaskFailedToStart' ? failures.filter((f) => f.kind === 'exit') : [];
+  const shown = ({ name }) => containers.find((c) => c.name === name);
+  const bySignal = (f) => BY_SIGNAL.includes(shown(f).exitCode);
+  let stopped = '';
+  if (others.length || reasons.some((f) => f.blamed)) {
+    // Something else ended it. Only an error may be a failure of the service's own.
+    exits = exits.filter((f) => shown(f).exitCode !== 0 && !bySignal(f))
+      .map((f) => ({ ...f, say: (cut) => `${f.say(cut)}, maybe only because the task ended` }));
+  } else if (exits.length) {
+    const suspects = exits.filter((f) => !(shown(f).healthStatus === 'HEALTHY' && bySignal(f)));
+    if (suspects.length) exits = suspects;
+    stopped = `${exits.length > 1 ? 'one of the services' : `the service ${exits[0].name}`} stopped while the job waited for its services to be healthy:`;
+  }
+  const { exitCode } = shown({ name: RUNNER }) || {};
+  const what = (cut) => [
+    cut(withoutValues(ownReason, services)),
+    ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
+    ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
+    Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
+    stopped,
+  ].filter(Boolean).join('; ');
+  return messageOf((cut) => `The job's task ended before its first step: ${what(cut)}`.trimEnd(), [...exits, ...reasons.filter((f) => f.ran)], about);
 }
 
 // The entry of the job's secret that the runner's container gets, and those of a
@@ -422,7 +508,7 @@ const tooLarge = (what) => new Error(`This job's services are too large for one 
 function jobTemplate(name, services, { cpu, memory }, env) {
   const Tags = [{ Key: 'ci-runner:stack', Value: env.STACK_NAME }];
   const LogConfiguration = { LogDriver: 'awslogs', Options: {
-    'awslogs-group': env.RUNNER_LOG_GROUP, 'awslogs-region': { Ref: 'AWS::Region' }, 'awslogs-stream-prefix': 'runner',
+    'awslogs-group': env.RUNNER_LOG_GROUP, 'awslogs-region': { Ref: 'AWS::Region' }, 'awslogs-stream-prefix': LOG_PREFIX,
   } };
   // ECS gives the container the value of one entry of the secret.
   const fromSecret = (Name, entry) => ({ Name, ValueFrom: { 'Fn::Sub': `\${Secret}:${entry}::` } });
@@ -625,7 +711,11 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   async function takeover(held, task, services, { request, runnerId, readJob, remaining, callMs }) {
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
+    const about = { checked, services, group: env.RUNNER_LOG_GROUP, task };
     let released = false;
+    // The task as last shown, and why it ended, once it has.
+    let seen;
+    let end;
     // Those that ECS has not shown as healthy, by its last word.
     let waiting = checked;
     // Once seen it stays so, and the task's runner never starts.
@@ -639,7 +729,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     while (remaining() > WATCH_MARGIN_MS) {
       // The task is read first: a job with no step after its task's end gets none.
       const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }, callMs()).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
-      const end = endOf(shown, checked, services);
+      seen = shown || seen;
+      end = endOf(shown, about) || end;
       const health = checkedIn(shown, checked);
       if (health.length) waiting = health.filter((c) => c.healthStatus !== 'HEALTHY').map((c) => c.name);
       // ECS shows a service's health up to 10 s late, but not that it started the
@@ -647,7 +738,6 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (shown && (shown.containers || []).some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING')) waiting = [];
       release();
       unopened ||= notOpened(shown, services);
-      const unhealthy = health.filter((c) => c.healthStatus === 'UNHEALTHY').map((c) => c.name);
       const job = await readJob().catch(() => null);
       if (cancelled(job)) return { handoff: 'cancelled' };
       if (started(job) && job.runner_id === runnerId) return { handoff: 'taken over' };
@@ -656,13 +746,24 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!released && !held.running()) throw died(held);
       // The services that wait for them never start, but ECS may keep the task for the others.
       if (unopened && job !== null) throw new Error(unopened);
-      if (end && job !== null) throw new Error(`The job's task ended before its first step: ${end}`);
-      if (unhealthy.length && job !== null) throw new Error(`The ${plural(unhealthy, 'is unhealthy: its', 'are unhealthy: their')} --health-cmd kept failing.`);
+      if (end && job !== null) throw new Error(end);
+      if (health.some((c) => c.healthStatus === 'UNHEALTHY') && job !== null) {
+        const failures = failuresIn(shown, about);
+        const several = failures.filter((f) => f.blamed).length > 1;
+        throw new Error(messageOf(() => `${several ? 'Services' : 'A service'} failed before the job's first step:`, failures, about));
+      }
       await sleep(GITHUB_MS);
     }
     // GitHub could not be read since.
     if (unopened) throw new Error(unopened);
-    if (!released) throw new Error(`The ${plural(waiting, 'was', 'were')} still not healthy ${Math.round((now() - began) / 1000)} s after the job's task was started, and a CI runner can't wait longer.`);
+    if (!released && end) throw new Error(end);
+    if (!released) {
+      const seconds = Math.round((now() - began) / 1000);
+      const failures = failuresIn(seen, about);
+      const late = waiting.filter((id) => !failures.some((f) => f.name === id))
+        .map((name) => ({ name, say: () => `${name} is still not healthy`, ran: checkedIn(seen, [name]).some(hasRun) }));
+      throw new Error(messageOf(() => `The job's services were not all healthy ${seconds} s after its task was started, and a CI runner can't wait longer:`, [...failures, ...late], about));
+    }
     // Its task may still take it over, as long as the assignment lasts.
     return { handoff: 'not seen', why: 'no step had started when the launcher\'s time ran out' };
   }

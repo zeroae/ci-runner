@@ -32,6 +32,8 @@ const NAME = 'ci-runner-20261224120000-555';
 const STACK = 'ci-runner-job-20261224120000-555';
 const TASK = 'arn:aws:ecs:us-east-1:1:task/ci-runner/new1';
 const VERSION = '2.339.1-0123456789ab';
+// Where a service's own log opens in the CloudWatch console, which writes / as $252F.
+const logOf = (id) => `https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#logsV2:log-groups/log-group/$252Fecs$252Fci-runner-runner/log-events/runner$252F${id}$252Fnew1`;
 const redis = { id: 'cache', image: 'redis', ports: ['6379'], settings: [] };
 const MSG = {
   repo: 'zeroae/app', job_id: 555, run_id: 444, head_sha: 'abc123', job_name: 'build (x64, a)', services: true,
@@ -189,7 +191,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     deliver, calls, of, logs, sent, objects, saw, template, job, tmp, left,
     runners: () => fs.readdirSync(path.join(tmp, 'ci-runner-services')).filter((d) => d.startsWith('job-')),
     definition: () => template().Resources.TaskDefinition.Properties,
-    failed: () => (saw().find((l) => l.startsWith('failed ')) || '').slice(7),
+    failed: () => (saw().find((l) => l.startsWith('failed ')) || '').slice(7).replaceAll('\r', '\n'),
   };
 }
 
@@ -758,20 +760,22 @@ test('a job stack that can\'t be made, or a task that ECS refuses, fails the acc
 });
 
 // ECS's words for a task that ends, once it has stopped or is about to.
+const OOM = (id) => `${id} exited with code 137 (OutOfMemoryError: container killed), which by itself doesn't fail the job. Its log: ${logOf(id)}`;
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
+const unpulled = (id, why = PULL) => `the image of the service ${id} could not be pulled: ${why}`;
 for (const [what, task, why] of [
   ['can\'t start, for a wrong image name', { desiredStatus: 'STOPPED', lastStatus: 'PENDING', stopCode: 'TaskFailedToStart', stoppedReason: PULL, containers: [{ name: 'cache', reason: PULL }, { name: 'runner' }] },
-    `The job's task ended before its first step: ${PULL}`],
+    `The job's task ended before its first step: ${unpulled('cache')}`],
   ['finds no capacity', { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Capacity is unavailable at this time.' },
     'The job\'s task ended before its first step: Capacity is unavailable at this time.'],
   ['stops with its runner', { desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name: 'cache', exitCode: 137, reason: 'OutOfMemoryError: container killed' }, { name: 'runner', exitCode: 22 }] },
-    'The job\'s task ended before its first step: Essential container in task exited; cache: OutOfMemoryError: container killed; the runner exited with code 22'],
+    `The job's task ended before its first step: Essential container in task exited; the runner exited with code 22\n${OOM('cache')}`],
 ]) {
   test(`a task that ${what} before the job's first step fails the job straight away with ECS's reason`, async () => {
     const t = setup({ plan: { report: { services: [redis] } }, watch: Infinity, task });
     assert.equal(await t.deliver(), 0);
     assert.equal(t.failed(), why);
-    assert.deepEqual(t.saw().slice(1), ['release', `failed ${why}`]);
+    assert.deepEqual(t.saw().slice(1), ['release', `failed ${why.replaceAll('\n', '\r')}`]);
     assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why, task: TASK, version: VERSION }]);
     assert.deepEqual(t.sent, [], 'GitHub never queues it again');
   });
@@ -783,13 +787,13 @@ for (const [what, settings, reason, others, why] of [
   ['its settings', { entrypoint: '/bin/s3cret -c', volumes: ['a:/s3cret'] }, cannotStart('exec: "/bin/s3cret -c": stat /bin/s3cret -c: no such file or directory'), [],
     'the service cache could not be started (no such file or directory): check its entrypoint and volumes'],
   ['a reason that ends otherwise', { command: 's3cret' }, cannotStart('exec: "s3cret": permission denied: unknown'), [{ name: 'web', exitCode: 137, reason: 'OutOfMemoryError: container killed' }],
-    'the service cache could not be started (permission denied): check its command; web: OutOfMemoryError: container killed'],
+    `the service cache could not be started (permission denied): check its command\n${OOM('web')}`],
   ['a reason nobody knows yet', { command: 's3cret' }, cannotStart('exec: "s3cr'), [], 'the service cache could not be started: check its command'],
-  ['nothing of its own', {}, cannotStart('exec: "/entry.sh": permission denied'), [], cannotStart('exec: "/entry.sh": permission denied')],
+  ['nothing of its own', {}, cannotStart('exec: "/entry.sh": permission denied'), [], `cache: ${cannotStart('exec: "/entry.sh": permission denied')}`],
 ]) {
   test(`a service that can't be started, with ${what}, fails the job by name, without the values that ECS quotes`, async () => {
     const task = { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: reason, containers: [{ name: 'runner' }, { name: 'cache', reason }, ...others] };
-    const t = setup({ plan: { report: { services: [{ ...redis, ...settings }] } }, watch: Infinity, task });
+    const t = setup({ plan: { report: { services: [{ ...redis, ...settings }, { ...redis, id: 'web', ports: [] }] } }, watch: Infinity, task });
     await t.deliver();
     assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
     assert.equal(t.logs[0].why, t.failed());
@@ -813,13 +817,24 @@ const QUOTED = [
   ...['a', 'start', 'container', '1', 'to start', 'x'].map((command) => [{ command }, 'InternalError: failed to start a container, code 1', 'InternalError: failed to start a container, code 1']),
   [{ entrypoint: 'cache:1', volumes: ['cache:/library'], command: 'docker.io' }, 'CannotPullContainerError: failed to resolve ref docker.io/library/cache:1: not found', 'CannotPullContainerError: failed to resolve ref docker.io/library/cache:1: not found'],
 ];
+test('a value that ECS quotes for a service that ran, or for a job that fails for another service, is in no message', async () => {
+  const plan = { report: { services: [...checked('db').report.services, { ...redis, id: 'cache', command: 's3cret-value' }] } };
+  const reason = 'OutOfMemoryError: container killed: s3cret-value';
+  for (const task of [failedToStart({ cache: { exitCode: 137, reason }, db: { exitCode: 1 } }), waitingFor({ cache: { exitCode: 137, reason }, db: 'UNHEALTHY' })]) {
+    const t = setup({ plan, watch: Infinity, task });
+    await t.deliver();
+    assert.match(t.failed(), /cache exited with code 137 \(OutOfMemoryError: container killed: \[command of cache\]\), which by itself/);
+    assert.doesNotMatch(t.failed() + JSON.stringify(t.logs), /s3cret/);
+  }
+});
+
 test('a reason of ECS or CloudFormation that quotes a service\'s settings names them instead, and any other stays whole', { concurrency: 8 }, (all) => Promise.all(
   QUOTED.flatMap(([settings, reason, shown]) => {
     const plan = { report: { services: [{ ...redis, ...settings }] } };
     const task = { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart' };
     return Object.entries({
       'the task\'s reason': [{ watch: Infinity, task: { ...task, stoppedReason: reason } }, `The job's task ended before its first step: ${shown}`],
-      'a container\'s reason': [{ watch: Infinity, task: { ...task, stoppedReason: 'Task failed', containers: [{ name: 'cache', reason }] } }, `The job's task ended before its first step: Task failed; cache: ${shown}`],
+      'a container\'s reason': [{ watch: Infinity, task: { ...task, stoppedReason: 'Task failed', containers: [{ name: 'cache', reason }] } }, `The job's task ended before its first step: Task failed; ${reason.startsWith('CannotPull') ? unpulled('cache', shown) : `cache: ${shown}`}`],
       'the job stack\'s reason': [{ stack: ['CREATE_FAILED'], stackError: reason }, `the job stack ${STACK} failed: ${shown}`],
       'an error of CloudFormation': [{ stack: [new Error(reason)] }, shown],
       'an error of ECS': [{ run: new Error(reason) }, shown],
@@ -851,11 +866,10 @@ test('the launcher\'s own words stay whole, though a service sets a value that i
 
 test('when two services can\'t be started, both are named, whichever of them ECS gives the task\'s reason for', async () => {
   const [of, other] = [cannotStart('exec: "s3cret": permission denied'), cannotStart('exec: "/entry.sh": exec format error')];
-  const pull = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
   for (const [stoppedReason, reason, why] of [
     [other, other, `the service cache could not be started (permission denied): check its command; web: ${other}`],
     [of, other, `the service cache could not be started (permission denied): check its command; web: ${other}`],
-    [pull, pull, `the service cache could not be started (permission denied): check its command; web: ${pull}`],
+    [PULL, PULL, `the service cache could not be started (permission denied): check its command; ${unpulled('web')}`],
     // A reason of the task's own.
     ['Capacity is unavailable at this time.', other, `Capacity is unavailable at this time.; the service cache could not be started (permission denied): check its command; web: ${other}`],
   ]) {
@@ -923,7 +937,7 @@ test('the container for the volumes is never named as a service that stopped or 
     containers: [{ name: 'runner' }, { name: OPENER, exitCode: 0, healthStatus: 'UNKNOWN' }, ...services] });
   const reason = cannotStart('exec: "/entry.sh": permission denied');
   for (const [task, why] of [
-    [ends([{ name: 'cache', exitCode: 143, healthStatus: 'UNKNOWN' }, { name: 'db', exitCode: 1, healthStatus: 'UNKNOWN' }]), 'Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+    [ends([{ name: 'cache', exitCode: 143, healthStatus: 'UNKNOWN' }, { name: 'db', exitCode: 1, healthStatus: 'UNKNOWN' }]), `Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 1. Its log: ${logOf('db')}`],
     [ends([{ name: 'cache', reason }, { name: 'db', exitCode: 143, healthStatus: 'HEALTHY' }], reason), 'the service cache could not be started (permission denied): check its volumes'],
   ]) {
     const t = setup({ plan: withVolume, watch: Infinity, task });
@@ -976,25 +990,25 @@ test('the patched runner keeps its session until the services are healthy, so th
 const stopped = [{ cluster: 'ci-runner', task: TASK, reason: 'ci-runner launcher: the job ended before its first step' }];
 for (const [what, task, why] of [
   ['becomes unhealthy', inTurn(waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), waitingFor({ db: 'UNHEALTHY', cache: 'HEALTHY' })),
-    'The service db is unhealthy: its --health-cmd kept failing.'],
+    `A service failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}`],
   ['becomes unhealthy, as another does', inTurn(waitingFor({ db: 'UNHEALTHY', cache: 'UNHEALTHY' })),
-    'The services db, cache are unhealthy: their --health-cmd kept failing.'],
+    `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache is unhealthy: its --health-cmd kept failing. Its log: ${logOf('cache')}`],
   ['becomes unhealthy once the runner has started', inTurn(waitingFor({ db: 'HEALTHY', cache: 'HEALTHY' }), shownAs({ lastStatus: 'RUNNING' }, { lastStatus: 'RUNNING' }, { db: 'UNHEALTHY', cache: 'HEALTHY' })),
-    'The service db is unhealthy: its --health-cmd kept failing.'],
+    `A service failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}`],
   // ECS names no service, and shows them all as stopped: it stopped the others.
   // The one that ends with an error may be the one that ECS stopped.
   ...[0, 1, 143].map((exitCode) => [`ends beside one that ends with ${exitCode}, neither healthy yet,`, inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode, healthStatus: 'UNKNOWN' } })),
-    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy']),
+    `The job's task ended before its first step: Task failed to start; one of the services stopped while the job waited for its services to be healthy:\ndb exited with code 0. Its log: ${logOf('db')}\ncache exited with code ${exitCode}. Its log: ${logOf('cache')}`]),
   ['fails beside a healthy one that ends without an error', inTurn(failedToStart({ db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 0, healthStatus: 'HEALTHY' } })),
-    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; one of the services stopped while the job waited for its services to be healthy:\ndb exited with code 1. Its log: ${logOf('db')}\ncache exited with code 0. Its log: ${logOf('cache')}`],
   ['fails after it was healthy, while another is not yet', inTurn(failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' }, cache: { exitCode: 143, healthStatus: 'UNKNOWN' } })),
-    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; one of the services stopped while the job waited for its services to be healthy:\ndb exited with code 2. Its log: ${logOf('db')}\ncache exited with code 143. Its log: ${logOf('cache')}`],
   ['fails after the only other one was healthy too', inTurn(failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' }, cache: { exitCode: 143, healthStatus: 'HEALTHY' } })),
-    'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 2. Its log: ${logOf('db')}`],
   ['ends without an error before it is healthy', inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode: 137, healthStatus: 'HEALTHY' } })),
-    'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 0. Its log: ${logOf('db')}`],
   ['is stopped by a signal, as the other one is,', inTurn(failedToStart({ db: { exitCode: 143, healthStatus: 'HEALTHY' }, cache: { exitCode: 137, healthStatus: 'HEALTHY' } })),
-    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; one of the services stopped while the job waited for its services to be healthy:\ndb exited with code 143. Its log: ${logOf('db')}\ncache exited with code 137. Its log: ${logOf('cache')}`],
 ]) {
   test(`a service that ${what} fails the job before its first step, by name, and its task is stopped`, async () => {
     const t = setup({ plan: checked('db', 'cache'), watch: Infinity, task });
@@ -1010,19 +1024,120 @@ test('a service that stops without a health check is not blamed for a task that 
   const plan = { report: { services: [...checked('db').report.services, { ...redis, id: 'plain' }] } };
   const t = setup({ plan, watch: Infinity, task: failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, plain: { exitCode: 1, healthStatus: 'UNKNOWN' } }) });
   await t.deliver();
-  assert.match(t.failed(), /; the service db stopped while/);
+  assert.equal(t.failed(), `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 0. Its log: ${logOf('db')}`);
+});
+
+test('a service that stops the job is named beside one that is no reason for it: without a health check, however it ended', async () => {
+  const plan = { report: { services: [...checked('db').report.services, { ...redis, id: 'plain' }] } };
+  const oom = { exitCode: 137, reason: 'OutOfMemoryError: container killed', healthStatus: 'UNKNOWN' };
+  const t = setup({ plan, watch: Infinity, task: failedToStart({ plain: oom, db: { exitCode: 3, healthStatus: 'UNKNOWN' } }) });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 3. Its log: ${logOf('db')}\n${OOM('plain')}`);
+  const both = setup({ plan, watch: Infinity, task: failedToStart({ plain: { exitCode: 1, healthStatus: 'UNKNOWN' }, db: oom }) });
+  await both.deliver();
+  assert.equal(both.failed(), `The job's task ended before its first step: Task failed to start\ndb exited with code 137 (OutOfMemoryError: container killed). Its log: ${logOf('db')}`);
+});
+
+test('the link to a service\'s log opens the stream that its container writes to, and holds the region, the log group and the stream only', async () => {
+  const id = '_My-db_2-';
+  const t = setup({ plan: checked(id), watch: Infinity, task: failedToStart({ [id]: { exitCode: 1, healthStatus: 'UNKNOWN' } }) });
+  await t.deliver();
+  const [link] = /https:\S+$/.exec(t.failed());
+  const options = container(t.definition(), id).LogConfiguration.Options;
+  const [, group, stream] = /^https:\/\/us-east-1\.console\.aws\.amazon\.com\/cloudwatch\/home\?region=us-east-1#logsV2:log-groups\/log-group\/([^/]+)\/log-events\/([^/]+)$/.exec(link)
+    .map((part) => decodeURIComponent(decodeURIComponent(part.replaceAll('$', '%'))));
+  assert.equal(group, options['awslogs-group']);
+  assert.equal(stream, `${options['awslogs-stream-prefix']}/${id}/new1`);
+});
+
+// The four of them: no health check, or one.
+const four = { report: { services: [...checked('db', 'cache').report.services, { ...redis, id: 'web', ports: [], command: 's3cret' }, { ...redis, id: 'plain', ports: [] }] } };
+const other = 'CannotPullContainerError: pull image manifest has been retried 1 time(s): failed to resolve ref docker.io/library/nope:1: pull access denied';
+for (const [what, task, why] of [
+  ['two wrong images', { ...failedToStart({ web: { reason: PULL }, plain: { reason: other } }), stoppedReason: PULL },
+    `The job's task ended before its first step: ${unpulled('web')}; ${unpulled('plain', other)}`],
+  ['one wrong image of two services', { ...failedToStart({ web: { reason: PULL }, plain: { reason: PULL } }), stoppedReason: 'Task failed to start' },
+    `The job's task ended before its first step: Task failed to start; ${unpulled('web')}; ${unpulled('plain')}`],
+  // The container's reason may be cut off where the task's goes on.
+  ['a reason that the task gives in full', { ...failedToStart({ web: { reason: PULL.slice(0, 50) } }), stoppedReason: PULL },
+    `The job's task ended before its first step: ${PULL}; ${unpulled('web', PULL.slice(0, 50))}`],
+  // ECS may have stopped db for it: only an error of its own is worth a look.
+  ['a wrong image, beside services that ended with it', { ...failedToStart({ web: { reason: PULL }, db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 143, healthStatus: 'UNKNOWN' }, plain: { exitCode: 1 } }), stoppedReason: PULL },
+    `The job's task ended before its first step: ${unpulled('web')}\ndb exited with code 1, maybe only because the task ended. Its log: ${logOf('db')}`],
+  ['an unhealthy service, beside others that failed and one that may prepare files', waitingFor({ plain: { exitCode: 1, lastStatus: 'STOPPED' }, db: 'UNHEALTHY', cache: { exitCode: 0, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }, web: { lastStatus: 'STOPPED', reason: cannotStart('exec: "s3cret": permission denied') } }),
+    `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache exited with code 0. Its log: ${logOf('cache')}\nthe service web could not be started (permission denied): check its command`],
+]) {
+  test(`a job that fails for ${what} names every service that failed, and links the log of each that ran`, async () => {
+    const t = setup({ plan: four, watch: Infinity, task });
+    await t.deliver();
+    assert.equal(t.failed(), why);
+    assert.equal(t.logs[0].why, why);
+  });
+}
+
+test('a long list of failed services arrives whole: GitHub\'s runner cuts a message off after 4,096 characters', async () => {
+  // Nine services, the most a job has, and reasons of ECS as long as those may be.
+  const named = (length) => Array.from({ length: 9 }, (_, i) => `service-${i}-`.padEnd(length, 'x'));
+  const long = `CannotPullContainerError: ${'the registry says so '.repeat(47)}not found`;
+  const oom = `OutOfMemoryError: ${'s3cret '.repeat(140)}killed`;
+  const all = (of, names) => Object.fromEntries(names.map((id) => [id, of]));
+  const plan = (names) => ({ report: { services: checked(...names).report.services.map((s) => ({ ...s, command: 's3cret'.repeat(3) })) } });
+  for (const [ids, of, said, links, show = failedToStart] of [
+    [named(99), { exitCode: 1, healthStatus: 'UNKNOWN' }, 'exited with code 1', 9],
+    [named(60), { exitCode: 137, reason: oom, healthStatus: 'UNKNOWN' }, 'exited with code 137 (OutOfMemoryError', 9],
+    [named(99), { reason: long }, 'could not be pulled: CannotPullContainerError', 0],
+    [named(80), 'UNHEALTHY', 'is unhealthy', 9, waitingFor],
+  ]) {
+    const task = show(all(of, ids));
+    const t = setup({ plan: plan(ids), watch: Infinity, task });
+    await t.deliver();
+    const message = t.failed();
+    assert.ok(message.length <= 4096, `${message.length} characters`);
+    for (const id of ids) {
+      assert.ok(message.split('\n').some((line) => line.includes(`${id} `)), id);
+      if (links) assert.ok(message.split('\n').some((line) => line.endsWith(` ${logOf(id)}`)), `the link of ${id}`);
+    }
+    assert.equal(message.split(said).length - 1, 9);
+    if (task.containers[1].reason) assert.equal(message.split(/(?:not found|killed)/).length - 1, 9, 'a reason\'s end says the most');
+  }
+  // ECS takes a name of 255 characters. Its link then has no room.
+  const names = named(255);
+  const t = setup({ plan: plan(names), watch: Infinity, task: failedToStart(all({ exitCode: 137, reason: oom, healthStatus: 'UNKNOWN' }, names)) });
+  await t.deliver();
+  assert.ok(t.failed().length <= 4096, `${t.failed().length} characters`);
+  for (const id of names) assert.ok(t.failed().includes(`\n${id} exited with code 137`));
+  assert.ok(t.failed().endsWith('\nTheir logs are in /ecs/ci-runner-runner, each in the stream runner/<service>/new1.'));
 });
 
 test('a service that is still not healthy when the launcher\'s time runs out fails the job by name, and is not left as not seen', async () => {
   // What ECS says is unknown too if it can't be asked.
-  for (const [task, names] of [[waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), 'service db was'], [new Error('Rate exceeded'), 'services db, cache were']]) {
+  // One that never ran, as far as ECS has said, has no log.
+  const running = 'db is still not healthy. Its log: ' + logOf('db');
+  for (const [task, lines] of [
+    [waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), [running]],
+    [waitingFor({ db: 'UNKNOWN', cache: { lastStatus: 'PENDING', healthStatus: 'UNKNOWN' } }), [running, 'cache is still not healthy']],
+    [new Error('Rate exceeded'), ['db is still not healthy', 'cache is still not healthy']],
+    [waitingFor({ db: { exitCode: 4, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }, cache: 'UNKNOWN' }), [`db exited with code 4. Its log: ${logOf('db')}`, `cache is still not healthy. Its log: ${logOf('cache')}`]],
+  ]) {
     let time = 450e3;
     const t = setup({ plan: checked('db', 'cache'), watch: Infinity, task: () => { time -= 100e3; if (task instanceof Error) throw task; return task; }, remaining: () => time });
     assert.equal(await t.deliver(), 0);
-    assert.match(t.failed(), new RegExp(`^The ${names} still not healthy \\d+ s after the job's task was started, and a CI runner can't wait longer\\.$`));
+    const [what, ...rest] = t.failed().split('\n');
+    assert.match(what, /^The job's services were not all healthy \d+ s after its task was started, and a CI runner can't wait longer:$/);
+    assert.deepEqual(rest, lines);
     assert.deepEqual(t.of('stopTask'), stopped);
     assert.deepEqual(t.logs.map((l) => [l.handoff, l.why, l.unreported]), [['failed', t.failed(), undefined]]);
   }
+});
+
+test('a job whose task ended while GitHub could not be read is failed for that end, not for services that took too long', async () => {
+  const hangs = { from: 0 };
+  const t = setup({ plan: checked('db', 'cache'), watch: Infinity, timed: true, hangs, task: () => {
+    hangs.from = 450e3;
+    return failedToStart({ db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 143, healthStatus: 'HEALTHY' } });
+  } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.logs[0].why, `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 1. Its log: ${logOf('db')}`);
 });
 
 test('a job whose service is not healthy in time is failed and its task stopped before the launcher\'s own time runs out, whatever hangs', { concurrency: 8 }, (all) => Promise.all(
@@ -1035,7 +1150,7 @@ test('a job whose service is not healthy in time is failed and its task stopped 
     assert.ok(t.left() >= 5e3, `${t.left()} ms left`);
     assert.deepEqual(t.of('stopTask'), stopped);
     assert.deepEqual(t.logs.map((l) => l.handoff), ['failed']);
-    assert.match(t.logs[0].why, /^The service db was still not healthy \d+ s after/);
+    assert.match(t.logs[0].why, /^The job's services were not all healthy \d+ s after .*\ndb is still not healthy/);
     if (!deaf) assert.equal(t.failed(), t.logs[0].why);
   }))),
 ));
