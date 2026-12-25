@@ -28,6 +28,9 @@
 # Environment: GITHUB_TOKEN, optional. GitHub answers more questions an hour with one.
 set -euo pipefail
 
+# The exit status that means "no". A failure never ends with it.
+NO=3
+
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(dirname "$here")/build/patched-runner
 src=$out/src
@@ -121,7 +124,7 @@ outdated() {
   local differ=0
   git -C "$here" diff --quiet HEAD FETCH_HEAD -- "${ours[@]}" || differ=$?
   case $differ in
-    0) echo "main has the same files"; exit 3 ;;
+    0) echo "main has the same files"; exit "$NO" ;;
     1) echo "main has newer files" ;;
     *) exit 1 ;;
   esac
