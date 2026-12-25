@@ -679,7 +679,11 @@ What it does, in order:
    all healthy (below). A task that ends first (a wrong image name, no
    capacity) fails the job with ECS's reason, but for a service that can't be started:
    there ECS quotes the settings, so the message names those it sets and keeps only the
-   system's error, such as `permission denied`. One told to stop but still running,
+   system's error, such as `permission denied`. In any other reason of ECS or
+   CloudFormation, `withoutValues()` puts the setting's name, as `[command of cache]`,
+   in place of a declared `command`, `entrypoint`, `options` or `volumes` value that it
+   quotes. A value that may be a word of AWS's own, such as `a` or `start`, is only
+   replaced in quotes, in brackets or after a colon. A task told to stop but still running,
    as in a Spot reclaim's 2-minute warning, has not ended.
 8. Stops the task (`StopTask`) of a job that failed or was cancelled before its
    first step: its services, or its wait for them, would go on. If it can't, the

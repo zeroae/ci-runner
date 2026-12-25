@@ -296,6 +296,53 @@ function unstartable({ name, reason = '' }, services) {
   return `the service ${name} could not be started${error ? ` (${error})` : ''}: check its ${settings.join(' and ')}`;
 }
 
+// How much of a value AWS may quote at one place of its reason: the characters there
+// that are the value's, or 0. AWS may cut a value off, or the whole reason, at 255
+// characters or more. A value may also be a word that AWS uses itself, such as `a` or
+// `start`: it counts only where it stands in quotes, in brackets or after a colon.
+const LIKE_AWS = /^(?:.{0,3}|\p{L}+|\d+|[\p{L}\s]{0,11})$/su;
+function quotedAt(reason, at, value) {
+  let n = 0;
+  while (n < value.length && reason[at + n] === value[n]) n++;
+  const whole = n === value.length;
+  const cutOff = at + n === reason.length && reason.length >= 255;
+  if (!whole && n < (cutOff ? 4 : 12)) return 0;
+  const before = reason.slice(Math.max(0, at - 2), at);
+  const after = whole ? reason.slice(at + n, at + n + 1) : '';
+  const apart = LIKE_AWS.test(value.slice(0, n))
+    ? /(?:["'`[({<]|: )$/.test(before) && /^(?:$|["'`\])}>,:\\])/.test(after)
+    : !/\w\w$/.test(before.slice(-1) + value[0]) && !/^\w\w/.test(value[n - 1] + after);
+  return apart ? n : 0;
+}
+
+// AWS's reason with the name of the setting in place of each value of a service that
+// it quotes, as written, split into words, or escaped as in JSON.
+function withoutValues(reason, services) {
+  // It quotes the image only, which may be the same word.
+  if (reason.includes('CannotPullContainerError')) return reason;
+  const values = services.flatMap(({ id, entrypoint, volumes = [], ...service }) => {
+    const words = commandOf(service);
+    const { check } = healthOf(service);
+    return Object.entries({
+      command: [service.command, words.join(' '), ...words], entrypoint: [entrypoint],
+      options: [service.options, check && check.Command[1]],
+      volumes: volumes.flatMap((v) => { const { name, target } = volumeOf(v); return [v, name, target, path.posix.resolve(target)]; }),
+    }).flatMap(([setting, texts]) => texts.filter(Boolean).flatMap((t) => [t, JSON.stringify(t).slice(1, -1)]).map((text) => ({ text, label: `[${setting} of ${id}]` })));
+  });
+  let shown = '';
+  for (let at = 0; at < reason.length;) {
+    let most = 0;
+    let label;
+    for (const v of values) {
+      const n = quotedAt(reason, at, v.text);
+      if (n > most) [most, label] = [n, v.label];
+    }
+    shown += label || reason[at];
+    at += most || 1;
+  }
+  return shown;
+}
+
 // Why a task that has ended did, in ECS's words, or nothing for one that may
 // still run the job. One told to stop may: its runner has not ended yet.
 function endOf(task, checked, services) {
@@ -308,10 +355,10 @@ function endOf(task, checked, services) {
   const stoppedReason = ours.length && containers.some(repeated) ? '' : task.stoppedReason || task.stopCode || 'no reason given';
   const runner = containers.find((c) => c.name === RUNNER);
   return [
-    ...(stoppedReason ? [stoppedReason] : []),
+    ...(stoppedReason ? [withoutValues(stoppedReason, services)] : []),
     ...ours,
     ...stoppedBefore({ ...task, containers }, checked),
-    ...containers.filter((c) => c.reason && !unstartable(c, services) && !stoppedReason.includes(c.reason)).map((c) => `${c.name}: ${c.reason}`),
+    ...containers.filter((c) => c.reason && !unstartable(c, services) && !stoppedReason.includes(c.reason)).map((c) => `${c.name}: ${withoutValues(c.reason, services)}`),
     ...(runner && Number.isInteger(runner.exitCode) ? [`the runner exited with code ${runner.exitCode}`] : []),
   ].join('; ');
 }
@@ -691,7 +738,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
       // <stack>-job-<stamp>-<job id>, from the runner's <stack>-<stamp>-<job id>.
       const stackName = `${env.STACK_NAME}-job${name.slice(env.STACK_NAME.length)}`;
-      const stack = await createJobStack(stackName, jobTemplate(stackName, report.services, request.overrides, env), request.tags, remaining);
+      const quoting = (e) => { throw new Error(withoutValues(String(e.message || e), report.services)); };
+      const stack = await createJobStack(stackName, jobTemplate(stackName, report.services, request.overrides, env), request.tags, remaining).catch(quoting);
       await jobSecret.put({ SecretId: stack.Secret, SecretString: secret });
 
       // A job cancelled or lost meanwhile gets no task.
@@ -699,7 +747,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!held.running()) throw died(held);
       if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
-      task = startedTask(await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }));
+      task = startedTask(await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }).catch(quoting));
       return await ended(await takeover(held, task, report.services, launch));
     } catch (e) {
       const why = String(e.message || e);

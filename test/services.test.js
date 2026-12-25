@@ -97,7 +97,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     throw new Error('unexpected ' + key);
   };
   const ecs = {
-    runTask: async (i) => { call('runTask', i); return run || { tasks: [{ taskArn: TASK }], failures: [] }; },
+    runTask: async (i) => { call('runTask', i); if (run instanceof Error) throw run; return run || { tasks: [{ taskArn: TASK }], failures: [] }; },
     stopTask: async (i) => { call('stopTask', i); if (stopFails) throw stopFails; return {}; },
     listTasks: async (i) => ({ taskArns: tasks.filter((t) => t.desiredStatus === i.desiredStatus).map((t) => t.taskArn) }),
     describeTasks: async (i) => {
@@ -724,6 +724,42 @@ for (const [what, settings, reason, others, why] of [
     assert.equal(t.logs[0].why, t.failed());
   });
 }
+
+// Any other reason that quotes a value: made up, as nobody knows all that AWS may say.
+const VALUES = { command: 'serve --token "s3cret one" sesame', entrypoint: '/bin/s3cret -x', options: '--health-cmd "check \\"s3cret\\" -q"', volumes: ['s3cret-data:/var/s3cret/'] };
+const LONG = `sh -c "${'echo s3cret; '.repeat(200)}"`;
+const QUOTED = [
+  [VALUES, 'ResourceInitializationError: unable to run [/bin/s3cret -x serve --token s3cret one sesame] in cache', 'ResourceInitializationError: unable to run [[entrypoint of cache] [command of cache]] in cache'],
+  [VALUES, 'CannotCreateContainerError: bad args ["serve","--token","s3cret one","sesame"]', 'CannotCreateContainerError: bad args ["[command of cache]","[command of cache]","[command of cache]","[command of cache]"]'],
+  [VALUES, 'bad health check CMD-SHELL check "s3cret" -q, or "check \\"s3cret\\" -q"', 'bad health check CMD-SHELL [options of cache], or "[options of cache]"'],
+  [VALUES, 'volume s3cret-data can\'t be mounted at /rootfs/var/s3cret: exists', 'volume [volumes of cache] can\'t be mounted at /rootfs[volumes of cache]: exists'],
+  [{ command: 'a' }, 'InternalError: exec: "a": is a directory', 'InternalError: exec: "[command of cache]": is a directory'],
+  // Cut off by AWS, at its end or before its own words.
+  [{ command: LONG }, `InternalError: exec ${LONG.slice(0, 400)}`, 'InternalError: exec [command of cache]'],
+  [{ command: LONG }, `InternalError: exec ${LONG.slice(0, 40)}... (Service: AmazonECS)`, 'InternalError: exec [command of cache]... (Service: AmazonECS)'],
+  [{ entrypoint: '/s3cret/start' }, `InternalError: ${'x'.repeat(250)}: "/s3cr`, `InternalError: ${'x'.repeat(250)}: "[entrypoint of cache]`],
+  // A value that is a word of AWS's own is only taken for ours where it is quoted.
+  ...['a', 'start', 'container', '1', 'to start', 'x'].map((command) => [{ command }, 'InternalError: failed to start a container, code 1', 'InternalError: failed to start a container, code 1']),
+  [{ entrypoint: 'cache:1', volumes: ['cache:/library'], command: 'docker.io' }, 'CannotPullContainerError: failed to resolve ref docker.io/library/cache:1: not found', 'CannotPullContainerError: failed to resolve ref docker.io/library/cache:1: not found'],
+];
+test('a reason of ECS or CloudFormation that quotes a service\'s settings names them instead, and any other stays whole', { concurrency: 8 }, (all) => Promise.all(
+  QUOTED.flatMap(([settings, reason, shown]) => {
+    const plan = { report: { services: [{ ...redis, ...settings }] } };
+    const task = { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart' };
+    return Object.entries({
+      'the task\'s reason': [{ watch: Infinity, task: { ...task, stoppedReason: reason } }, `The job's task ended before its first step: ${shown}`],
+      'a container\'s reason': [{ watch: Infinity, task: { ...task, stoppedReason: 'Task failed', containers: [{ name: 'cache', reason }] } }, `The job's task ended before its first step: Task failed; cache: ${shown}`],
+      'the job stack\'s reason': [{ stack: ['CREATE_FAILED'], stackError: reason }, `the job stack ${STACK} failed: ${shown}`],
+      'an error of CloudFormation': [{ stack: [new Error(reason)] }, shown],
+      'an error of ECS': [{ run: new Error(reason) }, shown],
+    }).map(([where, [given, why]]) => all.test(`${where}: ${shown.slice(0, 80)}, for ${JSON.stringify(settings).slice(0, 40)}`, async () => {
+      const t = setup({ plan, ...given });
+      await t.deliver();
+      assert.equal(t.failed(), why);
+      assert.equal(t.logs[0].why, why);
+    }));
+  }),
+));
 
 test('when two services can\'t be started, both are named, whichever of them ECS gives the task\'s reason for', async () => {
   const [of, other] = [cannotStart('exec: "s3cret": permission denied'), cannotStart('exec: "/entry.sh": exec format error')];
