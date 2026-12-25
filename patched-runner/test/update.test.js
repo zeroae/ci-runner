@@ -6,99 +6,11 @@
 const { describe, test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const { createUpdate } = require('../update.js');
 const { createProof } = require('../prove.js');
 const { skip, startEmulator } = require('../../test/aws-emulator.js');
 const { runnerBucket } = require('./runner-bucket.js');
-
-const OURS = 'aaaaaaaaaaaa';
-const LIVE = `2.339.1-${OURS}`;
-const NEW = `2.340.0-${OURS}`;
-const done = (stdout = '') => ({ status: 0, stdout, stderr: '' });
-const failed = (stderr, status = 1) => ({ status, stdout: '', stderr });
-
-// build.sh, for a GitHub whose newest release is `newest`. `broken` names the
-// step that fails: release, source, test or build.
-function fakeBuild(w) {
-  return (command, release) => {
-    if (w.broken === command) return failed(`${command} failed`);
-    w.ran.push(command);
-    const about = release && release.startsWith('{') ? JSON.parse(release) : { release: release || w.newest, commit: 'c'.repeat(40), sha256: 'd'.repeat(64) };
-    const version = `${about.release}-${w.ours}`;
-    if (command === 'release') return done(`${JSON.stringify(about)}\n`);
-    if (command === 'version') return done(`${version}\n`);
-    if (command !== 'build') return done();
-    const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'built-')), version);
-    fs.mkdirSync(dir);
-    for (const f of ['release.json', 'task.tar.gz', 'launcher.tar.gz']) fs.writeFileSync(path.join(dir, f), JSON.stringify(about));
-    return done(`${dir}\n`);
-  };
-}
-
-// publish.sh, with the bucket in memory. Its exit statuses are the real one's.
-function fakePublish(w) {
-  const b = w.bucket;
-  const commands = {
-    list: () => done([
-      ...b.published.map((v) => `${v} 2026-12-24T10:00:00+00:00${v === b.live ? ' live' : ''}${v === b.candidate ? ' candidate' : ''}${b.refused.includes(v) ? ' refused' : ''}\n`),
-      ...b.refused.filter((v) => !b.published.includes(v)).map((v) => `${v} removed refused\n`),
-    ].join('')),
-    publish: (update, dir) => { assert.equal(update, '--update'); b.published.push(path.basename(dir)); return done(); },
-    candidate: (v) => { if (!b.published.includes(v)) return failed('not published'); b.candidate = v; return done(); },
-    'clear-candidate': () => { b.candidate = undefined; return done(); },
-    live: (update, v) => {
-      assert.equal(update, '--update');
-      if (b.refused.includes(v)) return failed('refused', 3);
-      b.record.push({ version: v, replaced: b.live, by: 'update' });
-      b.live = v;
-      return done();
-    },
-    clean: () => { b.cleaned += 1; return done(); },
-  };
-  return (command, ...args) => {
-    if (w.broken === command) return failed(`${command} failed`);
-    w.ran.push(command);
-    return commands[command](...args);
-  };
-}
-
-function setup({ newest = '2.340.0', ours = OURS, live = LIVE, published = [live], refused = [], broken, proof = () => done() } = {}) {
-  const w = { newest, ours, broken, ran: [], proof, bucket: { live, published: [...published], refused: [...refused], candidate: undefined, record: [], cleaned: 0 } };
-  w.scripts = { 'build.sh': fakeBuild(w), 'publish.sh': fakePublish(w), 'prove.js': (v) => { w.ran.push('prove'); return w.proof(v, w.bucket); } };
-  return w;
-}
-
-// The workflow's jobs, in its order. `cancelled` names the job the run is
-// cancelled in. Answers each job's result, and what `find` and `decide` put out.
-async function run(w, { release = '', cancelled } = {}) {
-  const say = [];
-  const results = {};
-  const outputs = {};
-  let over = false;
-  const script = async (name, ...args) => w.scripts[name](...args);
-  const update = createUpdate({ run: script, print: (l) => { const [, k, v] = l.match(/^(\w+)=(.*)$/); outputs[k] = v; }, explain: (l) => say.push(l) });
-  async function job(name, needed, work, always) {
-    if ((over && !always) || !needed) { results[name] = 'skipped'; return; }
-    if (name === cancelled) { over = true; results[name] = 'cancelled'; return; }
-    results[name] = await work() === 0 ? 'success' : 'failure';
-  }
-  const direct = (...args) => async () => (await script(...args)).status;
-  await job('find', true, () => update.find(release));
-  await job('decide', results.find === 'success', () => update.decide(outputs.version));
-  const { version, next } = outputs;
-  await job('patch', next === 'build', direct('build.sh', 'source', outputs.release));
-  await job('test', results.patch === 'success', direct('build.sh', 'test', outputs.release));
-  let folder;
-  await job('build', results.patch === 'success', async () => { const r = await script('build.sh', 'build', outputs.release); folder = r.stdout.trim(); return r.status; });
-  await job('publish', next === 'prove' || (results.test === 'success' && results.build === 'success'), () => update.publish(version, next === 'build' ? folder : undefined));
-  await job('prove', results.publish === 'success', direct('prove.js', version));
-  await job('live', results.prove === 'success', () => update.live(version, results.prove));
-  await job('tidy', ['build', 'prove'].includes(next), () => update.tidy(results.live), true);
-  return { results, version, next, say: say.join('\n'), failed: Object.keys(results).filter((j) => ['failure', 'cancelled'].includes(results[j])) };
-}
+const { OURS, LIVE, NEW, done, failed, setup, run } = require('./update-run.js');
 
 test('a new release is built, tested, published, proved and put live, as the update\'s doing', async () => {
   const w = setup({ proof: (v, b) => (b.candidate === v && b.live === LIVE ? done() : failed('not the candidate')) });
@@ -127,7 +39,7 @@ test('a refused version is skipped, also once its files are gone, until our patc
     assert.deepEqual([r.next, r.failed], ['refused', []]);
     assert.match(r.say, /refused: someone rolled back from it/);
     assert.equal(w.bucket.live, LIVE);
-    assert.deepEqual(w.ran, ['release', 'version', 'list']);
+    assert.deepEqual([...new Set(w.ran)], ['release', 'version', 'list']);
   }
   for (const change of [{ newest: '2.341.0' }, { ours: 'bbbbbbbbbbbb' }]) {
     const w = setup({ refused: [NEW], ...change });

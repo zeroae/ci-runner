@@ -13,50 +13,16 @@
 //
 // Environment: PROOF_APP_ID and PROOF_APP_PRIVATE_KEY, the GitHub App that may
 // start the job, and PROOF_CANARY_REPO, the canary repo's name without the org.
-const crypto = require('node:crypto');
+const { ORG, Failure, reason, createGitHub, fetchInTime } = require('./github.js');
 
-const API = 'https://api.github.com';
-const ORG = 'zeroae';
 const WORKFLOW = 'patched-runner-proof.yml';
 const POLL_MS = 10e3;
 // The wait for a runner included: a candidate that can't take a job leaves it queued.
 const LIMIT_MS = 20 * 60e3;
 const CANCEL_MS = 60e3;
 
-const b64u = (s) => Buffer.from(s).toString('base64url');
-
-function appJwt(appId, pem, nowMs) {
-  const iat = Math.floor(nowMs / 1000) - 60; // GitHub allows for clock drift this way
-  const data = `${b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))}.${b64u(JSON.stringify({ iat, exp: iat + 540, iss: String(appId) }))}`;
-  return `${data}.${crypto.sign('sha256', Buffer.from(data), pem).toString('base64url')}`;
-}
-
-// A reason of our own words, which may be printed. Any other error may quote GitHub.
-class Failure extends Error {}
-
 function createProof({ fetch, env, now, sleep, print, explain }) {
-  async function gh(doing, method, path, token, body) {
-    let res;
-    try {
-      res = await fetch(API + path, {
-        method, body: body && JSON.stringify(body),
-        headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'ci-runner', authorization: `Bearer ${token}`, ...(body && { 'content-type': 'application/json' }) },
-      });
-    } catch {
-      throw new Failure(`${doing}: GitHub didn't answer`);
-    }
-    if (!res.ok) throw new Failure(`${doing}: GitHub answered ${res.status}`);
-    return (await res.json().catch(() => null)) || {};
-  }
-
-  // The App's token for the canary repo. It lasts an hour, longer than a proof.
-  async function appToken(repo) {
-    let jwt;
-    try { jwt = appJwt(env.PROOF_APP_ID, env.PROOF_APP_PRIVATE_KEY, now()); } catch { throw new Failure('PROOF_APP_PRIVATE_KEY can\'t sign'); }
-    const { id } = await gh('finding the App\'s installation', 'GET', `${repo}/installation`, jwt);
-    const { token } = await gh('getting the App\'s token', 'POST', `/app/installations/${id}/access_tokens`, jwt, { repositories: [env.PROOF_CANARY_REPO], permissions: { actions: 'write' } });
-    return token;
-  }
+  const { gh, need, appToken } = createGitHub({ fetch, env, now });
 
   // How the run has ended by then, or nothing. A read that fails is made again.
   async function conclusionBy(end, run, token) {
@@ -70,9 +36,9 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
 
   async function proof(version) {
     if (!/^\d+\.\d+\.\d+-[0-9a-f]{12}$/.test(version)) throw new Failure('give the name of a version, such as 2.339.1-0123456789ab');
-    for (const name of ['PROOF_APP_ID', 'PROOF_APP_PRIVATE_KEY', 'PROOF_CANARY_REPO']) if (!env[name]) throw new Failure(`${name} is not set`);
+    need('PROOF_APP_ID', 'PROOF_APP_PRIVATE_KEY', 'PROOF_CANARY_REPO');
     const repo = `/repos/${ORG}/${env.PROOF_CANARY_REPO}`;
-    const token = await appToken(repo);
+    const token = await appToken(repo, { repositories: [env.PROOF_CANARY_REPO], permissions: { actions: 'write' } }); // it outlasts a proof
 
     const end = now() + LIMIT_MS;
     const started = await gh('starting the proof job', 'POST', `${repo}/actions/workflows/${WORKFLOW}/dispatches`, token, { ref: 'main', inputs: { version }, return_run_details: true });
@@ -96,7 +62,7 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
     try {
       await proof(version);
     } catch (e) {
-      explain(e instanceof Failure ? e.message : `an unexpected ${e.name}`);
+      explain(reason(e));
       print('proof failed');
       return 1;
     }
@@ -109,7 +75,7 @@ module.exports = { createProof };
 
 if (require.main === module) {
   createProof({
-    fetch: (url, init) => globalThis.fetch(url, { ...init, signal: AbortSignal.timeout(30e3) }),
+    fetch: fetchInTime,
     env: process.env,
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),

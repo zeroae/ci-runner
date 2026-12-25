@@ -259,3 +259,69 @@ jobs:
           LIVE: ${{ needs.live.result }}
           RUNNER_BUCKET: ${{ vars.RUNNER_BUCKET }}
           PROFILE: ""
+
+  # The report: one issue, open while the patched runner is not up to date. Three
+  # jobs, since each fact needs a credential that the others must not hold. They
+  # run whatever became of the update, and the issue is made without the first two
+  # if they fail. Which version is live is read last, as `live` can fail after it
+  # moved the pointer.
+  current:
+    needs: [find, decide, live]
+    if: >-
+      always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.version
+      && needs.live.result != 'success' && needs.decide.outputs.next != 'nothing'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the OIDC token for the publishing role
+    outputs:
+      live: ${{ steps.current.outputs.live }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_IMAGE_PUSH_ROLE_ARN }}
+          aws-region: us-east-1
+      - id: current
+        run: patched-runner/update.js current >> "$GITHUB_OUTPUT"
+        env:
+          RUNNER_BUCKET: ${{ vars.RUNNER_BUCKET }}
+          PROFILE: ""
+
+  # In the environment for the App, which alone may read GitHub's date.
+  deadline:
+    needs: current
+    if: always() && needs.current.outputs.live
+    runs-on: ubuntu-latest
+    environment: runner-proof
+    timeout-minutes: 10
+    outputs:
+      stops: ${{ steps.deadline.outputs.stops }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: deadline
+        run: patched-runner/update.js deadline "$LIVE" >> "$GITHUB_OUTPUT"
+        env:
+          LIVE: ${{ needs.current.outputs.live }}
+          PROOF_APP_ID: ${{ vars.PROOF_APP_ID }}
+          PROOF_APP_PRIVATE_KEY: ${{ secrets.PROOF_APP_PRIVATE_KEY }}
+
+  # The only job that may write issues. It has the jobs' results and outputs, and
+  # none of their logs. After a proof by hand it leaves the issue alone.
+  report:
+    needs: [find, decide, patch, test, build, publish, prove, live, tidy, current, deadline]
+    if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: patched-runner/update.js report
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          NAMED: ${{ inputs.release }}
+          PROVED: ${{ inputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}

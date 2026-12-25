@@ -904,8 +904,9 @@ prove or roll back the patched runner" has the commands.
   given. It asks GitHub for the release's commit and its x64 archive's SHA-256,
   and checks both. **`publish.sh`** publishes a version, which moves no pointer,
   and moves the pointers.
-- **`prove.js`** proves a version, and **`update.js`** decides what the weekly
-  update does (both below).
+- **`prove.js`** proves a version, **`update.js`** decides what the weekly
+  update does, and **`report.js`** what the issue about a failed one says (all
+  below). **`github.js`** holds their calls to GitHub.
 - **`.github/workflows/patched-runner.yml`** runs the update on `main`. On a pull
   request that touches `patched-runner/` or the workflow, it runs the scripts'
   tests and GitHub's suite, and builds. For the other files it watches (the
@@ -953,7 +954,8 @@ The workflow `patched-runner.yml` runs it, in an update or by hand, from the Git
 environment `runner-proof`, which admits only `main`. The environment holds a
 GitHub App's id and key (`PROOF_APP_ID`, `PROOF_APP_PRIVATE_KEY`) and the canary
 repo's name (`PROOF_CANARY_REPO`). The App may only read and write Actions, in the
-canary repo alone. This repo's own token can't start a job in another repo, and the
+canary repo alone, and, if the owner granted it, read the org's self-hosted
+runners, for the date below. This repo's own token can't start a job in another repo, and the
 `ci-runner` App would need that right in every repo it serves.
 
 **The weekly update.** `patched-runner.yml` runs it on `main`: each Monday, when a
@@ -972,6 +974,9 @@ credential hold it:
 | `prove` | runs `prove.js` | the proof's App |
 | `live` | puts it live, only after a passed proof | publishing role |
 | `tidy` | clears the candidate, whatever became of the update, and removes old versions if a new one went live. If it fails, the update stands | publishing role |
+| `current` | unless all is well: reads which version is live now | publishing role |
+| `deadline` | asks GitHub when that version stops getting jobs | the proof's App |
+| `report` | opens, changes or closes the issue (below) | this workflow's token, which may write issues |
 
 `update.js` makes the decisions, one command per job, and its header lists them.
 Its tests run the jobs in order on fakes, and on the real `publish.sh` with
@@ -982,8 +987,33 @@ The publishing role is `ImagePushRole` (see "The runner image in ECR"). On the
 runner bucket it may list, read the pointers and the record, write versions,
 pointers and record entries, and delete versions and the candidate. It can't delete
 the live pointer, and can't write or remove a refused mark. It doesn't trust a job
-in an environment, whose OIDC token has another `sub`, so `prove` can't publish and
-the other jobs can't reach the App's key.
+in an environment, whose OIDC token has another `sub`, so `prove` and `deadline` can't
+publish and the other jobs can't reach the App's key.
+
+**The issue.** `report` runs whatever became of the other jobs, and reads only
+their results and outputs. There is one issue, open while the patched runner is not
+up to date:
+
+- It opens, with `needs-triage`, when a step fails, crashes, runs out of time or is
+  cancelled, and when GitHub's newest release makes a refused version. A later
+  failure rewrites it. It closes when a version goes live, and when a run finds the
+  newest one live.
+- An update to a release that someone named, and that is not GitHub's newest, says
+  nothing of the newest when it finds that version live or refused. The issue then
+  stays as it is, as it does after a proof by hand.
+- A `tidy` that fails after a version went live opens nothing and doesn't keep the
+  issue open: the patched runner is up to date, the run is red, and the next update
+  that puts a version live cleans up again. After a failed update, the issue says
+  that the candidate was left.
+- The update finds its issue by a mark in the text and by the author,
+  `github-actions[bot]`, since anyone can open an issue here.
+- The date is GitHub's own (`runtime_deprecates_at` of
+  `GET /orgs/{org}/actions/runners/deprecations/{version}`). GitHub gives it late,
+  and only the App may ask, so without it the date is an estimate: 63 days from the
+  first newer release. On 2026-12-24, GitHub's date for 2.335.1 was 66 days after
+  2.336.0.
+- GitHub hides a secret in a log but not in an issue. So the text is made only from
+  the words in `report.js` and from versions and dates that match a pattern.
 
 **Holding a job.** Run `<root>/bin/Runner.Listener run --jitconfig <config>`
 with `CI_HANDOFF_DIR` naming an empty folder, and with

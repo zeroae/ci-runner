@@ -19,23 +19,32 @@
 //                                           proof's job ended
 //   update.js tidy [<live>]                 end the test, and if <live> is `success`, how that
 //                                           job ended, remove the old versions
+//   update.js current                       which version is live now: `live=`
+//   update.js deadline <version>            when GitHub says it stops getting jobs: `stops=`, a
+//                                           date, or nothing if GitHub or the App can't say
+//   update.js report                        open, change or close the issue (report.js)
 //
 // The lines `name=value` go to the output, for the workflow, and everything else
 // to the error output. Exit status: 0 done; anything else failed.
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const { ORG, reason, createGitHub, fetchInTime } = require('./github.js');
+const { report } = require('./report.js');
 
 // publish.sh's exit status for "no".
 const NO = 3;
 
 // `run` runs a script of this folder, and answers its exit status and output.
-function createUpdate({ run, print, explain }) {
+function createUpdate({ run, print, explain, fetch, env, now }) {
   // What a script printed, once it has done its work.
   async function ask(script, ...args) {
     const { status, stdout } = await run(script, ...args);
     if (status !== 0) throw new Error(`${script} ${args[0]} failed`);
     return stdout.trim();
   }
+
+  // The published versions and their marks, as [version, when, ...marks].
+  const listing = async () => (await ask('publish.sh', 'list')).split('\n').map((l) => l.split(' '));
 
   const commands = {
     async find(named = '') {
@@ -46,8 +55,7 @@ function createUpdate({ run, print, explain }) {
 
     // From one listing, so that the answers belong together.
     async decide(version) {
-      const lines = (await ask('publish.sh', 'list')).split('\n').map((l) => l.split(' '));
-      const [, when, ...marks] = lines.find(([v]) => v === version) || [];
+      const [, when, ...marks] = (await listing()).find(([v]) => v === version) || [];
       let next = 'build';
       if (marks.includes('live')) next = 'nothing';
       else if (marks.includes('refused')) next = 'refused';
@@ -83,6 +91,32 @@ function createUpdate({ run, print, explain }) {
       for (const [command, why] of jobs) if ((await run('publish.sh', command)).status !== 0) failures.push(why);
       if (failures.length) throw new Error(failures.join('\n'));
     },
+
+    // Asked after the update, which may have moved the pointer before it failed.
+    async current() {
+      const [version] = (await listing()).find(([, , ...marks]) => marks.includes('live')) || [];
+      if (!version) throw new Error('no published version is live');
+      print(`live=${version}`);
+    },
+
+    // Without an answer the date is estimated, so this is no failure. The App may
+    // not have the right, and GitHub gives a date only late.
+    async deadline(version) {
+      const { gh, need, appToken } = createGitHub({ fetch, env, now });
+      let stops = '';
+      try {
+        need('PROOF_APP_ID', 'PROOF_APP_PRIVATE_KEY');
+        const token = await appToken(`/orgs/${ORG}`, { permissions: { organization_self_hosted_runners: 'read' } });
+        const { runtime_deprecates_at: at } = await gh('reading the date', 'GET', `/orgs/${ORG}/actions/runners/deprecations/${version.split('-')[0]}`, token);
+        if (at) stops = new Date(at).toISOString().slice(0, 10);
+        else explain('GitHub gives no date yet');
+      } catch (e) {
+        explain(`no date from GitHub: ${reason(e)}`);
+      }
+      print(`stops=${stops}`);
+    },
+
+    report: () => report({ fetch, env, now, explain }),
   };
 
   // Each command answers the exit status.
@@ -109,10 +143,10 @@ if (require.main === module) {
     child.on('error', reject);
     child.on('close', (status) => resolve({ status, stdout }));
   });
-  const update = createUpdate({ run, print: console.log, explain: console.error });
+  const update = createUpdate({ run, print: console.log, explain: console.error, fetch: fetchInTime, env: process.env, now: Date.now });
   const [name, ...args] = process.argv.slice(2);
   // Without it publish.sh would ask the stack, which the workflow's role may not.
-  if (Object.hasOwn(update, name || '') && name !== 'find' && !process.env.RUNNER_BUCKET) { console.error('RUNNER_BUCKET is not set: docs/runbook.md, "Keep the patched runner up to date"'); process.exitCode = 1; }
+  if (Object.hasOwn(update, name || '') && !['find', 'deadline', 'report'].includes(name) && !process.env.RUNNER_BUCKET) { console.error('RUNNER_BUCKET is not set: docs/runbook.md, "Keep the patched runner up to date"'); process.exitCode = 1; }
   else if (Object.hasOwn(update, name || '')) update[name](...args).then((status) => { process.exitCode = status; });
-  else { console.error('usage: update.js find [<release>] | decide <version> | publish <version> [<folder>] | live <version> <proof> | tidy [<live>]'); process.exitCode = 2; }
+  else { console.error('usage: update.js find [<release>] | decide <version> | publish <version> [<folder>] | live <version> <proof> | tidy [<live>] | current | deadline <version> | report'); process.exitCode = 2; }
 }
