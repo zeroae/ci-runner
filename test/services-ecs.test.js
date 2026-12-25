@@ -23,34 +23,39 @@ before(async () => {
 });
 after(() => { if (aws) aws.stop(); });
 
+const SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:000000000000:secret:x';
 // A task definition as the template writes it, as ECS's own API takes it.
 const asEcs = (x) => {
   if (Array.isArray(x)) return x.map(asEcs);
   if (x === null || typeof x !== 'object') return x;
-  if (x.Ref) return x.Ref === 'AWS::Region' ? 'us-east-1' : 'arn:aws:secretsmanager:us-east-1:000000000000:secret:x';
+  if (x.Ref) return 'us-east-1';
+  if (x['Fn::Sub']) return x['Fn::Sub'].replace('${Secret}', SECRET_ARN);
   return Object.fromEntries(Object.entries(x).map(([k, v]) => [/^[A-Z]/.test(k) ? k[0].toLowerCase() + k.slice(1) : k, asEcs(v)]));
 };
 
 const tags = { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': 'ci-runner-20261224120000-555', 'ci-runner:job-id': '555', 'ci-runner:job-name': 'build _x64_ a_' };
 
 // Launches one job of two services; `steps` are its steps on GitHub, and
-// `running` is called with the task once it is started.
+// `running` is called with the task once it is started, and answers what GitHub
+// says of the job from then on, if that changes.
 async function launchJob(jobId, steps, running = async () => {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   const services = [
-    { id: 'cache', image: 'redis:7-alpine', ports: ['6379:6379'], settings: [] },
-    { id: '_web-1', image: 'public.ecr.aws/nginx/nginx', ports: ['80'], settings: [] },
+    { id: 'cache', image: 'redis:7-alpine', ports: ['6379:6379'], settings: [], env: { 'a.dotted-name': 'x', EMPTY: '' }, options: '--health-cmd "redis-cli ping" --health-interval 5s',
+      entrypoint: 'docker-entrypoint.sh', command: 'redis-server --dir "/my data"', volumes: ['shared:/my data', 'only-1:/x:ro'] },
+    { id: '_web-1', image: 'public.ecr.aws/nginx/nginx', ports: ['80'], settings: [], volumes: ['shared:/usr/share/nginx/html:ro'] },
   ];
   let template;
+  let job = { status: 'in_progress', runner_id: 77, steps };
   const launch = createServices({
     s3: { get: async (key) => (key === 'live' ? Buffer.from('2.339.1-0123456789ab\n') : archive), link: async () => 'https://signed.example/' },
     cloudformation: {
       // The emulator, unlike CloudFormation, takes a container's DependsOn
-      // Condition for one of the template's, so it gets one of that name.
+      // Condition for one of the template's, so it gets those of these names.
       createStack: async (i) => {
         template = JSON.parse(i.TemplateBody);
-        return aws.cloudformation('CreateStack', { ...i, TemplateBody: JSON.stringify({ ...template, Conditions: { START: { 'Fn::Equals': ['a', 'a'] } } }) });
+        return aws.cloudformation('CreateStack', { ...i, TemplateBody: JSON.stringify({ ...template, Conditions: { START: { 'Fn::Equals': ['a', 'a'] }, HEALTHY: { 'Fn::Equals': ['a', 'a'] }, SUCCESS: { 'Fn::Equals': ['a', 'a'] } } }) });
       },
       describeStacks: (i) => aws.cloudformation('DescribeStacks', i),
     },
@@ -61,10 +66,11 @@ async function launchJob(jobId, steps, running = async () => {}) {
         const { taskDefinition } = await aws.ecs('RegisterTaskDefinition', asEcs(template.Resources.TaskDefinition.Properties));
         assert.ok(i.taskDefinition.endsWith(`:task-definition/ci-runner-job-20261224120000-${jobId}:1`), 'the stack\'s output');
         const r = await aws.ecs('RunTask', { ...i, taskDefinition: taskDefinition.taskDefinitionArn });
-        await running(r.tasks[0].taskArn);
+        job = { ...job, ...await running(r.tasks[0].taskArn) };
         return r;
       },
       describeTasks: (i) => aws.ecs('DescribeTasks', i),
+      stopTask: (i) => aws.ecs('StopTask', i),
     },
     env: {
       PATH: process.env.PATH, STACK_NAME: 'ci-runner', RUNNER_IMAGE: '000000000000.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest',
@@ -75,7 +81,7 @@ async function launchJob(jobId, steps, running = async () => {}) {
   const r = await launch({
     name: `ci-runner-20261224120000-${jobId}`, runnerId: 77, arch: 'x64', remaining: () => 450e3,
     jitConfig: jitConfig({ report: { services }, seen }),
-    readJob: async () => ({ status: 'in_progress', runner_id: 77, steps }),
+    readJob: async () => job,
     request: {
       cluster: 'ci-runner', count: 1, capacityProviderStrategy: [{ capacityProvider: 'FARGATE_SPOT', weight: 1 }],
       networkConfiguration: { awsvpcConfiguration: { subnets: net.subnets, securityGroups: [net.sg], assignPublicIp: 'ENABLED' } },
@@ -90,18 +96,40 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
   const { r } = await launchJob(555, [{ started_at: '2026-12-24T12:00:50Z' }]);
   assert.equal(r.handoff, 'taken over', r.why || r.failure);
   const [task] = (await aws.ecs('DescribeTasks', { cluster: 'ci-runner', tasks: [r.task], include: ['TAGS'] })).tasks;
-  assert.deepEqual(task.containers.map((c) => c.name).sort(), ['_web-1', 'cache', 'runner']);
+  assert.deepEqual(task.containers.map((c) => c.name).sort(), ['0-volumes', '_web-1', 'cache', 'runner']);
   assert.deepEqual(Object.fromEntries(task.tags.map((t) => [t.key, t.value])), tags);
   const { taskDefinition } = await aws.ecs('DescribeTaskDefinition', { taskDefinition: task.taskDefinitionArn });
   assert.equal(taskDefinition.family, 'ci-runner-job-20261224120000-555');
   assert.equal(taskDefinition.taskRoleArn, undefined);
   assert.equal(taskDefinition.ephemeralStorage.sizeInGiB, 50);
+  const cache = taskDefinition.containerDefinitions.find((c) => c.name === 'cache');
+  assert.deepEqual(cache.secrets.map((s) => [s.name, s.valueFrom]), [['a.dotted-name', `${SECRET_ARN}:cache.a.dotted-name::`], ['EMPTY', `${SECRET_ARN}:cache.EMPTY::`]]);
+  assert.deepEqual(cache.healthCheck, { command: ['CMD-SHELL', 'redis-cli ping'], interval: 5, timeout: 30, retries: 3, startPeriod: 0 });
+  assert.deepEqual(taskDefinition.containerDefinitions[0].dependsOn, [{ containerName: 'cache', condition: 'HEALTHY' }, { containerName: '_web-1', condition: 'START' }]);
+  assert.deepEqual(cache.dependsOn, [{ containerName: '0-volumes', condition: 'SUCCESS' }]);
+  assert.deepEqual([cache.entryPoint, cache.command], [['docker-entrypoint.sh'], ['redis-server', '--dir', '/my data']]);
+  assert.deepEqual(taskDefinition.volumes.map((v) => v.name), ['shared', 'only-1']);
+  assert.deepEqual(taskDefinition.containerDefinitions.map((c) => c.mountPoints.map((m) => [m.sourceVolume, m.containerPath, Boolean(m.readOnly)])), [
+    [['shared', '/mnt/services/shared', false], ['only-1', '/mnt/services/only-1', false]],
+    [['shared', '/mnt/services/shared', false], ['only-1', '/mnt/services/only-1', false]],
+    [['shared', '/my data', false], ['only-1', '/x', true]],
+    [['shared', '/usr/share/nginx/html', true]],
+  ]);
   const { SecretString } = await aws.secretsmanager('GetSecretValue', { SecretId: 'ci-runner-job-20261224120000-555' });
-  assert.match(SecretString, /^H4sI/);
+  const { runner, ...values } = JSON.parse(SecretString);
+  assert.match(runner, /^H4sI/);
+  assert.deepEqual(values, { 'cache.a.dotted-name': 'x', 'cache.EMPTY': '' });
 });
 
 test('a task that ECS ends before the job\'s first step fails the job with ECS\'s reason', { skip }, async () => {
-  const { r, saw } = await launchJob(556, [], (task) => aws.ecs('StopTask', { cluster: 'ci-runner', task, reason: 'no such image' }));
+  const { r, saw } = await launchJob(556, [], async (task) => { await aws.ecs('StopTask', { cluster: 'ci-runner', task, reason: 'no such image' }); });
   assert.deepEqual([r.handoff, r.why], ['failed', 'The job\'s task ended before its first step: no such image']);
   assert.match(saw, /failed The job's task ended before its first step: no such image/);
+});
+
+test('the task of a job cancelled before its first step is stopped, with a reason that ECS takes', { skip }, async () => {
+  const { r } = await launchJob(557, [], async () => ({ status: 'completed', conclusion: 'cancelled' }));
+  assert.deepEqual([r.handoff, r.unstopped], ['cancelled', undefined]);
+  const [task] = (await aws.ecs('DescribeTasks', { cluster: 'ci-runner', tasks: [r.task] })).tasks;
+  assert.deepEqual([task.desiredStatus, task.stoppedReason], ['STOPPED', 'ci-runner launcher: the job ended before its first step']);
 });

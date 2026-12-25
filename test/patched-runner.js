@@ -7,10 +7,12 @@
 //   dies        exits before it holds the job
 //   unassigned  is given no job, or only once the file it names exists
 //   cancelled   is told the job is cancelled, and reports it: as soon as it holds
-//               it, once released if this is 'released', or just before it
-//               would report the job failed if this is 'failing'
+//               it, once released if this is 'released', just before it would
+//               report the job failed if this is 'failing', or else once the
+//               file it names exists in the handoff's folder
+//   deaf        never reports the job failed
 //   crashes     exits without a word: as soon as it holds the job, or once
-//               released if this is 'released'
+//               released if this is 'released', or as cancelled takes a file
 // Not a test file itself (`make test` runs *.test.js).
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -39,13 +41,13 @@ let released = false;
 setInterval(() => {
   if (typeof plan.unassigned === 'string' && !fs.existsSync(file('ready')) && fs.existsSync(plan.unassigned)) hold();
   if (!released && fs.existsSync(file('release'))) { released = true; saw('release'); }
-  const now = (when) => when && (when === true || fs.existsSync(file({ released: 'release', failing: 'failed' }[when])));
+  const now = (when) => when && (when === true || fs.existsSync(file({ released: 'release', failing: 'failed' }[when] || when)));
   if (now(plan.cancelled)) { saw('cancelled'); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
   if (now(plan.crashes)) { saw('crashed'); console.log('Out of memory.'); process.exit(139); }
   // The runner looks for these two only while it holds the job, in this order.
   if (!fs.existsSync(file('ready'))) return;
   if (fs.existsSync(file('done'))) { saw('done'); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
-  if (plan.cancelled !== 'failing' && fs.existsSync(file('failed'))) { saw('failed ' + fs.readFileSync(file('failed'), 'utf8')); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
+  if (plan.cancelled !== 'failing' && !plan.deaf && fs.existsSync(file('failed'))) { saw('failed ' + fs.readFileSync(file('failed'), 'utf8')); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
 }, 5);
 `;
 const archive = (() => {
