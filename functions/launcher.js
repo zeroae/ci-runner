@@ -54,6 +54,10 @@ const QUEUED_BOUND_MS = 25 * 3600e3;
 // hold it for its visibility timeout, which is longer than the launcher can run.
 const RETRY_SECONDS = 120;
 
+// The most a GitHub call may take. The launcher may run for minutes, for a service
+// job; a call that hangs must not take an ordinary job's launch as long.
+const GITHUB_CALL_MS = 30e3;
+
 const b64u = (s) => Buffer.from(s).toString('base64url');
 
 function appJwt(appId, pem, nowMs) {
@@ -74,7 +78,7 @@ function valid(m, org) {
     && Object.hasOwn(FAMILIES, shapeOf(m).arch);
 }
 
-function createHandler({ secret, fetch, ec2, ecs, sqs, launchServiceJob, now, env, log = console.log }) {
+function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob, now, env, log = console.log }) {
   const org = env.GITHUB_ORG;
   const subnets = env.SUBNET_IDS.split(',');
   const budgets = { spot: env.SPOT_VCPU_CAP, 'on-demand': env.ONDEMAND_VCPU_CAP, 'fargate-spot': env.FARGATE_SPOT_VCPU_CAP, fargate: env.FARGATE_VCPU_CAP };
@@ -83,6 +87,9 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, launchServiceJob, now, en
   const tokens = new Map(); // installation id -> { token, until }
   let app;
   let groupId;
+  // When the read of a job under way must have ended, if it was given a time.
+  let readEnds;
+  const fetch = (url, init) => request(url, { ...init, timeout: readEnds ? Math.max(1, readEnds - now()) : GITHUB_CALL_MS });
 
   async function gh(method, path, token, body) {
     const res = await fetch(API + path, {
@@ -287,8 +294,16 @@ function createHandler({ secret, fetch, ec2, ecs, sqs, launchServiceJob, now, en
     const onward = launches ? m : { ...m, read: true };
     const token = await installationToken(m.installation_id);
     // The job as GitHub has it, or nothing on a 404. A service job is read for
-    // minutes, so the token is looked up each time.
-    const read = async () => gh('GET', `/repos/${m.repo}/actions/jobs/${m.job_id}`, await installationToken(m.installation_id)).catch((e) => { if (e.status !== 404) throw e; });
+    // minutes, so the token is looked up each time. With `ms`, both calls end by then.
+    const read = async (ms) => {
+      readEnds = ms && now() + ms;
+      try {
+        const fresh = await installationToken(m.installation_id);
+        return await gh('GET', `/repos/${m.repo}/actions/jobs/${m.job_id}`, fresh).catch((e) => { if (e.status !== 404) throw e; });
+      } finally {
+        readEnds = undefined;
+      }
+    };
     // Whether GitHub still has the job queued; a job it hasn't is dropped, logged.
     const queued = (j) => {
       const dropped = !j ? 'job not found' : j.status !== 'queued' && j.status;
@@ -451,17 +466,17 @@ module.exports.handler = async (event, context) => {
     const ecsc = new ECS.ECSClient({});
     const smc = new sm.SecretsManagerClient({});
     const ec2c = new EC2.EC2Client({});
+    // Its tries included; without a time, the SDK waits for as long as it takes.
+    const within = (ms) => (ms ? { abortSignal: AbortSignal.timeout(ms) } : {});
     const ecs = {
       runTask: (i) => ecsc.send(new ECS.RunTaskCommand(i)),
       listTasks: (i) => ecsc.send(new ECS.ListTasksCommand(i)),
-      describeTasks: (i) => ecsc.send(new ECS.DescribeTasksCommand(i)),
-      stopTask: (i) => ecsc.send(new ECS.StopTaskCommand(i)),
+      describeTasks: (i, ms) => ecsc.send(new ECS.DescribeTasksCommand(i), within(ms)),
+      stopTask: (i, ms) => ecsc.send(new ECS.StopTaskCommand(i), within(ms)),
     };
     live = createHandler({
       secret: { get: async () => JSON.parse((await smc.send(new sm.GetSecretValueCommand({ SecretId: process.env.SECRET_ARN }))).SecretString) },
-      // The launcher may run for minutes, for a service job; a GitHub call that
-      // hangs must not take an ordinary job's launch as long.
-      fetch: (url, init) => globalThis.fetch(url, { ...init, signal: AbortSignal.timeout(30e3) }),
+      fetch: (url, { timeout, ...init }) => globalThis.fetch(url, { ...init, signal: AbortSignal.timeout(timeout) }),
       ec2: {
         createLaunchTemplateVersion: (i) => ec2c.send(new EC2.CreateLaunchTemplateVersionCommand(i)),
         createFleet: (i) => ec2c.send(new EC2.CreateFleetCommand(i)),

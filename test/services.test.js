@@ -49,7 +49,10 @@ const MSG = {
 // reaches a runner still waiting for it with the launcher's read number
 // `arrives.on` of it from GitHub, if it does, which shows it from read number
 // `arrives.shown`; reads fail while `unreadable` has their number.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], outOfTime, remaining = () => 450e3, lost } = {}) {
+// With `timed`, a wait takes no time and moves the launcher's clock on. From when it
+// has `hangs.from` milliseconds left, GitHub answers nothing, and ECS neither if
+// `hangs.ecs`, for as long as each call is given. `left` tells what the launcher has left.
+function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], outOfTime, remaining, hangs = { from: 0 }, lost } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -61,6 +64,14 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   const job = { status: 'queued', steps: [] };
   let clock = T0;
   let reads = 0;
+  const left = () => T0 + 450e3 - clock;
+  const timeLeft = remaining || (timed ? left : () => 450e3);
+  // A call that isn't given a time ends after 30 s for GitHub, and never for ECS.
+  const hang = (ms) => {
+    if (left() > hangs.from) return;
+    clock += ms;
+    throw new Error('The operation was aborted due to timeout');
+  };
   const call = (op, input) => { calls.push([op, input]); };
   const of = (op) => calls.filter(([o]) => o === op).map(([, i]) => i);
   const fetch = async (url, init = {}) => {
@@ -75,6 +86,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       return res(201, { runner: { id: 77 }, encoded_jit_config: jitConfig({ ...plan, seen }) });
     }
     if (key === 'GET /repos/zeroae/app/actions/jobs/555') {
+      hang(init.timeout ?? 30e3);
       if (fs.existsSync(seen)) {
         reads++;
         if (unreadable.includes(reads)) return res(502, { message: 'Bad Gateway' });
@@ -98,9 +110,10 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   };
   const ecs = {
     runTask: async (i) => { call('runTask', i); if (run instanceof Error) throw run; return run || { tasks: [{ taskArn: TASK }], failures: [] }; },
-    stopTask: async (i) => { call('stopTask', i); if (stopFails) throw stopFails; return {}; },
+    stopTask: async (i, ms = Infinity) => { call('stopTask', i); if (hangs.ecs) hang(ms); if (stopFails) throw stopFails; return {}; },
     listTasks: async (i) => ({ taskArns: tasks.filter((t) => t.desiredStatus === i.desiredStatus).map((t) => t.taskArn) }),
-    describeTasks: async (i) => {
+    describeTasks: async (i, ms = Infinity) => {
+      if (hangs.ecs) hang(ms);
       const shown = typeof task === 'function' ? task(handoffFile) : task;
       if (shown instanceof Error) throw shown;
       return { tasks: [...tasks, ...(shown ? [{ taskArn: TASK, ...shown }] : [])].filter((t) => i.tasks.includes(t.taskArn)) };
@@ -114,6 +127,8 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   const gone = async () => {
     while (alive()) await new Promise((resolve) => { setTimeout(resolve, 5); });
   };
+  // It has yet to hold its job, or to report that one failed.
+  const busy = () => alive() && !plan.unassigned && (!fs.existsSync(handoffFile('ready')) || (!plan.deaf && fs.existsSync(handoffFile('failed'))));
   // The patched runner holds the job it was given.
   const held = async () => {
     const { env } = JSON.parse(saw()[0].slice('started '.length));
@@ -146,7 +161,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     // clock moves on, but not while the patched runner has something to do.
     now: () => (timed ? clock : Date.now()),
     sleep: (ms) => new Promise((resolve) => {
-      if (!timed || !fs.existsSync(seen) || (arrives && fs.existsSync(plan.unassigned))) return setTimeout(resolve, 5);
+      if (!timed || !fs.existsSync(seen) || (arrives && fs.existsSync(plan.unassigned)) || busy()) return setTimeout(resolve, 5);
       clock += ms;
       return setImmediate(resolve);
     }),
@@ -166,12 +181,12 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     },
   });
   const deliver = async (m = {}) => {
-    const r = await handler({ Records: [{ messageId: 'm0', receiptHandle: 'r0', body: JSON.stringify({ ...MSG, ...m }) }] }, { getRemainingTimeInMillis: () => (outOfTime && of('runTask').length ? 1e3 : remaining()) });
+    const r = await handler({ Records: [{ messageId: 'm0', receiptHandle: 'r0', body: JSON.stringify({ ...MSG, ...m }) }] }, { getRemainingTimeInMillis: () => (outOfTime && of('runTask').length ? 1e3 : timeLeft()) });
     return r.batchItemFailures.length;
   };
   const template = () => JSON.parse(of('createStack')[0].TemplateBody);
   return {
-    deliver, calls, of, logs, sent, objects, saw, template, job, tmp,
+    deliver, calls, of, logs, sent, objects, saw, template, job, tmp, left,
     runners: () => fs.readdirSync(path.join(tmp, 'ci-runner-services')).filter((d) => d.startsWith('job-')),
     definition: () => template().Resources.TaskDefinition.Properties,
     failed: () => (saw().find((l) => l.startsWith('failed ')) || '').slice(7),
@@ -863,6 +878,21 @@ test('a service that is still not healthy when the launcher\'s time runs out fai
     assert.deepEqual(t.logs.map((l) => [l.handoff, l.why, l.unreported]), [['failed', t.failed(), undefined]]);
   }
 });
+
+test('a job whose service is not healthy in time is failed and its task stopped before the launcher\'s own time runs out, whatever hangs', { concurrency: 8 }, (all) => Promise.all(
+  // Whenever it starts to: long before, as a last look begins, or in what follows.
+  [430, 100, 96, 93, 90, 75, 65, 63, 62, 61, 60, 50, 40, 30].flatMap((seconds) => [
+    ['GitHub', false, false], ['GitHub, the report included,', false, true], ['all of GitHub and ECS', true, true],
+  ].map(([what, ecs, deaf]) => all.test(`${what} from ${seconds} s before`, async () => {
+    const t = setup({ plan: { ...checked('db'), deaf }, watch: Infinity, timed: true, task: waitingFor({ db: 'UNKNOWN' }), hangs: { from: seconds * 1e3, ecs } });
+    assert.equal(await t.deliver(), 0);
+    assert.ok(t.left() >= 5e3, `${t.left()} ms left`);
+    assert.deepEqual(t.of('stopTask'), stopped);
+    assert.deepEqual(t.logs.map((l) => l.handoff), ['failed']);
+    assert.match(t.logs[0].why, /^The service db was still not healthy \d+ s after/);
+    if (!deaf) assert.equal(t.failed(), t.logs[0].why);
+  }))),
+));
 
 test('a job whose services are healthy, but that has no time left to be seen starting, is left to its task', async () => {
   let time = 450e3;

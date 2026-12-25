@@ -33,6 +33,12 @@ const EXIT_MS = 5e3;
 // report the job failed, and below which it stops watching for the takeover.
 const LAUNCH_MARGIN_MS = 90e3;
 const WATCH_MARGIN_MS = 60e3;
+// What a call to GitHub or ECS may take: 30 s, but 5 s once more would eat into the
+// margin above. So the job is still failed, and its task stopped, if every call hangs:
+// the last look begins with 60 s left and ends with 47 (5 + 5, and 3 of waiting), a
+// read and the report leave 25, and a read, the stop and the runner's exit leave 10.
+const CALL_MS = 30e3;
+const LAST_CALL_MS = 5e3;
 // What reporting a job failed leaves for reading what GitHub made of it.
 const REPORTED_MARGIN_MS = 25e3;
 // The signed link to the task's archive is used as soon as the task starts,
@@ -586,7 +592,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // nothing in the task can fail the job. Until then this runner keeps its session
   // too, so that GitHub tells it of a cancellation. A runner that connects before
   // the session is released tries again 30 s later.
-  async function takeover(held, task, services, { request, runnerId, readJob, remaining }) {
+  async function takeover(held, task, services, { request, runnerId, readJob, remaining, callMs }) {
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
     let released = false;
@@ -600,7 +606,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     release();
     while (remaining() > WATCH_MARGIN_MS) {
       // The task is read first: a job with no step after its task's end gets none.
-      const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
+      const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }, callMs()).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
       const end = endOf(shown, checked, services);
       const health = checkedIn(shown, checked);
       if (health.length) waiting = health.filter((c) => c.healthStatus !== 'HEALTHY').map((c) => c.name);
@@ -627,9 +633,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // Stops the task of a job that ended before it took the job over: its services, or
   // its wait for them, would go on. Answers why, if it can't: the sweeper stops the
   // task then, 2 hours after its start.
-  async function stop(task, { request }) {
+  async function stop(task, { request, callMs }) {
     try {
-      await ecs.stopTask({ cluster: request.cluster, task, reason: 'ci-runner launcher: the job ended before its first step' });
+      await ecs.stopTask({ cluster: request.cluster, task, reason: 'ci-runner launcher: the job ended before its first step' }, callMs());
       return {};
     } catch (e) {
       return { unstopped: String(e.message || e) };
@@ -702,13 +708,16 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
   // Launches one service job: { name, runnerId, jitConfig } is its registration,
   // `arch` its architecture, `request` the RunTask of its task but for the task
-  // definition, `readJob` reads the job from GitHub and `remaining` tells the
-  // milliseconds the launcher has left. Answers { handoff, why, task, version }
+  // definition, `readJob(ms)` reads the job from GitHub within that time and
+  // `remaining` tells the milliseconds the launcher has left. Answers { handoff, why, task, version }
   // for a job that was accepted: it never queues again, and if it failed, that is
   // already reported on GitHub, unless it is `unreported`. Otherwise answers
   // { failure }, with `unassigned` for a job that wasn't given to this runner.
-  return async function launchServiceJob(launch) {
-    const { name, runnerId, jitConfig, arch, request, readJob, remaining } = launch;
+  return async function launchServiceJob(asked) {
+    const { name, runnerId, jitConfig, arch, request, remaining } = asked;
+    const callMs = () => Math.max(LAST_CALL_MS, Math.min(CALL_MS, remaining() - WATCH_MARGIN_MS));
+    const readJob = () => asked.readJob(callMs());
+    const launch = { ...asked, readJob, callMs };
     let held;
     let given = false;
     let version;

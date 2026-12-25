@@ -627,8 +627,8 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
 ```
 
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
-  ordinary `RunTask` without a task definition and a command; `readJob` reads
-  the job from GitHub; `remaining` gives the milliseconds the launcher has left.
+  ordinary `RunTask` without a task definition and a command; `readJob(ms)` reads
+  the job from GitHub within that time; `remaining` gives the milliseconds the launcher has left.
 - `handoff` is the answer for a job GitHub gave to this runner, whatever became of
   it: `taken over`, `cancelled`, `failed` or `not seen` (below), with `why` for the
   last two. `task` is the task's ARN, if one was started, and `version` the
@@ -708,6 +708,8 @@ service that never gets there. The launcher does, from what `DescribeTasks` show
   is ruled out; the message names the service that is left, or says "one of the
   services" if several are.
 - One that isn't healthy 60 s before the launcher's time runs out fails the job too.
+  In those 60 s each read of GitHub, and each call to ECS, is cut off after 5 s, so the
+  job is failed and its task is stopped in time even if they all hang.
   ECS sets no limit here, because `startTimeout` is left unset: the most AWS documents
   for it, 120 s, would cut a start period of 300 s short. So a service has what is
   left of the launcher's 450 s: about 5 minutes from its start, and up to 3 minutes
