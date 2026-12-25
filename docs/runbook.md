@@ -790,46 +790,52 @@ types.
 
 - **The Spot budgets** (2026-12-25): 128 EC2 Spot and 112 Fargate Spot vCPUs,
   up from 64 and 72 on the live stack (the defaults were 24 and 48). They are
-  sized for 8 pull requests at once, from a consumer's measured jobs. On EC2
-  Spot, each has a 4-vCPU test and four 8-vCPU builds, then six 4-vCPU and seven
-  2-vCPU jobs. On Fargate Spot, it holds at most seven 2-vCPU jobs. A replay of
-  that load through the launcher's budget check gave, for all 8 at the same
-  moment:
+  sized for 8 pull requests at once. Each brings 18 EC2 Spot jobs of 2, 4 and 8
+  vCPUs (74 in all, and about 290 vCPU-minutes of work), some of which start only
+  when others are done, and at most 14 Fargate Spot vCPUs at a time. 100
+  simulated runs of that load through the launcher's budget check, all 8 pull
+  requests at the same moment, gave:
 
-  | EC2 Spot budget | Most vCPUs held (quota 256) | Queued to started: 95% within, longest |
+  | EC2 Spot budget | Most vCPUs held | Queued to started: 95% within, longest |
   |---|---|---|
-  | 64 | 160 | 41 min, 48 min |
-  | **128** | 216 | 18 min, 23 min |
-  | 160 | 228 | 11 min, 19 min |
-  | 192 | 256 | 7 min, 14 min |
-  | 256, with a larger quota | 300 | 5 min, 6 min |
+  | 64 | 168 | 41 min, 47 min |
+  | **128** | 272 | 19 min, 23 min |
+  | 160 | 288 | 11 min, 19 min |
+  | 192 | 288 | 7 min, 15 min |
+  | 256 | 300 | 5 min, 6 min |
 
   The wait is that of the size that waits longest, and includes about 90 s of
-  boot. At 112, every Fargate Spot job started within a minute. To start every
-  EC2 Spot job of that load within about 5 minutes takes a budget of 256, and so a
-  quota (`L-34B43A08`) of about 420.
+  boot. The simulation has no quota: AWS refuses a launch over 256, and the job is
+  tried again 120 s later. At 112, every Fargate Spot job started within a
+  minute. For 95% of the EC2 Spot jobs to start within 5 minutes takes a budget of
+  256, and so a quota (`L-34B43A08`) of about 420: 256, the 110 of the next item,
+  and some room for other projects.
 - **What the EC2 Spot quota counts** (2026-12-25): the vCPUs of open Spot
   requests, and a request stays open for a while after its machine has
-  terminated. At one moment the runners held 128 vCPUs and the requests 198: 66 of
-  the rest belonged to terminated machines. Over 4 busy hours at a budget of 64,
-  the requests reached 174, so 110 over the budget, overshoot included. A budget of
-  160 lasted 5 minutes: a backlog of waiting jobs launched at once, the requests
-  reached 256, and five launches failed with `MaxSpotInstanceCountExceeded` (each
-  job went back on the queue, and none was lost). At 128, the same excess stays
-  under the quota. To add up the open requests' vCPUs:
+  terminated. At one moment the runners held 128 vCPUs and the open requests 198;
+  66 of the 70 between them belonged to terminated machines. Over 4 busy hours at
+  a budget of 64, the requests reached 174: 110 over the budget, its overshoot
+  included. A budget of 160 lasted 5 minutes: a backlog of waiting jobs launched
+  at once, the requests reached 256, and five launches failed with
+  `MaxSpotInstanceCountExceeded` (all five jobs launched 4 minutes later). At 128
+  the same excess gives 238, which leaves 18 vCPUs for a larger burst and for other
+  projects. To add up the open requests' vCPUs:
 
   ```bash
   $AWS ec2 describe-spot-instance-requests --filters Name=state,Values=open,active \
     --query 'SpotInstanceRequests[].LaunchSpecification.InstanceType' --output json \
     | jq '[.[] | split(".")[1] | {large: 2, xlarge: 4, "2xlarge": 8, "4xlarge": 16}[.]] | add'
   ```
-- **What the Spot budgets can cost** (prices of 2026-12-25): about $6.80 an
-  hour while both are full, against $3.70 at 64 and 72. That is 64 `m8g.large`
-  at the dearest Spot price of the stack's zones ($0.0622), and 56 arm64
-  `ci-cpu-2` tasks ($0.0291), each with its disk and public address (about
-  $0.01). With both quotas full, it would be about $11.90. A job costs the same
-  whenever it runs, so a larger budget changes the bill per hour, not the bill
-  per job.
+- **What the budgets can cost** (prices of 2026-12-25): at most about $8.00 an
+  hour with all four full, against $4.80 at 64 and 72 Spot vCPUs. That is $4.65
+  for EC2 Spot, $2.32 for Fargate Spot, $0.53 for EC2 On-Demand and $0.49 for
+  Fargate On-Demand, all in `ci-cpu-2` runners at the dearest price: a Spot
+  `m8g.large` at $0.0622 in one of the stack's zones, an x64 Fargate Spot task at
+  $0.0364, an On-Demand `m8a.large` at $0.1217 and an x64 Fargate task at $0.1165,
+  each with a public address ($0.005), and on EC2 a disk ($0.0055). A burst over
+  a budget costs more while it lasts: $0.36 an hour for each 10 vCPUs of EC2
+  Spot. The runners are paid by the second, so a larger budget changes the bill
+  per hour and hardly the bill per job.
 - **vCPU quotas** in `us-east-1`, read 2026-12-25. Each budget draws on one
   quota, shared with every other workload in the account:
 
