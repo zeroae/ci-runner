@@ -86,6 +86,7 @@ async function startEmulator() {
     events: json('events', 'AWSEvents', '1.1'),
     sqs: json('sqs', 'AmazonSQS', '1.0'),
     secretsmanager: json('secretsmanager', 'secretsmanager', '1.1'),
+    dynamodb: json('dynamodb', 'DynamoDB_20120810', '1.0'),
     ec2,
     cloudformation,
     // What the AWS CLI needs in its environment to talk to the emulator. A test

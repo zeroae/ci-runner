@@ -77,15 +77,13 @@ $AWS cloudformation deploy --stack-name ci-runner \
 `FargateVcpuCap` on the Fargate On-Demand one (`L-3032A538`); each covers x64
 and arm64 runners together.
 
-A budget is **soft**: a burst can go over it. The launcher handles queue
-messages in parallel, and each one counts only the runners already running, so
-jobs that queue at the same moment all see the same headroom. Seen live on
-2026-11-13: a consumer repo queued 8 Spot jobs at once, and all 8 launched,
-putting 36 of 24 Spot vCPUs in use, and on 2026-12-25 a busy hour put 118 of 64
-in use. The owner chose to keep it soft. Size the quotas for the burst, not the
-budget. The EC2 Spot quota needs more room still, since AWS goes on counting a
-machine that is gone (see "What the EC2 Spot quota counts" under "Measured
-numbers").
+A budget is **soft**: two jobs checked within the same few milliseconds can both
+take the last vCPUs, and without its waiting table the launcher counts only the
+machines already listed (see "The waiting line" in [stack.md](stack.md)). That is how
+it counted until the line: a busy hour on 2026-12-25 put 118 of 64 Spot vCPUs in
+use. So keep each budget well below its quota. The EC2 Spot quota needs the most
+room, since AWS goes on counting a machine that is gone (see "What the EC2 Spot
+quota counts" under "Measured numbers").
 
 An override **sticks**: every later `make deploy` keeps it. After lowering a
 budget for a test, restore it explicitly, as above. To see the current values:
@@ -371,19 +369,20 @@ of:
 | `"launched": "i-..."`, `"runner"`, `"label"` | an instance is up for the job; with `"swapped": [...]`, because the machines launched for it ran other jobs (a swap, see `docs/traps.md`) |
 | `"served": "i-..."` | a machine launched for the job is still up and its runner idle; the job is checked again in 5 minutes |
 | `"waiting": "relaunch <n> from <time>"` | the job's runners never took it; it is relaunched no sooner than that |
-| `"deferred": "20+8 of 24 spot vCPUs"` | the job's 8 vCPUs would take the capacity's 20 over its budget of 24; the job is back on the queue in 60 s |
+| `"deferred": "20+8 of 24 spot vCPUs"` | the job's 8 vCPUs would take the capacity's 20 over its budget of 24; the job is back on the queue in 60 s. With `"kept_vcpus": 10`, 10 more are kept from it, for jobs before it in line and for launches whose machine isn't listed yet, so it can wait although its own would fit |
+| `"no_line": "query: ..."` | that call to the waiting table failed, for that reason. A failed `putItem` leaves the job's place as it was, or the job without one: later jobs may overtake it, and its launch may not count. After a failed `query` it doesn't see the jobs before it or the launches under way. So while this lasts, small jobs can overtake a large one, and a burst can go over the budget. After a failed `deleteItem` the job's vCPUs stay kept until its place lapses: 4 minutes, or 8 if its launch had begun |
 | `"dropped": "completed"` (or another status) | the job no longer waits (cancelled, or taken by another runner); nothing launched |
 | `"retrying": "job not readable yet"`, `"since"` | GitHub answered 404 for a job the launcher never read: it does for a second or two after it sends `queued`. The job is read again in 10 s, for up to 5 minutes from `since` |
 | `"dropped": "job not found"`, `"never_readable_s": 300` | the job still read 404 that long after its first 404; nothing launched. Read the job yourself (`gh api repos/<repo>/actions/jobs/<id>`); if it is queued, cancel and re-run it |
 | `"dropped": "job not found"` with no `never_readable_s` | GitHub answered 404 for a job read before (it had a launch, or was deferred or served before): the job is gone, such as a deleted run |
-| `"dropped": "queued too long"`, `"queued_h"` | GitHub still had the job queued 25 hours after the launcher first had it, past GitHub's own 24-hour limit; the launcher gave up. Cancel and re-run it |
+| `"dropped": "queued too long"`, `"queued_h"` | GitHub still had the job queued 25 hours after its first message, past GitHub's own 24-hour limit; the launcher gave up. Cancel and re-run it |
 | `"dropped": "malformed message"` | a message it can't read, consumed |
 | `"handoff": "taken over"`, `"task"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows |
 | `"handoff": "cancelled"` | a service job was cancelled before its task took it over; with a `task` if one was started |
 | `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub. With `"unreported": true`, the message may be missing there. The queue's message is consumed: re-run the job |
 | `"unstopped": "..."` beside a `handoff` | the launcher could not stop the job's task, for that reason. Stop it yourself (`$AWS ecs stop-task --cluster ci-runner --task <arn>`), or the sweeper does 2 hours after its start |
 | `"handoff": "not seen"`, `"why"` | the launcher ran out of time before the job's first step. Its task may still have run it: look at the job on GitHub |
-| `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group, or gave its runner another job (a swap). It is tried again at the next check, 5 minutes on |
+| `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group, or gave its runner another job (a swap). It is tried again at the next check, 5 minutes on, from the end of the waiting line |
 | `"error": "..."` | the attempt failed; the message comes back in 120 s, and after 5 failures it goes to the dead-letter queue. `no instance launched: <code>: <message>` carries EC2 Fleet's errors |
 
 To count how the handoffs of service jobs ended, and list the ones that were lost
@@ -793,38 +792,39 @@ types.
   sized for 8 pull requests at once. Each brings 18 EC2 Spot jobs of 2, 4 and 8
   vCPUs (74 in all, and about 290 vCPU-minutes of work), some of which start only
   when others are done, and at most 14 Fargate Spot vCPUs at a time. 100
-  simulated runs of that load through the launcher's budget check, all 8 pull
-  requests at the same moment, gave:
+  simulated runs of that load through the launcher's budget check and waiting
+  line, all 8 pull requests at the same moment, gave:
 
   | EC2 Spot budget | Most vCPUs held | Queued to started: 95% within, longest |
   |---|---|---|
-  | 64 | 168 | 41 min, 47 min |
-  | **128** | 272 | 19 min, 23 min |
-  | 160 | 288 | 11 min, 19 min |
-  | 192 | 288 | 7 min, 15 min |
-  | 256 | 300 | 5 min, 6 min |
+  | 64 | 64 | 29 min, 33 min |
+  | **128** | 128 | 12 min, 15 min |
+  | 160 | 160 | 9 min, 11 min |
+  | 192 | 192 | 6 min, 8 min |
+  | 256 | 256 | 5 min, 6 min |
 
   The wait is that of the size that waits longest, and includes about 90 s of
-  boot. The simulation has no quota: AWS refuses a launch over 256, and the job is
-  tried again 120 s later. At 112, every Fargate Spot job started within a
-  minute. The EC2 Spot quota of 256
+  boot. Without the line, 128 gave up to 272 vCPUs held, 19 min and 23 min. The
+  simulation counts each launch from the moment it starts, so with the line it
+  never goes over a budget; the launcher still can by a job or two. At 112, every
+  Fargate Spot job started within a minute. The EC2 Spot quota of 256
   (`L-34B43A08`) is too small for every job of that load to start within 5 minutes.
   That takes a budget of about 300, at which AWS would count up to 436 vCPUs in the
   same runs (see the next item), and so a quota of about 500 with some room for
-  other projects. For 95% of the jobs, it takes a budget of 256 (a count of up to
-  418) and a quota of about 480.
+  other projects. For 95% of the jobs, it takes a budget of 256 (a count of
+  up to 378) and a quota of about 450.
 - **What the EC2 Spot quota counts** (2026-12-25): the vCPUs of open Spot requests,
   and a request stays open for a while after its machine has terminated: until 81 s
   after its job ended in the median, and 137 s at most, over 184 requests. At one
   moment the runners held 128 vCPUs and the open requests 198; 66 of the 70 between
-  them belonged to terminated machines. Over 4 busy hours at a budget of 64, the
-  requests reached 174: 110 over the budget, its overshoot included. A budget of
-  160 lasted 5 minutes: a backlog of waiting jobs launched at once, the requests
-  reached 256, and five launches failed with `MaxSpotInstanceCountExceeded` (all
-  five jobs launched 4 minutes later). At 128, the simulated burst of 8 pull
-  requests brings the count to 222 in the median run, which leaves 34 vCPUs for
-  other projects. In a few of the 100 runs it goes over 256, where AWS would refuse
-  some launches at first. To add up the open requests' vCPUs:
+  them belonged to terminated machines. Over 4 busy hours at a budget of 64, before
+  the waiting line, the requests reached 174: 110 over the budget, its overshoot
+  included. A budget of 160 lasted 5 minutes: a backlog of waiting jobs launched at
+  once, the requests reached 256, and five launches failed with
+  `MaxSpotInstanceCountExceeded` (all five jobs launched 4 minutes later). At 128
+  with the line, the simulated burst of 8 pull requests brings the count to about
+  212 at most, which leaves about 40 vCPUs for other projects. To add up the open
+  requests' vCPUs:
 
   ```bash
   $AWS ec2 describe-spot-instance-requests --filters Name=state,Values=open,active \
@@ -875,7 +875,7 @@ types.
   the default budgets, a job then fails to launch instead of waiting (see
   [traps.md](traps.md)).
 
-- **Template size:** 135,942 bytes (2026-12-25), 13% of the S3 deploy's 1 MB limit. It's
+- **Template size:** about 139,000 bytes (2026-12-25), 13% of the S3 deploy's 1 MB limit. It's
   already over the 51,200 bytes a template can be sent inline, so it deploys
   only through the deploy bucket.
 

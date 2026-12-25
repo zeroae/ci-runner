@@ -368,8 +368,8 @@ detection stops a message after about 16 rounds and it ends in the dead-letter
 queue: about 15 minutes of budget deferrals, 80 of checks, or under 3 of
 retries of a job GitHub can't read yet. The loop ends when GitHub no longer has
 the job queued, which it cancels after 24 hours. For a job it never cancels, the
-launcher gives up 25 hours after it first had the job (`QUEUED_BOUND_MS`, from
-the message's `first_seen`), logged `"dropped": "queued too long"`.
+launcher gives up 25 hours after the job's first message reached the queue
+(`QUEUED_BOUND_MS`, from the message's `first_seen`), logged `"dropped": "queued too long"`.
 
 **launcher** (`functions/launcher.js`, fed one message at a time, reporting
 failures per message), for each job:
@@ -407,13 +407,40 @@ failures per message), for each job:
    `OnDemandVcpuCap`, default 8), it sends the message to the queue again with
    a 60 s delay and consumes the original, so waiting doesn't count towards
    the dead-letter queue. Nothing is minted. A job that brings the sum exactly
-   to the budget launches. It's a soft budget: messages checked at the same
-   moment can overshoot it. For service jobs that moment lasts minutes: such a
-   job's task, and so its vCPUs, appear only once GitHub has given the job to the
-   launcher (up to 180 s) and its job stack is made (about 10 s), and any job
-   checked in between doesn't count it. A shutting-down instance no longer counts.
+   to the budget launches. A shutting-down instance no longer counts.
    A Fargate job counts the cluster's tasks instead (see "The Fargate
    capacities").
+
+   **The waiting line** ([ADR-0006](adr/0006-waiting-jobs-launch-in-the-order-they-came.md)):
+   a job launches only if the budget also has room for every job before it on
+   its capacity, and for every launch whose machine isn't listed yet. The copies of
+   the launcher share the line in the table `${stack}-waiting`, one item for each
+   **place**: the capacity, the order (the job's `first_seen` and id), the job, its
+   vCPUs, `until` (when the place lapses), and the runner's name once it launches.
+   The table is read after the machines, so a machine that starts in between still
+   counts.
+
+   | The job | Its place counts for | It lasts |
+   |---|---|---|
+   | waits for the budget | the jobs after it | until its next check, or 240 s without one |
+   | launches | every job | until the launch ends, which for a service job can take most of the launcher's 450 s; 480 s if the launcher is cut off |
+   | has launched | every job, until its machine is listed | 30 s |
+
+   The place is deleted when the job is dropped, served or waits for a relaunch,
+   when its launch fails, and when a service job ends before its task takes it over.
+   A failed launch's retry takes the same place again, since `first_seen` is when the
+   job's first message reached the queue. An error before the launch leaves the
+   job's place as it is, if it has one yet. If GitHub doesn't register the runner, the
+   job goes back to waiting in its place. An `unassigned` service job (GitHub gave its runner no job, or another one)
+   goes to the end of the line (`line_from`); otherwise a few such jobs would hold up
+   the rest in turn. A job larger than the whole budget takes no place, since it
+   would close the capacity.
+
+   A deferred job's log line gives the vCPUs that the line keeps from it as
+   `kept_vcpus`. If a call to the table fails, the launcher logs `no_line` and goes
+   on without its answer. The budget stays soft: two jobs checked within the same few
+   milliseconds can both take the last vCPUs, and if SQS delivers one message twice,
+   the second check can hide the first one's launch.
 5. Looks up the `RunnerGroup` parameter's group id by name (cached), and
    mints a JIT config with the job's labels. The runner is named
    `${stack}-<UTC YYYYmmddHHMMSS>-<job id>`, as the sweeper requires.
@@ -459,8 +486,8 @@ never take it (the repo left the group, labels nothing matches) costs about one
 launch an hour, not one every check. The message carries `launches` and
 `launched_at` for this; one without them (the webhook's) has
 had no launch and launches at once. The checks end when GitHub
-no longer has the job queued, which drops the message, or 25 hours after the
-launcher first had the job (`dropped: queued too long`, see "The queue"), even
+no longer has the job queued, which drops the message, or 25 hours after
+the job's first message (`dropped: queued too long`, see "The queue"), even
 one still held behind a concurrency group: cancel and re-run it. This is why a job held
 behind a concurrency group the first job holds gets a runner once the group
 frees: a runner that idled out first is replaced at the next check. The sweeper
@@ -477,7 +504,8 @@ overridden, so after lowering a budget for a test, restore it explicitly
 (`--parameter-overrides SpotVcpuCap=128 OnDemandVcpuCap=8`).
 
 The launcher's role allows `GetSecretValue`, the queue's receive, delete and
-send, `ec2:DescribeInstances` (for the budgets),
+send, `PutItem`, `Query` and `DeleteItem` on the waiting table,
+`ec2:DescribeInstances` (for the budgets),
 `Create`/`DeleteLaunchTemplateVersions` on the two launch templates, and
 `CreateFleet`/`RunInstances` pinned to the two launch templates, the three subnets
 and the security group. It also allows `CreateTags` only while creating
