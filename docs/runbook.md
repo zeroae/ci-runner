@@ -811,20 +811,20 @@ types.
   (`L-34B43A08`) is too small for every job of that load to start within 5 minutes.
   That takes a budget of about 300, at which AWS would count up to 436 vCPUs in the
   same runs (see the next item), and so a quota of about 500 with some room for
-  other projects. For 95% of the jobs, it takes a budget of 256 and a quota of about
-  450.
-- **What the EC2 Spot quota counts** (2026-12-25): the vCPUs of open Spot
-  requests, and a request stays open for a while after its machine has
-  terminated: until 81 s after its job ended in the median, and 137 s at most, over
-  184 requests. At one moment the runners held 128 vCPUs and the open requests 198;
-  66 of the 70 between them belonged to terminated machines. Over 4 busy hours at
-  a budget of 64, the requests reached 174: 110 over the budget, its overshoot
-  included. A budget of 160 lasted 5 minutes: a backlog of waiting jobs launched
-  at once, the requests reached 256, and five launches failed with
-  `MaxSpotInstanceCountExceeded` (all five jobs launched 4 minutes later). At 128,
-  the simulated burst of 8 pull requests brings the count to 222 in the median run,
-  and over 256 in a few of the 100, where AWS would refuse some launches at first.
-  To add up the open requests' vCPUs:
+  other projects. For 95% of the jobs, it takes a budget of 256 (a count of up to
+  418) and a quota of about 480.
+- **What the EC2 Spot quota counts** (2026-12-25): the vCPUs of open Spot requests,
+  and a request stays open for a while after its machine has terminated: until 81 s
+  after its job ended in the median, and 137 s at most, over 184 requests. At one
+  moment the runners held 128 vCPUs and the open requests 198; 66 of the 70 between
+  them belonged to terminated machines. Over 4 busy hours at a budget of 64, the
+  requests reached 174: 110 over the budget, its overshoot included. A budget of
+  160 lasted 5 minutes: a backlog of waiting jobs launched at once, the requests
+  reached 256, and five launches failed with `MaxSpotInstanceCountExceeded` (all
+  five jobs launched 4 minutes later). At 128, the simulated burst of 8 pull
+  requests brings the count to 222 in the median run, which leaves 34 vCPUs for
+  other projects. In a few of the 100 runs it goes over 256, where AWS would refuse
+  some launches at first. To add up the open requests' vCPUs:
 
   ```bash
   $AWS ec2 describe-spot-instance-requests --filters Name=state,Values=open,active \
