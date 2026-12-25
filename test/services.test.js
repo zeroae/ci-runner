@@ -1080,6 +1080,42 @@ for (const [what, task, why] of [
   });
 }
 
+// The proof's service, on a candidate, with a volume so that the task has all its kinds of containers.
+const PROOF = { ...redis, id: 'postgres', ports: ['5432:5432'], env: { POSTGRES_PASSWORD: 'of-the-proof' }, options: '--health-cmd "pg_isready -h localhost -U postgres" --health-interval 5s', volumes: ['data:/data'] };
+const proving = (given) => {
+  const t = published(setup({ canary: 'canary', plan: { report: { services: [PROOF] } }, ...given }));
+  t.objects.candidate = `${V2}\n`;
+  return t;
+};
+
+test('a candidate runs a service with a password, a health check and a volume, and only the runner is told the version', async () => {
+  const t = proving();
+  assert.equal(await t.next(CANARY), V2);
+  assert.equal(t.logs[0].handoff, 'taken over');
+  const d = t.definition();
+  assert.deepEqual(d.ContainerDefinitions.map((c) => [c.Name, (c.Environment || []).filter((e) => e.Name === 'CI_RUNNER_VERSION').map((e) => e.Value)]), [['runner', [V2]], ['0-volumes', []], ['postgres', []]]);
+  assert.deepEqual(environment(t, 'postgres'), { CI: 'true', GITHUB_ACTIONS: 'true', POSTGRES_PASSWORD: 'of-the-proof' });
+  assert.equal(container(d, 'postgres').HealthCheck.Command[1], 'pg_isready -h localhost -U postgres');
+  assert.deepEqual(container(d, 'runner').DependsOn, [{ ContainerName: 'postgres', Condition: 'HEALTHY' }]);
+  assert.ok(!JSON.stringify([t.of('createStack'), t.of('runTask'), t.logs]).includes('of-the-proof'));
+});
+
+for (const [what, last, watch, handoff, stops] of [['becomes healthy', 'HEALTHY', 3, 'taken over', 0], ['becomes unhealthy', 'UNHEALTHY', Infinity, 'failed', 1]]) {
+  test(`a job keeps its version while its service ${what}, though both pointers change meanwhile`, async () => {
+    let looks = 0;
+    const t = proving({ watch, task: () => {
+      Object.assign(t.objects, { candidate: `${V3}\n`, live: `${V3}\n` });
+      return waitingFor({ postgres: ++looks < 3 ? 'UNKNOWN' : last });
+    } });
+    assert.equal(await t.next(CANARY), V2);
+    assert.deepEqual([t.logs[0].handoff, t.of('stopTask').length], [handoff, stops]);
+    assert.deepEqual(t.fetched(), [V2]);
+    assert.equal(runnerEntry(t.of('putSecret')[0]).archive, `https://signed.example/versions/${V2}/task.tar.gz?for=900`);
+    // The next one, on the same copy, gets what the pointer says by then.
+    assert.equal(await t.next(CANARY), V3);
+  });
+}
+
 test('a service that stops without a health check is not blamed for a task that failed to start', async () => {
   const plan = { report: { services: [...checked('db').report.services, { ...redis, id: 'plain' }] } };
   const t = setup({ plan, watch: Infinity, task: failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, plain: { exitCode: 1, healthStatus: 'UNKNOWN' } }) });
