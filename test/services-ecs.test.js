@@ -42,8 +42,9 @@ async function launchJob(jobId, steps, running = async () => {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   const services = [
-    { id: 'cache', image: 'redis:7-alpine', ports: ['6379:6379'], settings: [], env: { 'a.dotted-name': 'x', EMPTY: '' }, options: '--health-cmd "redis-cli ping" --health-interval 5s' },
-    { id: '_web-1', image: 'public.ecr.aws/nginx/nginx', ports: ['80'], settings: [] },
+    { id: 'cache', image: 'redis:7-alpine', ports: ['6379:6379'], settings: [], env: { 'a.dotted-name': 'x', EMPTY: '' }, options: '--health-cmd "redis-cli ping" --health-interval 5s',
+      entrypoint: 'docker-entrypoint.sh', command: 'redis-server --dir "/my data"', volumes: ['shared:/my data', 'only-1:/x:ro'] },
+    { id: '_web-1', image: 'public.ecr.aws/nginx/nginx', ports: ['80'], settings: [], volumes: ['shared:/usr/share/nginx/html:ro'] },
   ];
   let template;
   let job = { status: 'in_progress', runner_id: 77, steps };
@@ -105,6 +106,13 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
   assert.deepEqual(cache.secrets.map((s) => [s.name, s.valueFrom]), [['a.dotted-name', `${SECRET_ARN}:cache.a.dotted-name::`], ['EMPTY', `${SECRET_ARN}:cache.EMPTY::`]]);
   assert.deepEqual(cache.healthCheck, { command: ['CMD-SHELL', 'redis-cli ping'], interval: 5, timeout: 30, retries: 3, startPeriod: 0 });
   assert.deepEqual(taskDefinition.containerDefinitions[0].dependsOn, [{ containerName: 'cache', condition: 'HEALTHY' }, { containerName: '_web-1', condition: 'START' }]);
+  assert.deepEqual([cache.entryPoint, cache.command], [['docker-entrypoint.sh'], ['redis-server', '--dir', '/my data']]);
+  assert.deepEqual(taskDefinition.volumes.map((v) => v.name), ['shared', 'only-1']);
+  assert.deepEqual(taskDefinition.containerDefinitions.map((c) => c.mountPoints.map((m) => [m.sourceVolume, m.containerPath, Boolean(m.readOnly)])), [
+    [['shared', '/mnt/services/shared', false], ['only-1', '/mnt/services/only-1', false]],
+    [['shared', '/my data', false], ['only-1', '/x', true]],
+    [['shared', '/usr/share/nginx/html', true]],
+  ]);
   const { SecretString } = await aws.secretsmanager('GetSecretValue', { SecretId: 'ci-runner-job-20261224120000-555' });
   const { runner, ...values } = JSON.parse(SecretString);
   assert.match(runner, /^H4sI/);

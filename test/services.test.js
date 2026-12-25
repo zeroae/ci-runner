@@ -5,6 +5,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -241,7 +242,7 @@ test('no container of the task has an AWS role, and only the runner gets the sec
   assert.deepEqual(container(d, 'runner').Secrets, [{ Name: 'WORKER_BOOTSTRAP', ValueFrom: { 'Fn::Sub': '${Secret}:runner::' } }]);
   // An init process, or a shell that stayed, would keep it in /proc.
   assert.ok(!('LinuxParameters' in container(d, 'runner')));
-  assert.match(container(d, 'runner').EntryPoint.at(-1), /\nexec handoff\/start\.py$/);
+  assert.match(container(d, 'runner').EntryPoint.at(-1), /\nexec handoff\/start\.py "\$@"$/);
   for (const id of ['cache', 'web']) {
     assert.deepEqual(Object.keys(container(d, id)).sort(), ['Environment', 'Essential', 'Image', 'LogConfiguration', 'Name', 'Secrets'], id);
     assert.deepEqual(container(d, id).Secrets, []);
@@ -396,6 +397,14 @@ test('images from any registry, with or without a tag, and both forms of a port 
   assert.deepEqual(JSON.parse(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value), services.map(({ settings, ...s }) => ({ ...s, env: [] })));
 });
 
+test('the hook is given options:, command:, entrypoint: and volumes: as declared, to compare', async () => {
+  const given = { options: '--health-cmd  "a b"', command: 'x  "y z"', entrypoint: '/bin/x', volumes: ['a:/a:ro', 'b:/b:rw'] };
+  const t = setup({ plan: { report: { services: [{ ...redis, ...given }] } } });
+  await t.deliver();
+  const layout = JSON.parse(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value);
+  assert.deepEqual(layout, [{ id: 'cache', image: 'redis', ports: ['6379'], env: [], ...given }]);
+});
+
 const healthCheck = async (options) => {
   const t = setup({ plan: { report: { services: [{ ...redis, id: 'db', options }] } } });
   assert.equal(await t.deliver(), 0);
@@ -450,6 +459,83 @@ test('a duration is taken as Docker writes it', { concurrency: 8 }, (all) => Pro
   assert.equal((await healthCheck(`--health-cmd x --health-interval ${duration}`)).Interval, seconds);
 }))));
 
+// The container of a service with these settings beside its image.
+const serviceWith = async (settings) => {
+  const t = setup({ plan: { report: { services: [{ ...redis, id: 'db', ...settings }] } } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.failed(), '');
+  return container(t.definition(), 'db');
+};
+
+test('command: replaces the image\'s default arguments, split into words as options: is', async () => {
+  for (const [command, words] of [
+    ['redis-server --appendonly yes', ['redis-server', '--appendonly', 'yes']],
+    // What .NET 8 on Linux gives a program, as for options: above.
+    ['sh -c "echo \'a  b\' | grep $X" \'one two\' a\\"b ""', ['sh', '-c', "echo 'a  b' | grep $X", "'one", "two'", 'a"b', '']],
+  ]) {
+    const db = await serviceWith({ command });
+    assert.deepEqual(db.Command, words);
+    assert.ok(!('EntryPoint' in db), 'the image\'s own stays');
+  }
+});
+
+test('entrypoint: replaces the image\'s start program, and is one program name, never split', async () => {
+  for (const entrypoint of ['/entry.sh', '/opt/my tools/start', '/bin/sh -c']) {
+    const db = await serviceWith({ entrypoint });
+    assert.deepEqual(db.EntryPoint, [entrypoint]);
+    // ECS then drops the image's default command, as Docker does: seen live on 2026-12-25.
+    assert.ok(!('Command' in db));
+  }
+  const db = await serviceWith({ entrypoint: 'sh', command: '-c "exec redis-server"' });
+  assert.deepEqual([db.EntryPoint, db.Command], [['sh'], ['-c', 'exec redis-server']]);
+});
+
+test('a command: of spaces only leaves the image\'s own, as on EC2', async () => {
+  assert.ok(!('Command' in await serviceWith({ command: ' \t ' })));
+});
+
+test('services share a named volume, which the job\'s steps find at /mnt/services/<name>, and :ro is for the service only', async () => {
+  const t = setup({ plan: { report: { services: [
+    { ...redis, id: 'web', volumes: ['site:/usr/share/nginx/html:ro', 'my_Data-2:/var/my data:rw'] },
+    { ...redis, id: 'db', ports: [], volumes: ['my_Data-2:/data', 'my_Data-2:/copy'] },
+    { ...redis, id: 'plain', ports: [], volumes: [] },
+  ] } } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.failed(), '');
+  const d = t.definition();
+  // With no host path, each is empty and goes with the task.
+  assert.deepEqual(d.Volumes, [{ Name: 'site' }, { Name: 'my_Data-2' }]);
+  assert.deepEqual(container(d, 'web').MountPoints, [
+    { SourceVolume: 'site', ContainerPath: '/usr/share/nginx/html', ReadOnly: true },
+    { SourceVolume: 'my_Data-2', ContainerPath: '/var/my data', ReadOnly: false },
+  ]);
+  assert.deepEqual(container(d, 'db').MountPoints, [
+    { SourceVolume: 'my_Data-2', ContainerPath: '/data', ReadOnly: false },
+    { SourceVolume: 'my_Data-2', ContainerPath: '/copy', ReadOnly: false },
+  ]);
+  assert.ok(!('MountPoints' in container(d, 'plain')));
+  assert.deepEqual(container(d, 'runner').MountPoints, [
+    { SourceVolume: 'site', ContainerPath: '/mnt/services/site' }, { SourceVolume: 'my_Data-2', ContainerPath: '/mnt/services/my_Data-2' },
+  ]);
+});
+
+test('the start script is told where the volumes are: in arguments of the runner\'s first process', async () => {
+  // Runs the container's entry point with a start script that shows its arguments.
+  const started = async (volumes) => {
+    const t = setup({ plan: { report: { services: [{ ...redis, ...(volumes && { volumes }) }] } } });
+    await t.deliver();
+    const { EntryPoint, Command = [] } = container(t.definition(), 'runner');
+    const [program, ...args] = [...EntryPoint, ...Command];
+    const dir = fs.mkdtempSync(path.join(t.tmp, 'task-'));
+    fs.mkdirSync(path.join(dir, 'handoff'));
+    fs.writeFileSync(path.join(dir, 'handoff/start.py'), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+    // Only the last line runs: the others download the runner.
+    return execFileSync(program, args.map((a) => a.split('\n').at(-1)), { cwd: dir, encoding: 'utf8' }).trim();
+  };
+  assert.equal(await started(['a:/x', 'b-2:/y']), '/mnt/services/a\n/mnt/services/b-2');
+  assert.equal(await started(), '');
+});
+
 // A job that can't run with its services: what it is failed with on GitHub.
 const cant = (why) => `This job can't run with its services on a Fargate capacity: ${why}. Use ci-spot or ci-ondemand instead.`;
 const tooLarge = (env) => new RegExp(`^This job's secret is too large to hand over: \\d{5,} bytes of at most 65,536\\.${env} The job itself takes \\d+, compressed: its steps, secrets, env:, inputs and matrix\\. Shorten what you can, or use ci-spot or ci-ondemand instead\\.$`);
@@ -459,9 +545,34 @@ const REFUSED = [
   ...['env', 'options', 'volumes', 'command', 'entrypoint', 'credentials'].map((setting) => [
     `${setting}:`, { report: { services: [redis, { ...redis, id: 'db', ports: [], settings: [setting] }] } }, cant(`the service db sets ${setting}`),
   ]),
-  ...Object.entries({ volumes: ['s3cret:/data'], command: 's3cret', entrypoint: 's3cret' }).map(([setting, value]) => [
-    `${setting}: with its value`, { report: { services: [redis, { ...redis, id: 'db', ports: [], env: { A: 's3cret' }, [setting]: value }] } }, cant(`the service db sets ${setting}`),
-  ]),
+  ...[
+    ['a host folder', '/srv/s3cret:/data', 'from a host folder or the Docker socket'],
+    ['a host folder beside the workflow', './s3cret:/data', 'from a host folder or the Docker socket'],
+    ['a host folder with ..', 's3cret/..:/data', 'from a host folder or the Docker socket'],
+    ['the Docker socket', '/var/run/docker.sock:/var/run/docker.sock', 'from a host folder or the Docker socket'],
+    ['only a path', '/s3cret', 'without a name: write it like data:/path'],
+    ['only a path, read-only', '/s3cret:ro', 'without a name: write it like data:/path'],
+    ['an empty name', ':/s3cret', 'without a name: write it like data:/path'],
+    ['nothing', '', 'without a name: write it like data:/path'],
+    ['a dot in the name', 's3cret.db:/data', 'with a name that is not made of up to 255 letters, digits, _ and -'],
+    ['a name that is too long', `${'s3cret'.repeat(43)}:/data`, 'with a name that is not made of up to 255 letters, digits, _ and -'],
+    ['a path that isn\'t absolute', 'data:s3cret', 'with a path that is not absolute, or is / itself'],
+    ['no path', 'data:', 'with a path that is not absolute, or is / itself'],
+    ['the root as the path', 'data:/s3cret/..', 'with a path that is not absolute, or is / itself'],
+    ['another mode', 'data:/s3cret:z', 'with a mode other than ro or rw'],
+    ['an empty mode', 'data:/s3cret:', 'with a mode other than ro or rw'],
+    ['two modes', 'data:/s3cret:ro:z', 'with a mode other than ro or rw'],
+  ].map(([what, volume, why]) => [`volumes: ${what}`, { report: { services: [redis, { ...redis, id: 'db', ports: [], volumes: ['ok:/ok', volume] }] } }, cant(`the service db sets volumes ${why}`)]),
+  ['two volumes at one path', { report: { services: [{ ...redis, volumes: ['a:/s3cret', 'b:/s3cret/'] }] } }, cant('the service cache sets volumes with one path twice')],
+  // CloudFormation would resolve it, with the launcher's rights: every string of a
+  // job that reaches the template.
+  ...Object.entries({
+    command: 'echo {{resolve:ssm:s3cret}}', 'command that only its words have': 'echo {"{resolve:ssm:s3cret}}', entrypoint: '/{{resolve:ssm:s3cret}}', options: '--health-cmd {{resolve:ssm:s3cret}}',
+    volumes: ['data:/{{resolve:ro'], 'volumes as a name': ['{{resolve:ssm:s3cret}}:/data'], 'volumes as a mode': ['data:/data:{{ resolve:ssm:s3cret}}'],
+  }).map(([where, value]) => [`a CloudFormation reference in ${where}`, { report: { services: [redis, { ...redis, id: 'db', ports: [], [where.split(' ')[0]]: value }] } },
+    cant(`the service db sets ${where.split(' ')[0]} with {{resolve:...}}, which AWS would replace`)]),
+  ['a CloudFormation reference as a port', { report: { services: [{ ...redis, ports: ['{{resolve:ssm:s3cret}}'] }] } }, cant('the service cache sets ports that are not like 6379 or 6379:6379')],
+  ['a CloudFormation reference as a service\'s name', { report: { services: [{ ...redis, id: '{{resolve:ssm:x}}' }] } }, cant('a service can\'t be named {{resolve:ssm:x}}')],
   ...[
     ['another option', '--health-cmd x --shm-size s3cret', 'sets --shm-size'],
     ['another option with its value attached', '--env=PASSWORD=s3cret', 'sets --env'],
@@ -503,8 +614,10 @@ const REFUSED = [
   ['services that don\'t evaluate', { report: { error: 'Unrecognized function' } }, 'GitHub could not evaluate this job\'s services: Unrecognized function'],
   ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }, tooLarge('')],
   ['env: values too large for the secret', { report: { services: [{ ...redis, env: { A: 'x'.repeat(40000), B: 'x'.repeat(26000) } }] } }, TOO_LARGE],
+  ['a command that a template can\'t hold', { report: { services: [{ ...redis, command: 's3cret '.repeat(5000) }] } },
+    /^This job's services are too large for one Fargate task: \d{5,} bytes of at most 51,200 in its CloudFormation template\. Declare less for them: .* a shorter command:/],
   ['more variables than a template holds', { report: { services: [{ ...redis, env: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`MY_SERVICE_SETTING_${i}`, 's3cret'])) }] } },
-    /^This job's services are too large for one Fargate task: \d{5} bytes of at most 51,200 in its CloudFormation template\. Declare less for them, such as fewer variables under env: or shorter names\. Or use ci-spot or ci-ondemand instead\.$/],
+    /^This job's services are too large for one Fargate task: \d{5} bytes of at most 51,200 in its CloudFormation template\. Declare less for them: fewer or shorter names under env:, or a shorter command:, options: or volumes:\. Or use ci-spot or ci-ondemand instead\.$/],
   // 3 bytes each.
   ['env: values too large in bytes, though not in characters', { report: { services: [{ ...redis, env: { A: '日'.repeat(22000) } }] } }, TOO_LARGE],
 ];
@@ -526,7 +639,7 @@ test('a job stack that can\'t be made, or a task that ECS refuses, fails the acc
     [{ stack: ['CREATE_IN_PROGRESS', 'CREATE_FAILED'] }, /too many containers/],
     // What ECS counts isn't documented: about 260 bytes for each variable.
     [{ stack: ['CREATE_FAILED'], stackError: 'Resource handler returned message: "Invalid request provided: Create TaskDefinition: Actual length: \'66179\'. Max allowed length is \'65536\' bytes. (Service: AmazonECS; Status Code: 400)"' },
-      /^This job's services are too large for one Fargate task: 66179 bytes of at most 65,536 in its task definition\. Declare less for them, such as fewer variables/],
+      /^This job's services are too large for one Fargate task: 66179 bytes of at most 65,536 in its task definition\. Declare less for them: fewer or shorter names/],
     [{ run: { tasks: [], failures: [{ reason: 'Capacity is unavailable', detail: 'x64' }, { reason: 'Capacity is unavailable', detail: 'x64' }] } }, /^no task launched: Capacity is unavailable: x64$/],
   ]) {
     const t = setup({ plan: { report: { services: [redis] } }, ...given });
@@ -539,9 +652,13 @@ test('a job stack that can\'t be made, or a task that ECS refuses, fails the acc
 
 // ECS's words for a task that ends, once it has stopped or is about to.
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
+const EXEC = 'CannotStartContainerError: ResourceInitializationError: failed to create new container runtime task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "/bin/s3cret -c": stat /bin/s3cret -c: no such file or directory';
 for (const [what, task, why] of [
   ['can\'t start, for a wrong image name', { desiredStatus: 'STOPPED', lastStatus: 'PENDING', stopCode: 'TaskFailedToStart', stoppedReason: PULL, containers: [{ name: 'cache', reason: PULL }, { name: 'runner' }] },
     `The job's task ended before its first step: ${PULL}`],
+  // As seen live on 2026-12-25 for an entrypoint: of two words.
+  ['can\'t start a service with its settings', { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: EXEC, containers: [{ name: 'runner' }, { name: 'cache', reason: EXEC }] },
+    'The job\'s task ended before its first step: the service cache could not be started: no such file or directory. Check its entrypoint:, command: and volumes:'],
   ['finds no capacity', { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Capacity is unavailable at this time.' },
     'The job\'s task ended before its first step: Capacity is unavailable at this time.'],
   ['stops with its runner', { desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name: 'cache', exitCode: 137, reason: 'OutOfMemoryError: container killed' }, { name: 'runner', exitCode: 22 }] },

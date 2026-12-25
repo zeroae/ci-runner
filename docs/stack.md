@@ -662,7 +662,7 @@ What it does, in order:
    doesn't know is refused too. It also keeps CloudFormation's `{{resolve:...}}` out of the template,
    which would be resolved with the launcher's rights, so nothing a job declares
    may reach the template without passing it: ids, images, ports, the names of
-   the variables under `env:`, and `options:`.
+   the variables under `env:`, `options:`, `command:`, `entrypoint:` and `volumes:`.
 4. Creates the **job stack** and waits for it, about 10 s.
 5. Writes the job's secret (below). The runner's entry holds the assignment, the
    runner's configuration, and a link to `task.tar.gz`, signed for 15 minutes.
@@ -672,7 +672,9 @@ What it does, in order:
    runner. Until then the patched runner keeps renewing the job. It is told to
    release its session at once, or, if a service has a health check, when they are
    all healthy (below). A task that ends first (a wrong image name, no
-   capacity) fails the job with ECS's reason. One told to stop but still running,
+   capacity) fails the job with ECS's reason, but for a service that can't be started:
+   there ECS quotes the settings, so the message keeps only the system's own reason,
+   which comes last. One told to stop but still running,
    as in a Spot reclaim's 2-minute warning, has not ended.
 8. Stops the task (`StopTask`) of a job that failed or was cancelled before its
    first step: its services, or its wait for them, would go on. If it can't, the
@@ -706,6 +708,23 @@ GitHub sends a cancellation only to an open session, and the task's runner opens
 own only after that. ECS shows a service's health up to 10 s late (seen on
 2026-12-25), so a runner's container that is `RUNNING` also counts as all healthy. If
 the task's runner still finds the session taken, it tries again 30 s later.
+
+**Command and entry point.** `wordsOf()` splits `command:` too. `entrypoint:` stays one
+word, because GitHub's runner passes it as `--entrypoint "<value>"`. ECS then
+drops the image's default command, as Docker does (seen on 2026-12-25).
+
+**Volumes.** `volumeOf()` reads each. A named volume is a volume of the task with no
+host path: new for each task and gone with it. The runner's container has them all
+at `/mnt/services/<name>`, writable, and the runner's start opens them for the steps
+(`volumes.py`, below). Seen on Fargate on 2026-12-25, before any container starts:
+
+| The service's image | The volume's top directory | Files in it |
+|---|---|---|
+| declares the path with `VOLUME` | owner and mode of the image's directory: Redis `999:1000` 755, Postgres `70:70` 1777, Solr `8983:0` 770 | the image's |
+| doesn't, even if it has files there | `0:0` 755 | none |
+
+So a service that runs as another user than root, in an image without `VOLUME`, can't
+write to its volume until the runner's container has started.
 
 **A cancelled job** is reported to GitHub by whichever runner has the session: the
 patched runner until it releases the session in step 7, the task's own after. If the patched runner reported
@@ -938,7 +957,7 @@ has the commands.
 - **`listener.patch`** touches only the listener. Its logic is in the new file
   `Handoff.cs`, called from `Runner.cs` and `JobDispatcher.cs`; its tests are
   `HandoffL0.cs`, inside GitHub's own suite.
-- **`start.py`** and **`hook.js`** run in the task (below).
+- **`start.py`**, **`volumes.py`** and **`hook.js`** run in the task (below).
 - **`build.sh`** makes a version, **`publish.sh`** publishes it.
   `.github/workflows/patched-runner.yml` tests and builds it on the pull
   requests that touch it.
@@ -950,7 +969,7 @@ our `Runner.Listener.dll` and `handoff/`:
 | Object in `RunnerBucketName` | Holds |
 |---|---|
 | `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
-| `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
+| `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/`: `start.py`, `volumes.py` and `hook.js` |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab` |
 
 `functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
@@ -999,8 +1018,8 @@ GitHub sends a cancellation to the open session. Until `release` that is this
 runner's, which then reports the job cancelled; after it, the task's. A
 renewal that fails is tried again until 5 minutes past the assignment's end.
 
-**Resuming it in the task.** Unpack `task.tar.gz` and run `handoff/start.py`,
-with two variables:
+**Resuming it in the task.** Unpack `task.tar.gz` and run
+`handoff/start.py [<volume directory>...]`, with two variables:
 
 - `WORKER_BOOTSTRAP`, the runner's entry of the job's secret: base64 of gzip of a JSON object with
   `job` (the file's text) and `.runner`, `.credentials` and
@@ -1009,14 +1028,28 @@ with two variables:
   script the container's entry point: a wrapper that starts it would keep the
   secret in its own environment, which a step can read in `/proc`.
 - `SERVICE_LAYOUT`, the services the task was built from,
-  `[{id, image, ports, env, options}]`. It is in the template, so `env` lists the
+  `[{id, image, ports, env, options, command, entrypoint, volumes}]`, each as the job
+  declares it, and the last four only if it does. It is in the template, so `env` lists the
   variables' names only.
 
-The start script puts the files back, then becomes the runner, whose exit
-status is the task's. Before the first step the worker runs `hook.js` in place
+The start script puts the files back, runs `volumes.py` as root on the directories in
+its arguments, then becomes the runner, whose exit
+status is the task's. It sets `ACTIONS_SERVICE_CONTAINER_COMMAND`, without which
+GitHub's worker refuses `command:` and `entrypoint:` unless GitHub has switched on
+`actions_service_container_command` for the job.
+
+`volumes.py` makes a volume's top directory writable for all (mode 777), if it is still as Fargate
+makes one: `0:0` and 755. Any other owner or mode was set by an image or by a
+service, which has started by then, so it is left alone. The check and the change are two
+system calls, so a service that sets the mode between them would lose it. Postgres,
+which insists on its mode, sets it three times over many milliseconds as it starts.
+
+Before the first step the worker runs `hook.js` in place
 of Docker. It fails the job unless the services the worker evaluated have the
-same images, ports, names under `env:` and `options:`, in the same order of services,
-as `SERVICE_LAYOUT`; its message never holds a value of `env:` or `options:`. Otherwise it tells
+same images, ports, names under `env:`, `options:`, `command:`, `entrypoint:` and
+`volumes:`, in the same order of services, as `SERVICE_LAYOUT`; of these, its message
+holds only images, ports and the names under `env:`. The worker gives it the command split at every
+space, so only its words are compared. Otherwise it tells
 the worker their ports, so `job.services.<id>.ports['6379']` works for both forms.
 It doesn't wait for a port to answer.
 

@@ -212,6 +212,29 @@ jobs:
   - As on EC2, double quotes group the words of a command, and single quotes don't.
   - The command can be read in AWS's settings, so take a password from the service's
     `env:`, as `$POSTGRES_PASSWORD`, rather than write it there.
+- **`command:`** replaces the image's default arguments. It is split into words as
+  on EC2: double quotes group them, single quotes don't.
+- **`entrypoint:`** replaces the image's start program, and drops its default
+  arguments. It is the name of one program, as on EC2: its arguments go in
+  `command:`. Both work whether or not GitHub has switched them on for the repo, and
+  both can be read in AWS's settings, so put no password there.
+- **`volumes:`** takes named volumes, `name:/path`, or `name:/path:ro` for a service
+  that may only read it. Services that name the same volume share it, and **the steps
+  find it at `/mnt/services/<name>`**, where they can write even if it is `:ro` for
+  a service. It is new for each job, and is gone with it. What differs from EC2:
+  - A volume gets the files that the image has at that path only if the image declares
+    the path with `VOLUME`. From any other image it starts empty, where Docker would
+    copy them.
+  - The steps can write to it without `sudo`, unless a service or its image has set an
+    owner or a mode for the volume's top directory, as databases do: Postgres lets
+    nobody else into its data. Then use `sudo` there. Files that a service made
+    keep their owner and mode too.
+  - A volume belongs to root when the services start, or to the owner of the path in an
+    image that declares it with `VOLUME`. A service that runs as another user can write
+    to it only once the job's runner has started, which is after the services with a
+    health check are healthy.
+  - A name can hold only letters, digits, `_` and `-`, and needs to be there: a path
+    alone, a host folder and the Docker socket don't work.
 - **The size label is shared**: the job and its services run on its vCPUs and
   memory.
 - **A service that stops doesn't stop the job** once its steps have started.
@@ -244,8 +267,22 @@ A Postgres with its password in a secret, ready before the first step:
 (This image doesn't ask for the password of a connection from `localhost`, so a wrong
 one goes unnoticed there; on EC2 it is refused.)
 
-Not supported: any other option under `options`, `volumes`, `command`,
-`entrypoint` and `credentials` of a service, UDP, a service named `runner`,
+A page that a step writes and nginx serves:
+
+```yaml
+    services:
+      web:
+        image: public.ecr.aws/docker/library/nginx:alpine
+        ports: ['80:80']
+        volumes: ['site:/usr/share/nginx/html:ro']
+    steps:
+      - run: |
+          echo hello > /mnt/services/site/index.html
+          curl -fsS localhost     # hello
+```
+
+Not supported: any other option under `options`, host folders under `volumes`, and
+`credentials` of a service, UDP, a service named `runner`,
 `container:` and `arm64`. A job that uses one fails before its first
 step; run it on `ci-spot` or `ci-ondemand`, where services run in Docker and
 `ci-services` changes nothing. Without the label, a Fargate job that declares

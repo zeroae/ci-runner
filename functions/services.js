@@ -54,7 +54,7 @@ const START = [
   'url=$(printf %s "$WORKER_BOOTSTRAP" | base64 -d | gunzip | jq -r .archive)',
   'rm -rf bin externals',
   'curl -fsSL --retry 3 "$url" | tar -xzf -',
-  'exec handoff/start.py',
+  'exec handoff/start.py "$@"',
 ].join('\n');
 
 // A job as GitHub has it, or nothing.
@@ -113,6 +113,11 @@ function wordsOf(text) {
   return word === undefined ? words : [...words, word];
 }
 
+// Whether CloudFormation would replace something in one of these texts, with the
+// launcher's rights, if it were in a template.
+const resolves = (...texts) => texts.some((text) => /\{\{\s*resolve/i.test(text));
+const RESOLVES = 'with {{resolve:...}}, which AWS would replace';
+
 // A duration as Docker writes it, such as 1m30s, in seconds; NaN for any other.
 const NANOSECONDS = { ns: 1, us: 1e3, '\u00b5s': 1e3, '\u03bcs': 1e3, ms: 1e6, s: 1e9, m: 60e9, h: 3600e9 };
 function secondsOf(text) {
@@ -154,7 +159,7 @@ function healthOf({ options = '' }) {
   if (cmd === undefined) return { problem: `sets ${first} without ${HEALTH_CMD}: add one, ${NO_IMAGE_CHECK}` };
   if (cmd === '') return { problem: `sets ${HEALTH_CMD} to nothing: give it a command, ${NO_IMAGE_CHECK}` };
   // Both go into the template: the command, and the options as they are, for the hook.
-  if ([options, cmd].some((text) => /\{\{\s*resolve/i.test(text))) return { problem: 'sets options with {{resolve:...}}, which AWS would replace' };
+  if (resolves(options, cmd)) return { problem: `sets options ${RESOLVES}` };
   const check = { Command: ['CMD-SHELL', cmd] };
   for (const [name, { key, of, least, most, value }] of Object.entries(HEALTH)) {
     check[key] = given[name] === undefined ? value : of(given[name]);
@@ -165,12 +170,35 @@ function healthOf({ options = '' }) {
   return { check };
 }
 
+// A service's volume, NAME:PATH or NAME:PATH:MODE as Docker writes it, or what is
+// wrong with it, without its value. One without a name may still have a mode.
+function volumeOf(declared) {
+  const [name, target, ...modes] = declared.split(':');
+  if (!name || target === undefined || (!modes.length && target === 'ro')) return { problem: 'without a name: write it like data:/path' };
+  if (/^[.~]|[\\/]/.test(name)) return { problem: 'from a host folder or the Docker socket' };
+  // As ECS has it: unlike Docker's, a name can't have a dot.
+  if (!/^[\w-]{1,255}$/.test(name)) return { problem: 'with a name that is not made of up to 255 letters, digits, _ and -' };
+  if (!target.startsWith('/') || path.posix.resolve(target) === '/') return { problem: 'with a path that is not absolute, or is / itself' };
+  if (modes.length > 1 || !['ro', 'rw', undefined].includes(modes[0])) return { problem: 'with a mode other than ro or rw' };
+  return { name, target, readOnly: modes[0] === 'ro' };
+}
+// What is wrong with a service's volumes, or nothing.
+function volumesProblem(volumes) {
+  if (resolves(...volumes)) return RESOLVES;
+  const { problem } = volumes.map(volumeOf).find((v) => v.problem) || {};
+  if (problem) return problem;
+  const targets = new Set(volumes.map((v) => path.posix.resolve(volumeOf(v).target)));
+  return targets.size < volumes.length ? 'with one path twice' : undefined;
+}
+// Where the job's steps find a named volume.
+const inRunner = (name) => `/mnt/services/${name}`;
+
 // Why the job can't run with its services in one Fargate task, or nothing: the
 // message it is failed with, which names services and settings, never a value.
 // What passes here goes into a CloudFormation template, which would resolve a
 // {{resolve:...}} in it with the launcher's rights: so ids, images, ports and the
-// names of variables must be made of the characters such names have, and a health
-// command, which can be anything else, must not have one.
+// names of variables and volumes must be made of the characters such names have, and
+// options:, command:, entrypoint: and the paths of volumes must not have one.
 function refusal({ container, services, error }, arch) {
   // GitHub's own words, with the job's secrets masked.
   if (error) return `GitHub could not evaluate this job's services: ${error}`;
@@ -178,7 +206,7 @@ function refusal({ container, services, error }, arch) {
     if (arch !== 'x64') return `ci-services is not supported on ${arch} yet`;
     if (container) return 'container: needs Docker';
     const taken = new Map();
-    for (const { id, image, ports, env = {}, options, settings, ...others } of services) {
+    for (const { id, image, ports, env = {}, options, command = '', entrypoint = '', volumes = [], settings, ...others } of services) {
       if (!/^[A-Za-z0-9_-]+$/.test(id) || id === RUNNER) return `a service can't be named ${id}`;
       if (!/^[A-Za-z0-9][\w.:/@-]*$/.test(image)) return `the image of the service ${id} is not a valid name`;
       // The patched runner names in `settings` what it gives no value of: today
@@ -189,6 +217,10 @@ function refusal({ container, services, error }, arch) {
       if (!Object.keys(env).every((name) => /^[\w.-]+$/.test(name))) return `the service ${id} sets env with a name that is not made of letters, digits, _, . and -`;
       const { problem } = healthOf({ options });
       if (problem) return `the service ${id} ${problem}`;
+      if (resolves(command, ...wordsOf(command))) return `the service ${id} sets command ${RESOLVES}`;
+      if (resolves(entrypoint)) return `the service ${id} sets entrypoint ${RESOLVES}`;
+      const volumeProblem = volumesProblem(volumes);
+      if (volumeProblem) return `the service ${id} sets volumes ${volumeProblem}`;
       const odd = ports.find((p) => portOf(p) === undefined);
       if (odd !== undefined) return `the service ${id} sets ports ${portProblem(odd)}`;
       for (const port of new Set(ports.map(portOf))) {
@@ -234,6 +266,12 @@ function stoppedBefore(task, checked) {
 function endOf(task, checked) {
   if (!task || !(task.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(task.lastStatus))) return undefined;
   const containers = task.containers || [];
+  // ECS quotes the settings that a service can't be started with. The system's own
+  // reason comes last.
+  const unstartable = containers.filter((c) => c.name !== RUNNER && /^CannotStartContainerError/.test(c.reason));
+  if (unstartable.length) {
+    return unstartable.map((c) => `the service ${c.name} could not be started: ${c.reason.split(': ').pop()}. Check its entrypoint:, command: and volumes:`).join('; ');
+  }
   const runner = containers.find((c) => c.name === RUNNER);
   return [
     task.stoppedReason || task.stopCode || 'no reason given',
@@ -265,7 +303,7 @@ function secretOf(bootstrap, services) {
 }
 
 // For a job whose services declare more than one task can hold.
-const tooLarge = (what) => new Error(`This job's services are too large for one Fargate task: ${what}. Declare less for them, such as fewer variables under env: or shorter names. Or use ci-spot or ci-ondemand instead.`);
+const tooLarge = (what) => new Error(`This job's services are too large for one Fargate task: ${what}. Declare less for them: fewer or shorter names under env:, or a shorter command:, options: or volumes:. Or use ci-spot or ci-ondemand instead.`);
 
 // The job stack: the job's task definition, and the secret, which is empty
 // here. Whoever can read a stack can read its template, so nothing secret goes
@@ -277,7 +315,10 @@ function jobTemplate(name, services, { cpu, memory }, env) {
   } };
   // ECS gives the container the value of one entry of the secret.
   const fromSecret = (Name, entry) => ({ Name, ValueFrom: { 'Fn::Sub': `\${Secret}:${entry}::` } });
-  const layout = services.map(({ id, image, ports, env: values = {}, options }) => ({ id, image, ports, env: Object.keys(values), options }));
+  const layout = services.map(({ id, image, ports, env: values = {}, options, command, entrypoint, volumes }) => (
+    { id, image, ports, env: Object.keys(values), options, command, entrypoint, volumes }));
+  // With no host path, a volume is new for the task and goes with it.
+  const volumes = [...new Set(services.flatMap((s) => s.volumes || []).map((v) => volumeOf(v).name))];
   // As GitHub's runner does on EC2 (DockerCommandManager.DockerCreate).
   const always = (names) => [{ Name: 'GITHUB_ACTIONS', Value: 'true' }, ...(names.includes('CI') ? [] : [{ Name: 'CI', Value: 'true' }])];
   return {
@@ -292,9 +333,12 @@ function jobTemplate(name, services, { cpu, memory }, env) {
         EphemeralStorage: { SizeInGiB: 50 }, RuntimePlatform: { OperatingSystemFamily: 'LINUX', CpuArchitecture: 'X86_64' },
         // ECS's own role. No task role: a job finds no AWS credentials.
         ExecutionRoleArn: env.EXECUTION_ROLE_ARN,
+        ...(volumes.length && { Volumes: volumes.map((v) => ({ Name: v })) }),
         ContainerDefinitions: [
           { Name: RUNNER, Image: env.RUNNER_IMAGE, Essential: true, LogConfiguration,
             EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', START],
+            // The script's own name, then its arguments: the volumes to open for steps.
+            ...(volumes.length && { Command: [RUNNER, ...volumes.map(inRunner)], MountPoints: volumes.map((v) => ({ SourceVolume: v, ContainerPath: inRunner(v) })) }),
             Environment: [{ Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) }],
             Secrets: [fromSecret('WORKER_BOOTSTRAP', RUNNER_ENTRY)],
             // ECS doesn't start it if one of them ends first.
@@ -302,8 +346,14 @@ function jobTemplate(name, services, { cpu, memory }, env) {
           ...services.map((service) => {
             const entries = entriesOf(service);
             const { check } = healthOf(service);
+            const words = wordsOf(service.command || '');
             return { Name: service.id, Image: service.image, Essential: false, LogConfiguration,
               Environment: always(entries.map((e) => e.name)), Secrets: entries.map((e) => fromSecret(e.name, e.entry)),
+              // One program, as on EC2. ECS then drops the image's default command.
+              ...(service.entrypoint && { EntryPoint: [service.entrypoint] }),
+              ...(words.length && { Command: words }),
+              ...(service.volumes?.length && { MountPoints: service.volumes.map(volumeOf)
+                .map(({ name: v, target, readOnly }) => ({ SourceVolume: v, ContainerPath: target, ReadOnly: readOnly })) }),
               ...(check && { HealthCheck: check }) };
           }),
         ],
