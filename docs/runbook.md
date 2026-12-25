@@ -565,6 +565,45 @@ make runner-versions
 make runner-live VERSION=<version>
 ```
 
+Going back to a version that was published earlier marks the one you leave as
+**refused**: the weekly update never makes it live again. The mark is on that
+exact version, so a new GitHub release or a change to our patch, which makes a
+new version, is not refused. Moving forward to a newer version refuses
+nothing. `make runner-versions` shows the marks.
+
+**Accept a refused version again** by making it live by hand, with the same
+`make runner-live`: that removes its mark. If `make runner-versions` says
+`removed`, its files are gone, so publish it again first.
+
+**Read the record** of what went live, oldest first:
+
+```bash
+make runner-record
+# 2026-12-24T10:11:12Z 2.340.0-0123456789ab replaced=2.339.1-ba9876543210 by=person helped=yes
+```
+
+`by` says whether a person or the weekly update made it live. `helped=no`
+means that the update did it and that our own files hadn't changed since the
+version it replaced: a GitHub release that went through untouched. Until the
+weekly update exists, every line says `helped=yes`. The version that was live
+before the record began has no line of its own; the first line names it under
+`replaced`.
+
+**Remove old versions**, those published more than 90 days ago, and uploads
+that stopped halfway that long ago:
+
+```bash
+make runner-clean
+```
+
+It never removes the live version, the one that was live before it, or the
+candidate. If it can't tell which those are, it removes nothing and says so.
+When it says that the record does not end with the live version, run
+`make runner-live VERSION=<the live version>`, which adds the entry. Before
+the first change of version there is no record yet, so there is nothing to
+clean by. A refused mark stays when its version is removed. Don't make a
+version older than 90 days live while a clean-up runs.
+
 A running copy of the launcher keeps the version it fetched at its first
 service job; new copies take the live one. To make every service job use it from
 now on, replace the running copies. Any configuration change does that, and the

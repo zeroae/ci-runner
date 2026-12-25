@@ -6,7 +6,7 @@ AWS      = aws --profile $(PROFILE) --region $(REGION)
 # The deploy bucket, made outside the stack (docs/runbook.md). Looked up only when used.
 BUCKET  ?= $(STACK)-deploy-$(shell $(AWS) sts get-caller-identity --query Account --output text)
 
-.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-live runner-versions
+.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-live runner-versions runner-record runner-clean
 .DEFAULT_GOAL := help
 
 help: ## List the targets
@@ -65,8 +65,14 @@ runner-build: ## Build the patched runner into build/patched-runner/<version> (n
 runner-publish: runner-test ## Build and publish the patched runner, and make it live, without a stack deploy
 	$(RUNNER) publish
 
-runner-live: ## Make a published patched runner live again, e.g. VERSION=2.339.1-0123456789ab
+runner-live: ## Make a published patched runner live again, e.g. VERSION=2.339.1-0123456789ab; going back to an earlier one refuses the one it leaves
 	$(RUNNER) live $(VERSION)
 
-runner-versions: ## List the published patched runners, and which is live
+runner-versions: ## List the published patched runners, which is live, and which are refused
 	@$(RUNNER) list
+
+runner-record: ## List each time a patched runner went live, and whether it needed help
+	@$(RUNNER) record
+
+runner-clean: ## Remove the patched runners older than 90 days, but never the live one, the one before it or the candidate
+	$(RUNNER) clean

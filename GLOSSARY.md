@@ -53,6 +53,10 @@ The `runs-on` label `ci-services`, which says a job declares **service container
 Passing a **service job** that GitHub has already assigned from the launcher to the job's own task, without GitHub seeing a change of **CI runner**.
 _Avoid_: reassignment, takeover
 
+**Refused version**:
+A published version of the patched runner that someone rolled back from. The weekly update never makes it live again; making it live by hand accepts it again. The mark is on that exact version, and outlasts its files.
+_Avoid_: bad version, blocked version
+
 **vCPU budget**:
 The most vCPUs that the CI runners of one capacity may hold at once. A job that would go over it waits.
 _Avoid_: "cap" in prose (that was the old runner count). The parameters that set the budgets are still named `*VcpuCap` (`SpotVcpuCap`, `OnDemandVcpuCap`, `FargateSpotVcpuCap`, `FargateVcpuCap`).

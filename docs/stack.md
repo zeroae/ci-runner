@@ -903,7 +903,10 @@ our `Runner.Listener.dll` and `handoff/`:
 |---|---|
 | `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
 | `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
-| `live` | the live version's name and a newline, such as `2.339.1-0123456789ab` |
+| `live` | the live version's name and a newline, such as `2.339.1-0123456789ab`. Its metadata holds what the record says of it (below) |
+| `candidate` | the same for the version under test, when there is one |
+| `refused/<version>` | nothing: the mark itself says that someone rolled back from this version |
+| `record/<number>` | one entry per time a version went live, from `000001`. JSON: `{version, replaced, at, by}`, where `by` is `person` or `update`, and `replaced` is `none` for a first version |
 
 `functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
 `tar` or `gzip`. Downloading and unpacking it takes a new copy at 1,536 MiB
@@ -965,6 +968,28 @@ both forms. It doesn't wait for a port to answer.
 public access blocked, no expiry, `DeletionPolicy: Retain`. Its policy refuses
 a write under `versions/` that carries no `If-None-Match`, so nobody can
 overwrite a published file.
+
+**Refused versions and the record.** `publish.sh` alone writes both; the
+runbook says what they mean to the owner.
+
+- Its exit status is for scripts: 0 is done or yes, 3 is no, and anything else
+  is a failure that answers nothing. So `publish.sh refused <version>` ends
+  with 3 only when it has looked and found no mark, and
+  `publish.sh live --update <version>` ends with 3 only when the version is
+  refused. Call the script itself, not `make`, which turns every failure into 2.
+- The update needs no right to write under `refused/`: only a person's
+  rollback writes a mark, and only a person's `live` removes one.
+- `live` replaces only the pointer it read (`If-Match`), so two changes at once
+  can't undo each other unseen. It writes the pointer first and the entry
+  second. The pointer's metadata holds the entry, so if the second write fails,
+  the command fails, and the next `live` adds the missing entry.
+- A version needed help (`helped=yes`) if a person made it live, or if its hash
+  isn't the hash of the version it replaced. `release.env` is part of the hash
+  today, so every new version counts as helped.
+- `clean` works from one listing of the bucket, so a candidate that isn't there
+  is told apart from one that can't be read. It takes the version live before
+  from the record's last entry, and removes nothing unless that entry is for
+  the live version.
 
 ## The artifact store
 
