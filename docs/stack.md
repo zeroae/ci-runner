@@ -690,9 +690,13 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
   one entry for the runner, `runner`, and one for each value under a service's
   `env:`, `<service id>.<variable>`. Each container's `Secrets` name its own
   entries only (`<secret's ARN>:<entry>::`), so ECS gives a service neither
-  another's values nor the runner's entry. An `env:` value is nowhere else but in
-  the patched runner's private folder. The whole secret holds at most 65,536 bytes;
-  a job over that is failed with a message that says how much of it is `env:`.
+  another's values nor the runner's entry. That entry holds the assignment, so
+  the job's secrets and its `env:` definitions too: whoever may read it reads them
+  all. The launcher writes a value nowhere else but in the patched runner's
+  private folder; what a service itself prints goes to its log stream, unmasked.
+  The whole secret holds at most 65,536 bytes; a job over that is failed with a
+  message that says how much of it is `env:`. So is one whose template, which has
+  each variable's name three times, is over the 51,200 bytes a call may carry.
 - `TaskDefinition` has the runner's container, `runner`, and one container per
   service, named after its id. `runner` is essential and the services are not: a
   service that stops doesn't stop the job, and the task ends with the runner.

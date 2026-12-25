@@ -16,6 +16,8 @@ const RUNNER = 'runner';
 const CONFIGURATION = ['.runner', '.credentials', '.credentials_rsaparams'];
 // The most a Secrets Manager secret holds, in bytes.
 const SECRET_LIMIT = 65536;
+// The largest template CloudFormation takes in a call, in bytes.
+const TEMPLATE_LIMIT = 51200;
 
 // How often the patched runner's files, the job stack and GitHub are looked at.
 const FILES_MS = 200;
@@ -144,8 +146,9 @@ function secretOf(bootstrap, services) {
   const secret = JSON.stringify({ [RUNNER_ENTRY]: bootstrap, ...values });
   const size = Buffer.byteLength(secret);
   if (size > SECRET_LIMIT) {
-    throw new Error(`This job's secret is too large to hand over: ${size} bytes of at most 65,536. The env: values of its services take ${size - bootstrap.length}, `
-      + `the job itself ${bootstrap.length}, compressed: its steps, env:, inputs and matrix. Shorten them, or use ci-spot or ci-ondemand instead.`);
+    const job = Buffer.byteLength(JSON.stringify({ [RUNNER_ENTRY]: bootstrap }));
+    throw new Error(`This job's secret is too large to hand over: ${size} bytes of at most 65,536.${size > job ? ` Its services' env: takes ${size - job}, names and JSON escapes included.` : ''}`
+      + ` The job itself takes ${job}, compressed: its steps, env:, inputs and matrix. Shorten what you can, or use ci-spot or ci-ondemand instead.`);
   }
   return secret;
 }
@@ -286,9 +289,13 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // Creates the job stack and answers its outputs. A stack that fails is left
   // as it is: only the sweeper deletes job stacks.
   async function createJobStack(name, template, tags, remaining) {
+    const body = JSON.stringify(template);
+    if (Buffer.byteLength(body) > TEMPLATE_LIMIT) {
+      throw new Error(`This job's services are too large for one CloudFormation template: ${Buffer.byteLength(body)} bytes of at most 51,200. Set fewer variables under env:, or give them shorter names. ${ELSEWHERE}`);
+    }
     await cloudformation.createStack({
       // With the token, a call sent twice makes one stack and no error.
-      StackName: name, ClientRequestToken: name, TemplateBody: JSON.stringify(template), OnFailure: 'DO_NOTHING',
+      StackName: name, ClientRequestToken: name, TemplateBody: body, OnFailure: 'DO_NOTHING',
       Tags: tags.filter((t) => STACK_TAGS.includes(t.key)).map((t) => ({ Key: t.key, Value: t.value })),
     });
     for (;;) {

@@ -182,14 +182,18 @@ jobs:
   an address may pull without an account. Image and ports take expressions, and a
   service whose image is empty is left out.
 - **`env:`** takes the same expressions as on EC2, `${{ secrets.X }}` included,
-  and each value arrives exactly as written, to that service only. Its values
-  are kept in a secret that is deleted soon after the job, and appear in no other
-  AWS setting and no log of ours. Every service also gets `CI=true`, unless its `env:` sets `CI`, and
-  `GITHUB_ACTIONS=true`. Two things differ from EC2: an empty value arrives as an
-  empty value, where GitHub's runner normally leaves the variable unset, and a
-  variable's name can hold only letters, digits, `_`, `.` and `-`. All the values
-  of a job, with the job itself compressed, must fit in 65,536 bytes; a job over
-  that fails before its first step.
+  and each value arrives exactly as written, to that service only. The values
+  are kept in a secret that is deleted soon after the job, and we write them to no
+  other AWS setting and no log. Every service also gets `CI=true`, unless its
+  `env:` sets `CI`, and `GITHUB_ACTIONS=true`. What differs from EC2:
+  - An empty value arrives as an empty value; there, GitHub's runner normally
+    leaves the variable unset.
+  - A variable's name can hold only letters, digits, `_`, `.` and `-`.
+  - All the values of a job, with the job itself compressed, must fit in 65,536
+    bytes, and there is room for about 300 variables. A job over either limit
+    fails before its first step.
+  - What a service prints goes to the stack's own log group, not to the job's log,
+    and nothing masks secrets there. Don't use an image that prints its password.
 - **The size label is shared**: the job and its services run on its vCPUs and
   memory.
 - **A service that stops doesn't stop the job.** GitHub doesn't wait for a

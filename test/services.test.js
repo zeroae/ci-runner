@@ -392,7 +392,8 @@ test('images from any registry, with or without a tag, and both forms of a port 
 
 // A job that can't run with its services: what it is failed with on GitHub.
 const cant = (why) => `This job can't run with its services on a Fargate capacity: ${why}. Use ci-spot or ci-ondemand instead.`;
-const TOO_LARGE = /^This job's secret is too large to hand over: \d{5,} bytes of at most 65,536\. The env: values of its services take \d+, the job itself \d+, compressed: its steps, env:, inputs and matrix\. Shorten them, or use ci-spot or ci-ondemand instead\.$/;
+const tooLarge = (env) => new RegExp(`^This job's secret is too large to hand over: \\d{5,} bytes of at most 65,536\\.${env} The job itself takes \\d+, compressed: its steps, env:, inputs and matrix\\. Shorten what you can, or use ci-spot or ci-ondemand instead\\.$`);
+const TOO_LARGE = tooLarge(' Its services\' env: takes 6\\d{4}, names and JSON escapes included\\.');
 const REFUSED = [
   // An older patched runner reports each by its name only, `env` too.
   ...['env', 'options', 'volumes', 'command', 'entrypoint', 'credentials'].map((setting) => [
@@ -418,8 +419,10 @@ const REFUSED = [
   ['container:', { report: { container: true } }, cant('container: needs Docker')],
   ['arm64', { report: { services: [redis] } }, cant('ci-services is not supported on arm64 yet'), { arch: 'arm64' }],
   ['services that don\'t evaluate', { report: { error: 'Unrecognized function' } }, 'GitHub could not evaluate this job\'s services: Unrecognized function'],
-  ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }, TOO_LARGE],
+  ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }, tooLarge('')],
   ['env: values too large for the secret', { report: { services: [{ ...redis, env: { A: 'x'.repeat(40000), B: 'x'.repeat(26000) } }] } }, TOO_LARGE],
+  ['more variables than a template holds', { report: { services: [{ ...redis, env: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`MY_SERVICE_SETTING_${i}`, 's3cret'])) }] } },
+    /^This job's services are too large for one CloudFormation template: \d{5} bytes of at most 51,200\. Set fewer variables under env:, or give them shorter names\. Use ci-spot or ci-ondemand instead\.$/],
   // 3 bytes each.
   ['env: values too large in bytes, though not in characters', { report: { services: [{ ...redis, env: { A: '日'.repeat(22000) } }] } }, TOO_LARGE],
 ];
