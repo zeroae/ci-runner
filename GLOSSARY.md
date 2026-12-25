@@ -58,7 +58,7 @@ The most vCPUs that the CI runners of one capacity may hold at once. A job that 
 _Avoid_: "cap" in prose (that was the old runner count). The parameters that set the budgets are still named `*VcpuCap` (`SpotVcpuCap`, `OnDemandVcpuCap`, `FargateSpotVcpuCap`, `FargateVcpuCap`).
 
 **Waiting line**:
-The jobs that wait for room in one capacity's **vCPU budget**, in the order the launcher first had them. A job launches only when there is room for it and for every job before it.
+The jobs that wait for room in one capacity's **vCPU budget**, in the order the launcher first had them. Each has a **place** in it. A job launches only when there is room for it and for every job before it.
 _Avoid_: queue (the SQS queue, which keeps no order), priority
 
 **Spot reclaim**:

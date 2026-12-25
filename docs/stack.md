@@ -412,24 +412,31 @@ failures per message), for each job:
    capacities").
 
    **The waiting line** ([ADR-0006](adr/0006-waiting-jobs-launch-in-the-order-they-came.md)):
-   a job launches only if the budget also has room for every job of its
-   capacity that has waited longer. Before it counts, it takes a place in the
-   table `${stack}-waiting`: its capacity, its `first_seen` and job id (the
-   order), its vCPUs, and `until`, 240 s on (`PLACE_SECONDS`). The vCPUs of the
-   places before its own are added to the sum, and a deferred job's log line
-   gives them as `ahead`. Each check renews the place, and a launch, or a job
-   GitHub no longer has queued, deletes it. A place whose job is never checked
-   again counts for nothing after its `until`, and DynamoDB's expiry clears it
-   away later. A job that has a machine is counted by the machine only, and a job
-   larger than the whole budget takes no place, or it would close the capacity.
-   A failed launch keeps its place for the retry.
+   a job launches only if the budget also has room for every job before it on
+   its capacity, and for every launch whose machine isn't listed yet. The copies of
+   the launcher share the line in the table `${stack}-waiting`, one item for each
+   **place**: the capacity, the order (the job's `first_seen` and id), the job, its
+   vCPUs, `until` (when the place lapses), and the runner's name once it launches.
+   The table is read after the machines, so a machine that starts in between still
+   counts.
 
-   The place is kept until the launch is done, so later jobs count a job whose
-   machine isn't listed yet, also for the minutes a service job takes. The budget
-   stays soft, by little: a job can miss a machine launched between its listing
-   and its look at the line. If the table fails, the jobs launch as the budget
-   alone allows, with a `no_line` log line, and small ones can then overtake a
-   large one again.
+   | The job | Its place counts for | It lasts |
+   |---|---|---|
+   | waits for the budget | the jobs after it | until its next check, or 240 s without one |
+   | launches | every job | until the launch ends: up to 6 minutes for a service job, and at most 480 s if the launcher is cut off |
+   | has launched | every job, until its machine is listed | 30 s |
+
+   Any other end of a check deletes the place: the job is dropped, served, or
+   waits for a relaunch, or its launch failed. A failed launch's retry takes the
+   same place again, since `first_seen` is when SQS got the job's message. A
+   service job that GitHub held back (`unassigned`) goes to the end of the line
+   instead (`line_from`), or a few such jobs would hold up the rest in turn. A job
+   larger than the whole budget takes no place, or it would close the capacity.
+
+   A deferred job's log line gives the vCPUs that the line keeps from it as
+   `ahead_vcpus`. If a call to the table fails, the job goes on without the line,
+   with a `no_line` log line. The budget stays soft: two jobs checked within the
+   same few milliseconds can both take the last vCPUs.
 5. Looks up the `RunnerGroup` parameter's group id by name (cached), and
    mints a JIT config with the job's labels. The runner is named
    `${stack}-<UTC YYYYmmddHHMMSS>-<job id>`, as the sweeper requires.
