@@ -715,16 +715,26 @@ drops the image's default command, as Docker does (seen on 2026-12-25).
 
 **Volumes.** `volumeOf()` reads each. A named volume is a volume of the task with no
 host path: new for each task and gone with it. The runner's container has them all
-at `/mnt/services/<name>`, writable, and the runner's start opens them for the steps
-(`volumes.py`, below). Seen on Fargate on 2026-12-25, before any container starts:
+at `/mnt/services/<name>`, writable. Seen on Fargate on 2026-12-25, before any container
+starts, whichever container mounts the volume first:
 
 | The service's image | The volume's top directory | Files in it |
 |---|---|---|
 | declares the path with `VOLUME` | owner and mode of the image's directory: Redis `999:1000` 755, Postgres `70:70` 1777, Solr `8983:0` 770 | the image's |
 | doesn't, even if it has files there | `0:0` 755 | none |
 
-So a service that runs as another user than root, in an image without `VOLUME`, can't
-write to its volume until the runner's container has started.
+So a service of another user, or a step, often couldn't write there. A job with volumes
+has one more container for that, `0-volumes`: it runs `chmod a+rwx` on the volumes' top
+directories and ends, before the services that mount them start (`DependsOn`
+`SUCCESS`). It has the runner's image, which the task pulls anyway, runs as root in
+its container, as many services do, and gets no secret and no `env:` value. A service's
+id can't start with a digit, so none can have its name. It isn't in `SERVICE_LAYOUT`, and
+no health is expected of it. A service may close its volume again, as Postgres does,
+which insists on mode 700.
+
+If it fails, the launcher fails the job as soon as `DescribeTasks` shows it: ECS never
+starts the services that wait for it, but was seen on 2026-12-25 to keep the task
+for a minute, until another service that ran on had ended.
 
 **A cancelled job** is reported to GitHub by whichever runner has the session: the
 patched runner until it releases the session in step 7, the task's own after. If the patched runner reported
@@ -752,7 +762,8 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
   second comes first with many variables: measured on 2026-12-25, ECS counts 262
   bytes for one with a name of 20 characters, so a task has room for about 240.
 - `TaskDefinition` has the runner's container, `runner`, and one container per
-  service, named after its id. `runner` is essential and the services are not: a
+  service, named after its id, with `0-volumes` before them if one has volumes (above).
+  `runner` is essential and the services are not: a
   service that stops doesn't stop the job, and the task ends with the runner.
   Everything logs to the Fargate runners' log group, a service in the stream
   `runner/<service id>/<task id>`. A service also gets `GITHUB_ACTIONS=true`, and
@@ -957,7 +968,7 @@ has the commands.
 - **`listener.patch`** touches only the listener. Its logic is in the new file
   `Handoff.cs`, called from `Runner.cs` and `JobDispatcher.cs`; its tests are
   `HandoffL0.cs`, inside GitHub's own suite.
-- **`start.py`**, **`volumes.py`** and **`hook.js`** run in the task (below).
+- **`start.py`** and **`hook.js`** run in the task (below).
 - **`build.sh`** makes a version, **`publish.sh`** publishes it.
   `.github/workflows/patched-runner.yml` tests and builds it on the pull
   requests that touch it.
@@ -969,7 +980,7 @@ our `Runner.Listener.dll` and `handoff/`:
 | Object in `RunnerBucketName` | Holds |
 |---|---|
 | `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
-| `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/`: `start.py`, `volumes.py` and `hook.js` |
+| `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab` |
 
 `functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
@@ -1009,10 +1020,15 @@ doesn't know one still runs the jobs without it, and refuses the others by name.
 `settings` names what is set but not given: `credentials`. A version from before
 `env:` was supported names all six there, and the launcher refuses those by name
 too. So the launcher and the patched runner can be deployed or rolled back one
-without the other. With a version from before `volumes.py`, though, a job that sets
-`command:` or `entrypoint:` fails in its task unless GitHub has switched them on, and
-steps need `sudo` to write to a volume: publish the patched runner before the launcher
-that takes these settings, and don't roll it back further. A service whose image is empty is left out, as GitHub
+without the other. What a mix does with `command:`, `entrypoint:` and
+`volumes:`:
+
+| Launcher | Patched runner | A job that sets one of them |
+|---|---|---|
+| from before they were supported | any | fails before its task starts, with the setting's name |
+| this one | from before they were supported | `volumes:` work. `command:` and `entrypoint:` fail in the task with GitHub's `The key 'command' is not allowed`, unless GitHub has switched them on. The hook doesn't compare the three. |
+
+A service whose image is empty is left out, as GitHub
 does. If the services don't evaluate, `error` is GitHub's message, with the
 job's secrets masked. The runner refuses nothing itself: what is unsupported is
 the launcher's to decide.
@@ -1021,8 +1037,8 @@ GitHub sends a cancellation to the open session. Until `release` that is this
 runner's, which then reports the job cancelled; after it, the task's. A
 renewal that fails is tried again until 5 minutes past the assignment's end.
 
-**Resuming it in the task.** Unpack `task.tar.gz` and run
-`handoff/start.py [<volume directory>...]`, with two variables:
+**Resuming it in the task.** Unpack `task.tar.gz` and run `handoff/start.py`,
+with two variables:
 
 - `WORKER_BOOTSTRAP`, the runner's entry of the job's secret: base64 of gzip of a JSON object with
   `job` (the file's text) and `.runner`, `.credentials` and
@@ -1035,17 +1051,10 @@ renewal that fails is tried again until 5 minutes past the assignment's end.
   declares it, and the last four only if it does. It is in the template, so `env` lists the
   variables' names only.
 
-The start script puts the files back, runs `volumes.py` as root on the directories in
-its arguments, then becomes the runner, whose exit
+The start script puts the files back, then becomes the runner, whose exit
 status is the task's. It sets `ACTIONS_SERVICE_CONTAINER_COMMAND`, without which
 GitHub's worker refuses `command:` and `entrypoint:` unless GitHub has switched on
 `actions_service_container_command` for the job.
-
-`volumes.py` makes a volume's top directory writable for all (mode 777), if it is still as Fargate
-makes one: `0:0` and 755. Any other owner or mode was set by an image or by a
-service, which has started by then, so it is left alone. The check and the change are two
-system calls, so a service that sets the mode between them would lose it. Postgres,
-which insists on its mode, sets it three times over many milliseconds as it starts.
 
 Before the first step the worker runs `hook.js` in place
 of Docker. It fails the job unless the services the worker evaluated have the

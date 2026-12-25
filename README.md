@@ -225,14 +225,10 @@ jobs:
   - A volume gets the files that the image has at that path only if the image declares
     the path with `VOLUME`. From any other image it starts empty, where Docker would
     copy them.
-  - The steps can write to it without `sudo`, unless a service or its image has set an
-    owner or a mode for the volume's top directory, as databases do: Postgres lets
-    nobody else into its data. Then use `sudo` there. Files that a service made
-    keep their owner and mode too.
-  - A volume belongs to root when the services start, or to the owner of the path in an
-    image that declares it with `VOLUME`. A service that runs as another user can write
-    to it only once the job's runner has started, which is after the services with a
-    health check are healthy.
+  - A service can write to its volume from its start, whichever user it runs as, and
+    the steps can without `sudo`. That goes for the volume's top directory: what an image
+    or a service puts in it keeps its owner and mode, and a service may close the top one
+    too, as Postgres does with its data. Use `sudo` for those.
   - A name can hold only letters, digits, `_` and `-`, and needs to be there: a path
     alone, a host folder and the Docker socket don't work.
 - **The size label is shared**: the job and its services run on its vCPUs and

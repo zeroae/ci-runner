@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Resume a service job in its own task: start.py [<volume directory>...], the task's start script.
+"""Resume a service job in its own task: the task's start script.
 
 It sits in handoff/ of an unpacked version, beside the runner's bin/. The job
 comes in WORKER_BOOTSTRAP, the runner's entry of the job's secret: base64 of
 gzip of a JSON object with `job` (the assignment, as text) and the runner's
-three configuration files, each base64. Other keys are ignored. The arguments are
-where the services' volumes are mounted here, for volumes.py.
+three configuration files, each base64. Other keys are ignored.
 """
 import base64
 import gzip
 import json
 import os
-import subprocess
-import sys
 from pathlib import Path
 
 CONFIGURATION = ('.runner', '.credentials', '.credentials_rsaparams')
@@ -29,9 +26,6 @@ for name, content in files.items():
     with open(name, 'xb') as f:
         f.write(content)
 os.umask(mask)
-
-if sys.argv[1:]:
-    subprocess.run(['sudo', sys.executable, str(here / 'volumes.py'), *sys.argv[1:]], check=True)
 
 # Python itself sets this where no locale is set; an ordinary job has none.
 os.environ.pop('LC_CTYPE', None)

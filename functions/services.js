@@ -12,6 +12,10 @@ const { unpack } = require('./unpack.js');
 
 // The runner's container in the task. The launcher's RunTask overrides it by name.
 const RUNNER = 'runner';
+// The container that makes the volumes writable, in a job that has any, before the
+// services that mount them start. No service can have its name: a service's id, by
+// GitHub's rule, starts with a letter or _.
+const OPENER = '0-volumes';
 // What the patched runner writes beside its bin/, and the task's needs back.
 const CONFIGURATION = ['.runner', '.credentials', '.credentials_rsaparams'];
 // The most a Secrets Manager secret holds, in bytes.
@@ -54,7 +58,7 @@ const START = [
   'url=$(printf %s "$WORKER_BOOTSTRAP" | base64 -d | gunzip | jq -r .archive)',
   'rm -rf bin externals',
   'curl -fsSL --retry 3 "$url" | tar -xzf -',
-  'exec handoff/start.py "$@"',
+  'exec handoff/start.py',
 ].join('\n');
 
 // A job as GitHub has it, or nothing.
@@ -211,7 +215,7 @@ function refusal({ container, services, error }, arch) {
     if (container) return 'container: needs Docker';
     const taken = new Map();
     for (const { id, image, ports, env = {}, options, command = '', entrypoint = '', volumes = [], settings, ...others } of services) {
-      if (!/^[A-Za-z0-9_-]+$/.test(id) || id === RUNNER) return `a service can't be named ${id}`;
+      if (!/^[A-Za-z_][\w-]*$/.test(id) || id === RUNNER) return `a service can't be named ${id}`;
       if (!/^[A-Za-z0-9][\w.:/@-]*$/.test(image)) return `the image of the service ${id} is not a valid name`;
       // The patched runner names in `settings` what it gives no value of: today
       // credentials, and in an older one every setting but image and ports.
@@ -263,6 +267,14 @@ function stoppedBefore(task, checked) {
   const most = Math.max(...ended.map(signs));
   const ids = ended.filter((c) => signs(c) === most).map((c) => c.name);
   return ids.length ? [`${ids.length > 1 ? 'one of the ' : 'the '}${plural(ids, 'stopped', 'stopped')} while the job waited for its services to be healthy`] : [];
+}
+
+// Why the volumes could not be opened, or nothing. An image that can't be pulled is the
+// runner's too, and the task ends with that reason.
+function notOpened(task) {
+  const { reason, exitCode } = ((task && task.containers) || []).find((c) => c.name === OPENER) || {};
+  const failed = reason ? !reason.startsWith('CannotPull') : exitCode && !ASKED_TO_END.includes(exitCode);
+  return failed ? `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason || `${OPENER} ended with code ${exitCode}`}` : undefined;
 }
 
 // What a service that ECS can't start is told with, in place of ECS's reason, which
@@ -334,6 +346,7 @@ function jobTemplate(name, services, { cpu, memory }, env) {
   const volumes = [...new Set(services.flatMap((s) => s.volumes || []).map((v) => volumeOf(v).name))];
   // As GitHub's runner does on EC2 (DockerCommandManager.DockerCreate).
   const always = (names) => [{ Name: 'GITHUB_ACTIONS', Value: 'true' }, ...(names.includes('CI') ? [] : [{ Name: 'CI', Value: 'true' }])];
+  const opened = volumes.map((v) => ({ SourceVolume: v, ContainerPath: inRunner(v) }));
   return {
     Description: 'One service job of ci-runner: its task definition and its secret.',
     Resources: {
@@ -350,12 +363,16 @@ function jobTemplate(name, services, { cpu, memory }, env) {
         ContainerDefinitions: [
           { Name: RUNNER, Image: env.RUNNER_IMAGE, Essential: true, LogConfiguration,
             EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', START],
-            // The script's own name, then its arguments: the volumes to open for steps.
-            ...(volumes.length && { Command: [RUNNER, ...volumes.map(inRunner)], MountPoints: volumes.map((v) => ({ SourceVolume: v, ContainerPath: inRunner(v) })) }),
+            ...(volumes.length && { MountPoints: opened }),
             Environment: [{ Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) }],
             Secrets: [fromSecret('WORKER_BOOTSTRAP', RUNNER_ENTRY)],
             // ECS doesn't start it if one of them ends first.
             DependsOn: services.map((service) => ({ ContainerName: service.id, Condition: healthOf(service).check ? 'HEALTHY' : 'START' })) },
+          // Fargate gives a volume to root, or to the owner that a service's image has for
+          // it, so no other user could write there. Only the top directory changes, and
+          // all that is added is the right to write: a service can still set its own.
+          ...(volumes.length ? [{ Name: OPENER, Image: env.RUNNER_IMAGE, Essential: false, User: '0', LogConfiguration,
+            EntryPoint: ['chmod', 'a+rwx', ...volumes.map(inRunner)], MountPoints: opened }] : []),
           ...services.map((service) => {
             const entries = entriesOf(service);
             const { check } = healthOf(service);
@@ -366,7 +383,8 @@ function jobTemplate(name, services, { cpu, memory }, env) {
               ...(service.entrypoint && { EntryPoint: [service.entrypoint] }),
               ...(words.length && { Command: words }),
               ...(service.volumes?.length && { MountPoints: service.volumes.map(volumeOf)
-                .map(({ name: v, target, readOnly }) => ({ SourceVolume: v, ContainerPath: target, ReadOnly: readOnly })) }),
+                .map(({ name: v, target, readOnly }) => ({ SourceVolume: v, ContainerPath: target, ReadOnly: readOnly })),
+              DependsOn: [{ ContainerName: OPENER, Condition: 'SUCCESS' }] }),
               ...(check && { HealthCheck: check }) };
           }),
         ],
@@ -537,6 +555,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // runner, for which all of them were healthy.
       if (shown && (shown.containers || []).some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING')) waiting = [];
       release();
+      const unopened = notOpened(shown);
       const unhealthy = health.filter((c) => c.healthStatus === 'UNHEALTHY').map((c) => c.name);
       const job = await readJob().catch(() => null);
       if (cancelled(job)) return { handoff: 'cancelled' };
@@ -544,6 +563,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (completed(job)) throw new Error(`GitHub ended the job before its first step, as ${job.conclusion}`);
       // Nothing closed its session, so the task's runner could not connect.
       if (!released && !held.running()) throw died(held);
+      // The services that wait for them never start, but ECS may keep the task for the others.
+      if (unopened && job !== null) throw new Error(unopened);
       if (end && job !== null) throw new Error(`The job's task ended before its first step: ${end}`);
       if (unhealthy.length && job !== null) throw new Error(`The ${plural(unhealthy, 'is unhealthy: its', 'are unhealthy: their')} --health-cmd kept failing.`);
       await sleep(GITHUB_MS);
