@@ -109,9 +109,25 @@ test('the two task definitions differ only in architecture and family: ECR image
   assert.doesNotMatch(x64, /TaskRoleArn/, 'no task role: a job finds no AWS credentials');
   assert.match(x64, /Image: !Sub "\$\{ImageRepository\.RepositoryUri\}:latest"\n/);
   assert.match(x64, /- Name: runner\n/);
-  assert.match(x64, /EntryPoint: \[\/usr\/local\/bin\/ci-runner-idle-exit\]\n/);
+  assert.match(x64, /\n +exec \/usr\/local\/bin\/ci-runner-idle-exit "\$@"\n/);
   assert.match(x64, /awslogs-group: !Ref RunnerTaskLogGroup\n/);
   assert.doesNotMatch(x64, /Privileged|docker\.sock/, 'no Docker on Fargate');
+});
+
+test('the ordinary Fargate tasks have the hook that refuses Docker; the image and EC2 don\'t', () => {
+  const HOOKS = /ACTIONS_RUNNER_CONTAINER_HOOKS|fargate\/hook/;
+  for (const name of ['RunnerTaskDefinition', 'Arm64RunnerTaskDefinition']) {
+    const [, value] = resource(name).match(/- Name: ACTIONS_RUNNER_CONTAINER_HOOKS\n +Value: (.*)\n/);
+    // The runner takes a .js file, and runs it with its own node.
+    assert.match(value, /^\/home\/runner\/[\w-]+\.js$/);
+    assert.match(resource(name), /- Name: CI_RUNNER_HOOK\n +Value: \|\n +\/\/@inline fargate\/hook\.js\n/);
+  }
+  const others = template.replace(resource('RunnerTaskDefinition'), '').replace(resource('Arm64RunnerTaskDefinition'), '').replace(/^ *#.*\n/gm, '');
+  assert.doesNotMatch(others, HOOKS, 'no launch template, and no function\'s environment');
+  const root = path.join(__dirname, '..');
+  for (const file of [...fs.readdirSync(path.join(root, 'image')).map((f) => `image/${f}`), 'functions/cloud-config.js', 'functions/launcher.js', 'functions/services.js', 'scripts/hand-launch.sh']) {
+    assert.doesNotMatch(fs.readFileSync(path.join(root, file), 'utf8'), HOOKS, file);
+  }
 });
 
 test('the image itself sets no entrypoint, so EC2 runs it as before', () => {

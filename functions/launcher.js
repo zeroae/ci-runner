@@ -193,8 +193,9 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob
     };
   }
 
-  // One Fargate task. The image's entrypoint (ci-runner-idle-exit, named by
-  // the task definition) runs the command and gives it the idle exit.
+  // One Fargate task. The task definition's start command ends in the image's
+  // ci-runner-idle-exit, which runs this command and gives it the idle exit.
+  // Overriding the entrypoint or its variables too would lose the hook.
   async function launchTask(m, name, runnerId, jitConfig) {
     const request = taskRequest(m, name, runnerId);
     request.overrides.containerOverrides[0].command = ['./run.sh', '--jitconfig', jitConfig];

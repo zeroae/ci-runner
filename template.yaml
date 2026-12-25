@@ -895,6 +895,11 @@ Resources:
                 Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-job-*"
 
   # x64 and arm64 are two task definitions: RunTask can't override the platform.
+  # Their start command writes GitHub's container hook (fargate/hook.js), which
+  # tells a job that needs Docker what to change. It isn't in the image, because
+  # EC2 runs the same image and has Docker. The hook's text comes in a variable:
+  # in the command line, a step's `pkill -f node` would match it, and stop the
+  # task's first process.
   RunnerTaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -911,9 +916,26 @@ Resources:
         - Name: runner
           Image: !Sub "${ImageRepository.RepositoryUri}:latest"
           Essential: true
-          # The image's idle exit; the launcher's command is ./run.sh --jitconfig.
-          EntryPoint: [/usr/local/bin/ci-runner-idle-exit]
+          # Writes the hook, then becomes the image's idle exit, which runs the
+          # command: the launcher's is ./run.sh --jitconfig.
+          EntryPoint:
+            - /bin/bash
+            - -c
+            - |
+              if ! printf %s "$CI_RUNNER_HOOK" > "$ACTIONS_RUNNER_CONTAINER_HOOKS"; then
+                echo "ci-runner: couldn't write the hook, starting without it" >&2
+                unset ACTIONS_RUNNER_CONTAINER_HOOKS
+              fi
+              unset CI_RUNNER_HOOK
+              exec /usr/local/bin/ci-runner-idle-exit "$@"
+            - ci-runner-idle-exit
           Command: [./run.sh]
+          Environment:
+            - Name: ACTIONS_RUNNER_CONTAINER_HOOKS
+              Value: /home/runner/ci-runner-hook.js
+            - Name: CI_RUNNER_HOOK
+              Value: |
+                //@inline fargate/hook.js
           LinuxParameters: { InitProcessEnabled: true }
           LogConfiguration:
             LogDriver: awslogs
@@ -941,9 +963,26 @@ Resources:
         - Name: runner
           Image: !Sub "${ImageRepository.RepositoryUri}:latest"
           Essential: true
-          # The image's idle exit; the launcher's command is ./run.sh --jitconfig.
-          EntryPoint: [/usr/local/bin/ci-runner-idle-exit]
+          # Writes the hook, then becomes the image's idle exit, which runs the
+          # command: the launcher's is ./run.sh --jitconfig.
+          EntryPoint:
+            - /bin/bash
+            - -c
+            - |
+              if ! printf %s "$CI_RUNNER_HOOK" > "$ACTIONS_RUNNER_CONTAINER_HOOKS"; then
+                echo "ci-runner: couldn't write the hook, starting without it" >&2
+                unset ACTIONS_RUNNER_CONTAINER_HOOKS
+              fi
+              unset CI_RUNNER_HOOK
+              exec /usr/local/bin/ci-runner-idle-exit "$@"
+            - ci-runner-idle-exit
           Command: [./run.sh]
+          Environment:
+            - Name: ACTIONS_RUNNER_CONTAINER_HOOKS
+              Value: /home/runner/ci-runner-hook.js
+            - Name: CI_RUNNER_HOOK
+              Value: |
+                //@inline fargate/hook.js
           LinuxParameters: { InitProcessEnabled: true }
           LogConfiguration:
             LogDriver: awslogs
