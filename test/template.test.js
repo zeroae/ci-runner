@@ -165,6 +165,14 @@ test('the launcher\'s role runs only the two task definitions in the cluster, an
   }
 });
 
+test('the launcher keeps the waiting line in its own table, whose lapsed places expire', () => {
+  const grants = statements(resource('LauncherRole')).filter((s) => /dynamodb:/.test(s));
+  assert.equal(grants.length, 1);
+  assert.match(grants[0], /Action: \[dynamodb:PutItem, dynamodb:Query, dynamodb:DeleteItem\]\n\s+Resource: !GetAtt WaitingTable\.Arn\n/);
+  assert.match(resource('LauncherFunction'), /\n {10}WAITING_TABLE: !Ref WaitingTable\n/);
+  assert.match(resource('WaitingTable'), /\n {6}TimeToLiveSpecification: \{ AttributeName: until, Enabled: true \}\n/);
+});
+
 // Service jobs (#78).
 test('for a service job the launcher may make and read the job\'s own resources only, and neither delete them nor read the secret', () => {
   const all = statements(resource('LauncherRole'));

@@ -166,9 +166,9 @@ Resources:
       MessageRetentionPeriod: 1209600
       SqsManagedSseEnabled: true
 
-  # The jobs that wait for a vCPU budget, in the order they launch
-  # (docs/stack.md, the launcher). The launcher drops a lapsed place itself; the
-  # expiry only clears it away.
+  # The waiting line (docs/stack.md): the jobs that wait for a vCPU budget, and
+  # those launching. The launcher skips a lapsed place itself; the expiry only
+  # clears it away.
   WaitingTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -300,7 +300,7 @@ Resources:
               - Effect: Allow
                 Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility, sqs:SendMessage]
                 Resource: !GetAtt JobQueue.Arn
-              # The line of the jobs that wait for a budget.
+              # The waiting line.
               - Effect: Allow
                 Action: [dynamodb:PutItem, dynamodb:Query, dynamodb:DeleteItem]
                 Resource: !GetAtt WaitingTable.Arn

@@ -1124,7 +1124,7 @@ test('a runner that GitHub gave another job launches nothing: that job is failed
     assert.equal(await t.deliver(), 0);
     assert.deepEqual(t.of('runTask'), []);
     assert.match(t.failed(), report ? /container: needs Docker/ : /^This job took a CI runner made for another job\. Give it a job label of its own/);
-    assert.deepEqual(t.sent, [{ ...MSG, first_seen: T0, read: true, delay: 300 }]);
+    assert.deepEqual(t.sent, [{ ...MSG, first_seen: T0, read: true, line_from: T0, delay: 300 }]);
     assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, unassigned: 'GitHub gave the runner another job' }]);
   }
 });
@@ -1211,7 +1211,7 @@ test('a job GitHub holds back from its runner is tried again at the next check, 
   assert.equal(await t.deliver(), 0);
   assert.equal(t.of('DELETE /orgs/zeroae/actions/runners/77').length, 1);
   assert.deepEqual(t.of('createStack'), []);
-  assert.deepEqual(t.sent, [{ ...MSG, first_seen: T0, read: true, delay: 300 }]);
+  assert.deepEqual(t.sent, [{ ...MSG, first_seen: T0, read: true, line_from: T0, delay: 300 }]);
   assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, unassigned: 'GitHub gave the runner no job in 180 s' }]);
 });
 

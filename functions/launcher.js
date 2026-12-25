@@ -54,10 +54,13 @@ const QUEUED_BOUND_MS = 25 * 3600e3;
 // hold it for its visibility timeout, which is longer than the launcher can run.
 const RETRY_SECONDS = 120;
 
-// How long a waiting job keeps its place in line after its last check. It
-// outlasts the wait between two checks (60 s deferred, 120 s after a failure) and
-// a service job's launch, and frees the vCPUs of a job that is never checked again.
-const PLACE_SECONDS = 240;
+// How long a place in the waiting line counts, should nothing renew or end it: a
+// waiting job's, well past its next check 60 s on; a launching job's, past the
+// longest the launcher can run (its Timeout in the template); and a launched
+// job's, until its machine is surely listed.
+const PLACE_SECONDS = { waiting: 240, launching: 480, launched: 30 };
+// The most a call for the waiting line may take, its tries included.
+const LINE_CALL_MS = 3e3;
 
 // The most a GitHub call may take. The launcher may run for minutes, for a service
 // job; a call that hangs must not take an ordinary job's launch as long.
@@ -149,7 +152,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
         for (const i of res.Instances || []) {
           const t = tagsOf(i.Tags);
           const capacity = CAPACITY[t.capacity] || (i.InstanceLifecycle === 'spot' ? 'spot' : 'on-demand');
-          out.push({ id: i.InstanceId, job: t['job-id'], runner: t['runner-id'], capacity, vcpus: Number(t.vcpus) || DEFAULT_SHAPE.vcpus, serving: ['pending', 'running'].includes(i.State.Name) });
+          out.push({ id: i.InstanceId, job: t['job-id'], runner: t['runner-id'], name: t.runner, capacity, vcpus: Number(t.vcpus) || DEFAULT_SHAPE.vcpus, serving: ['pending', 'running'].includes(i.State.Name) });
         }
       }
       NextToken = r.NextToken;
@@ -229,7 +232,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
           for (const task of d.tasks || []) {
             const t = tagsOf(task.tags);
             if (task.lastStatus === 'STOPPED') continue;
-            out.push({ id: task.taskArn, job: t['job-id'], runner: t['runner-id'], capacity: CAPACITY[t.capacity], vcpus: Number(t.vcpus) || DEFAULT_SHAPE.vcpus, serving: desiredStatus === 'RUNNING' });
+            out.push({ id: task.taskArn, job: t['job-id'], runner: t['runner-id'], name: t.runner, capacity: CAPACITY[t.capacity], vcpus: Number(t.vcpus) || DEFAULT_SHAPE.vcpus, serving: desiredStatus === 'RUNNING' });
           }
         }
         nextToken = r.nextToken;
@@ -276,49 +279,52 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
     }
   }
 
-  // The line for a capacity's budget, shared by every copy of the launcher: a
-  // place for each job that waits, in the order the launcher first had them.
-  const placeOf = (m) => ({ capacity: { S: CAPACITY[m.label] }, place: { S: `${m.first_seen}#${m.job_id}` } });
+  // The waiting line of each capacity, a table that every copy of the launcher
+  // shares. A place's key is its capacity and its order: when the launcher first
+  // had the job, or when GitHub last held it back.
+  const placeKey = (m) => ({ capacity: { S: CAPACITY[m.label] }, place: { S: `${m.line_from || m.first_seen}#${m.job_id}` } });
 
-  // The line only orders the jobs. Without its table they launch as the budget
-  // alone allows, so a failed call is logged and never holds a job up.
-  async function inLine(m, call) {
+  // Without its table the budget alone decides, as it did before the line: a call
+  // that fails is logged, and never fails the job.
+  async function lineCall(m, op, input) {
     try {
-      return await call();
+      return await dynamodb[op]({ TableName: env.WAITING_TABLE, ...input });
     } catch (e) {
-      log(JSON.stringify({ repo: m.repo, job_id: m.job_id, no_line: e.message }));
+      log(JSON.stringify({ repo: m.repo, job_id: m.job_id, no_line: `${op}: ${e.message}` }));
+      return {};
     }
   }
 
-  // Takes the job's place, or keeps it, and returns the vCPUs of the jobs before
-  // it. The place comes first, so that of two jobs checked at the same moment the
-  // later one counts the earlier. A job that has a machine is counted there.
-  const vcpusAhead = (m, machines) => inLine(m, async () => {
-    const { capacity, place } = placeOf(m);
-    const seconds = Math.floor(now() / 1000);
-    await dynamodb.putItem({
-      TableName: env.WAITING_TABLE,
-      Item: { capacity, place, job: { S: String(m.job_id) }, vcpus: { N: String(shapeOf(m).vcpus) }, until: { N: String(seconds + PLACE_SECONDS) } },
-    });
-    const counted = new Set([String(m.job_id), ...machines.map((x) => x.job)]);
-    let ahead = 0;
+  // Takes the job's place, or changes what it is. A place that launches, or has,
+  // names its runner.
+  const takePlace = (m, state, runner) => lineCall(m, 'putItem', { Item: {
+    ...placeKey(m), job: { S: String(m.job_id) }, vcpus: { N: String(shapeOf(m).vcpus) },
+    until: { N: String(Math.floor(now() / 1000) + PLACE_SECONDS[state]) }, ...(runner && { runner: { S: runner } }),
+  } });
+  const leaveLine = (m) => lineCall(m, 'deleteItem', { Key: placeKey(m) });
+
+  // The vCPUs that the line keeps from a job: those of the jobs before it, and of
+  // every launch whose machine isn't listed yet, wherever its place is. A job with
+  // two messages counts once.
+  async function vcpusAhead(m, machines) {
+    const { capacity, place } = placeKey(m);
+    const listed = new Set(machines.map((x) => x.name));
+    const ahead = new Map();
     let ExclusiveStartKey;
     do {
-      const r = await dynamodb.query({
-        TableName: env.WAITING_TABLE, ConsistentRead: true, ExclusiveStartKey,
+      const r = await lineCall(m, 'query', {
         // Named with a #, since DynamoDB reserves the word capacity.
-        KeyConditionExpression: '#capacity = :capacity AND place < :place',
-        ExpressionAttributeNames: { '#capacity': 'capacity' },
-        ExpressionAttributeValues: { ':capacity': capacity, ':place': place },
+        KeyConditionExpression: '#capacity = :capacity', ExpressionAttributeNames: { '#capacity': 'capacity' },
+        ExpressionAttributeValues: { ':capacity': capacity }, ConsistentRead: true, ExclusiveStartKey,
       });
-      for (const i of r.Items || []) if (Number(i.until.N) > seconds && !counted.has(i.job.S)) ahead += Number(i.vcpus.N);
+      for (const i of r.Items || []) {
+        const counts = i.runner ? !listed.has(i.runner.S) : i.place.S < place.S;
+        if (counts && Number(i.until.N) > now() / 1000 && i.job.S !== String(m.job_id)) ahead.set(i.job.S, Number(i.vcpus.N));
+      }
       ExclusiveStartKey = r.LastEvaluatedKey;
     } while (ExclusiveStartKey);
-    return ahead;
-  });
-
-  // The job waits no more: the vCPUs held for it go to the next in line.
-  const leaveLine = (m) => inLine(m, () => dynamodb.deleteItem({ TableName: env.WAITING_TABLE, Key: placeOf(m) }));
+    return [...ahead.values()].reduce((n, v) => n + v, 0);
+  }
 
   // Whether a machine's runner is busy on GitHub. A machine with no runner-id
   // tag, or whose runner GitHub no longer has, is taken as not busy.
@@ -328,15 +334,15 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
     return Boolean(r && r.busy);
   }
 
+  // One check of a job. It returns true if the job's place in line stays: it
+  // waits for the budget, or has just launched.
   async function handle(received, remaining) {
     // GitHub sends queued before it can read the job (#60). A job never read
     // yet that reads 404 is tried again on a new message, as a deferral is, so
     // waiting never counts towards the dead-letter queue; past the bound it is
     // dropped. One read before (it has had a launch, or was re-sent marked
     // read) and now 404 is gone (a deleted run), and is dropped at once.
-    const { unreadable_since: since, read: wasRead, ...rest } = received;
-    // Every message of the job carries when the launcher first had it.
-    const m = { ...rest, first_seen: Number.isFinite(rest.first_seen) ? rest.first_seen : now() };
+    const { unreadable_since: since, read: wasRead, ...m } = received;
     const job = { repo: m.repo, job_id: m.job_id };
     const launches = Number.isInteger(m.launches) && m.launches > 0 ? m.launches : 0;
     // A message re-sent with no launch yet carries that its job was read.
@@ -369,7 +375,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       }
       return log(JSON.stringify({ ...job, dropped: 'job not found', never_readable_s: Math.round((now() - from) / 1000) }));
     }
-    if (!queued(first)) return leaveLine(m);
+    if (!queued(first)) return;
     const queuedFor = now() - m.first_seen;
     if (queuedFor >= QUEUED_BOUND_MS) return log(JSON.stringify({ ...job, dropped: 'queued too long', queued_h: Math.round(queuedFor / 3600e3) }));
 
@@ -390,7 +396,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       swapped.push(x.id);
     }
     // Every runner of the job is busy: one may have just taken the job itself.
-    if (swapped.length && !queued(await read())) return leaveLine(m);
+    if (swapped.length && !queued(await read())) return;
 
     // Launched before and not served now: wait out the gap before a relaunch.
     // A newly swapped job doesn't wait: its runner took another job, and it
@@ -404,25 +410,31 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       return log(JSON.stringify({ ...job, waiting: `relaunch ${launches + 1} from ${new Date(m.launched_at + relaunchGapMs(launches)).toISOString()}` }));
     }
 
-    // A job launches only when the budget has room for it and for every job that
-    // has waited longer, or small jobs would take each vCPU that comes free and a
+    // A job launches only when the budget has room for it and for every job
+    // before it in line, or small jobs would take each vCPU that comes free and a
     // large one would never launch. Otherwise it goes back on the queue as a new
-    // message, so retries don't pile up towards the dead-letter queue. The budget
-    // is soft: a machine launched since the listing above is not counted. A job
-    // larger than the whole budget can't launch, and takes no place.
+    // message, so retries don't pile up towards the dead-letter queue.
     const budget = Number(budgets[type]);
     const held = machines.filter((x) => x.capacity === type).reduce((n, x) => n + x.vcpus, 0);
     const { vcpus } = shapeOf(m);
-    const ahead = (vcpus <= budget && await vcpusAhead(m, machines)) || 0;
+    // A job larger than the whole budget never launches (#83): it takes no place,
+    // or it would close the capacity.
+    const fits = vcpus <= budget;
+    // The place comes before the look at the line, so that of two jobs checked at
+    // the same moment the later one counts the earlier.
+    if (fits) await takePlace(m, 'waiting');
+    const ahead = fits ? await vcpusAhead(m, machines) : 0;
     if (held + ahead + vcpus > budget) {
       await sqs.sendMessage({ QueueUrl: env.QUEUE_URL, MessageBody: JSON.stringify(onward), DelaySeconds: 60 });
-      return log(JSON.stringify({ ...job, deferred: `${held}+${vcpus} of ${budget} ${type} vCPUs`, ...(ahead && { ahead }), ...(swapped.length && { swapped }) }));
+      log(JSON.stringify({ ...job, deferred: `${held}+${vcpus} of ${budget} ${type} vCPUs`, ...(ahead && { ahead_vcpus: ahead }), ...(swapped.length && { swapped }) }));
+      return fits;
     }
 
     // The sweeper reads the UTC mint stamp in the name as the registration's
     // grace period, and matches the runner to its instance by these tags.
     const stamp = new Date(now()).toISOString().replace(/\D/g, '').slice(0, 14);
     const name = `${env.STACK_NAME}-${stamp}-${m.job_id}`;
+    await takePlace(m, 'launching', name);
     const r = await gh('POST', `/orgs/${org}/actions/runners/generate-jitconfig`, token, {
       name, runner_group_id: await runnerGroup(token), labels: m.labels, work_folder: '_work',
     });
@@ -431,9 +443,9 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       // On EC2 a job's services run in Docker, so the service label changes nothing.
       const launch = !PROVIDER[m.label] ? launchInstance : m.services === true ? launchServiceTask : launchTask;
       const machine = await launch(m, name, r.runner.id, r.encoded_jit_config, { readJob: read, remaining });
-      await leaveLine(m);
       // GitHub never queues an accepted job again, so there is nothing to check.
       if (!machine) return;
+      await takePlace(m, 'launched', name);
       log(JSON.stringify({ ...job, launched: machine, runner: name, label: m.label, ...shapeOf(m), ...(swapped.length && { swapped }) }));
     } catch (e) {
       // Unregister now rather than leave it to the sweeper; the retry mints anew.
@@ -443,15 +455,17 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       if (!e.unassigned) throw e;
       // A service job GitHub held back (a concurrency group) is tried again at
       // the next check. It had no machine, so no launch is counted, and none of
-      // the message's retries is spent.
-      await leaveLine(m);
+      // the message's retries is spent. It goes to the end of the line: a few such
+      // jobs, each back at the front in turn, would hold up the rest for good.
       log(JSON.stringify({ ...job, unassigned: e.message }));
-      return sqs.sendMessage(checkLater(onward));
+      await sqs.sendMessage(checkLater({ ...onward, line_from: now() }));
+      return;
     }
     // After the launch, so a failed send here never removes a live runner: the
     // retry then finds it served and sends the check.
     const remembered = [...new Set([...known, ...swapped])];
     await sqs.sendMessage(checkLater({ ...m, launches: launches + 1, launched_at: now(), ...(remembered.length && { swapped: remembered }) }));
+    return true;
   }
 
   return async (event, context) => {
@@ -460,8 +474,12 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       let m;
       try { m = JSON.parse(rec.body); } catch { m = null; }
       if (!valid(m, org)) { log(JSON.stringify({ dropped: 'malformed message', messageId: rec.messageId })); continue; }
+      // Every message of the job carries when the launcher first had it. SQS
+      // delivers a failed message again as it was, but with the time it was sent.
+      if (!Number.isFinite(m.first_seen)) m.first_seen = Number(rec.attributes && rec.attributes.SentTimestamp) || now();
+      let stays;
       try {
-        await handle(m, () => context.getRemainingTimeInMillis());
+        stays = await handle(m, () => context.getRemainingTimeInMillis());
       } catch (e) {
         log(JSON.stringify({ repo: m.repo, job_id: m.job_id, error: String(e.message || e) }));
         try {
@@ -471,6 +489,9 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
         }
         batchItemFailures.push({ itemIdentifier: rec.messageId });
       }
+      // Any other end, a failure included, frees the job's vCPUs for the others. A
+      // failed job's retry takes the same place again.
+      if (stays !== true) await leaveLine(m);
     }
     return { batchItemFailures };
   };
@@ -542,9 +563,9 @@ module.exports.handler = async (event, context) => {
       },
       ecs,
       dynamodb: {
-        putItem: (i) => ddbc.send(new DDB.PutItemCommand(i), within(3e3)),
-        query: (i) => ddbc.send(new DDB.QueryCommand(i), within(3e3)),
-        deleteItem: (i) => ddbc.send(new DDB.DeleteItemCommand(i), within(3e3)),
+        putItem: (i) => ddbc.send(new DDB.PutItemCommand(i), within(LINE_CALL_MS)),
+        query: (i) => ddbc.send(new DDB.QueryCommand(i), within(LINE_CALL_MS)),
+        deleteItem: (i) => ddbc.send(new DDB.DeleteItemCommand(i), within(LINE_CALL_MS)),
       },
       sqs: {
         sendMessage: (i) => sqsc.send(new SQS.SendMessageCommand(i)),

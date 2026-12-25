@@ -1,5 +1,5 @@
 'use strict';
-// The launcher's line for a full budget against real DynamoDB shapes, from
+// The launcher's waiting line against real DynamoDB shapes, from
 // aws/aws-emulator (./aws-emulator.js): the emulator validates each request as
 // DynamoDB does (key schema, attribute types, expressions and reserved words).
 // The launcher survives a failing table, so a request DynamoDB refuses shows
@@ -33,7 +33,7 @@ after(() => { if (aws) aws.stop(); });
 test('the line works on a real table: a large job launches before the small ones that came later', { skip }, async () => {
   const logs = [];
   const launched = [];
-  const held = [20];
+  const machines = [{ vcpus: 20, name: 'ci-runner-old' }];
   let t = Date.parse('2026-11-12T12:00:00Z');
   const last = new Map();
   const tag = (Key, Value) => ({ Key: `ci-runner:${Key}`, Value: String(Value) });
@@ -48,9 +48,9 @@ test('the line works on a real table: a large job launches before the small ones
       return { ok: true, status: init.method === 'POST' ? 201 : 200, json: async () => json };
     },
     ec2: {
-      describeInstances: async () => ({ Reservations: [{ Instances: held.map((v, i) => ({ InstanceId: `i-${i}`, State: { Name: 'running' }, Tags: [tag('capacity', 'ci-spot'), tag('vcpus', v)] })) }] }),
+      describeInstances: async () => ({ Reservations: [{ Instances: machines.map((x, i) => ({ InstanceId: `i-${i}`, State: { Name: 'running' }, Tags: [tag('capacity', 'ci-spot'), tag('vcpus', x.vcpus), tag('runner', x.name)] })) }] }),
       createLaunchTemplateVersion: async () => ({ LaunchTemplateVersion: { VersionNumber: 9 } }),
-      createFleet: async (i) => { launched.push(Number(i.TagSpecifications[0].Tags.find((x) => x.Key === 'ci-runner:job-id').Value)); return { Instances: [{ InstanceIds: ['i-new'] }] }; },
+      createFleet: async (i) => { launched.push(Object.fromEntries(i.TagSpecifications[0].Tags.map((x) => [x.Key.slice('ci-runner:'.length), x.Value]))); return { Instances: [{ InstanceIds: ['i-new'] }] }; },
       deleteLaunchTemplateVersions: async () => ({}),
     },
     dynamodb: { putItem: (i) => aws.dynamodb('PutItem', i), query: (i) => aws.dynamodb('Query', i), deleteItem: (i) => aws.dynamodb('DeleteItem', i) },
@@ -66,19 +66,20 @@ test('the line works on a real table: a large job launches before the small ones
     const m = last.get(job_id) || { repo: 'zeroae/app', job_id, run_id: 1, head_sha: 'a', job_name: 'j', label: 'ci-spot', vcpus, arch: 'x64', labels: ['self-hosted'], installation_id: 181 };
     assert.deepEqual(await handler({ Records: [{ messageId: 'm', body: JSON.stringify(m) }] }), { batchItemFailures: [] });
   };
-  await check(601, 8, 0);
+  // The large job comes first, but has the higher id: the ids say nothing of the order.
+  await check(609, 8, 0);
   await check(602, 2, 5);
   await check(603, 2, 5);
-  assert.deepEqual(logs.filter((l) => l.no_line), [], 'DynamoDB took every request');
   assert.deepEqual(launched, [], '20 of 24 held, and the first in line needs 8');
-  assert.deepEqual(logs.map((l) => l.ahead), [undefined, 8, 10]);
-  held[0] = 14; // 14+8 = 22: room for the large job and one small one
-  await check(601, 8, 50);
-  held.push(8);
+  assert.deepEqual(logs.map((l) => l.ahead_vcpus), [undefined, 8, 10]);
+  machines[0].vcpus = 14; // 14+8 = 22: room for the large job and one small one
+  await check(609, 8, 50);
   await check(602, 2, 5);
-  held.push(2);
   await check(603, 2, 5);
-  assert.deepEqual(launched, [601, 602]);
-  assert.equal(logs.at(-1).deferred, '24+2 of 24 spot vCPUs');
+  assert.deepEqual(launched.map((x) => x['job-id']), ['609', '602']);
+  assert.deepEqual([logs.at(-1).deferred, logs.at(-1).ahead_vcpus], ['14+2 of 24 spot vCPUs', 10], 'both count before EC2 lists them');
+  machines.push(...launched.map((x) => ({ vcpus: Number(x.vcpus), name: x.runner })));
+  await check(603, 2, 5);
+  assert.deepEqual([logs.at(-1).deferred, logs.at(-1).ahead_vcpus], ['24+2 of 24 spot vCPUs', undefined], 'and once after');
   assert.deepEqual(logs.filter((l) => l.no_line), [], 'DynamoDB took every request');
 });

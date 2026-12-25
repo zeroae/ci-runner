@@ -2,6 +2,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const { createHandler } = require('../functions/launcher.js');
 const { fakeTable } = require('./waiting-table.js');
 
@@ -68,8 +70,8 @@ function fakeGitHub({ jobStatus = 'queued', jobHttp = 200, jit = { status: 201 }
 }
 
 // `running` lists the stack's instances: { lifecycle: 'spot' | undefined, state,
-// and the tags capacity, vcpus, arch, job and runner (the runner id), each
-// left off when undefined }.
+// and the tags capacity, vcpus, arch, job, runner (the runner id) and name (the
+// runner's), each left off when undefined }.
 function fakeEc2({ fleet = { Instances: [{ InstanceIds: ['i-0123'] }], Errors: [] }, running = [] } = {}) {
   const calls = [];
   return {
@@ -78,7 +80,7 @@ function fakeEc2({ fleet = { Instances: [{ InstanceIds: ['i-0123'] }], Errors: [
     describeInstances: async (input) => {
       calls.push(['describe', input]);
       const all = running.map((r, i) => ({ InstanceId: `i-r${i}`, State: { Name: r.state || 'running' }, ...(r.lifecycle ? { InstanceLifecycle: r.lifecycle } : {}),
-        Tags: [['ci-runner:stack', 'ci-runner'], ['ci-runner:capacity', r.capacity], ['ci-runner:vcpus', r.vcpus], ['ci-runner:arch', r.arch], ['ci-runner:job-id', r.job], ['ci-runner:runner-id', r.runner]]
+        Tags: [['ci-runner:stack', 'ci-runner'], ['ci-runner:capacity', r.capacity], ['ci-runner:vcpus', r.vcpus], ['ci-runner:arch', r.arch], ['ci-runner:job-id', r.job], ['ci-runner:runner-id', r.runner], ['ci-runner:runner', r.name]]
           .filter(([, v]) => v !== undefined).map(([Key, Value]) => ({ Key, Value: String(Value) })) }));
       // Two pages, to check NextToken is followed.
       if (!input.NextToken) return { Reservations: [{ Instances: all.slice(0, 1) }], NextToken: all.length > 1 ? 'p2' : undefined };
@@ -131,7 +133,7 @@ function setup({ gh = fakeGitHub(), ec2 = fakeEc2(), ecs = fakeEcs(), dynamodb =
     secret: { get: async () => ({ app_id: 42, private_key: PEM, webhook_secret: 'w' }) },
     fetch: gh.fetch, ec2, ecs, dynamodb, sqs, launchServiceJob, now, env, log: (l) => logs.push(l),
   });
-  return { handler, gh, ec2, ecs, dynamodb, sqs: sent, logs };
+  return { handler, gh, ec2, ecs, sqs: sent, logs };
 }
 
 const sqsEvent = (...msgs) => ({ Records: msgs.map((m, i) => ({ messageId: `m${i}`, body: JSON.stringify(m) })) });
@@ -446,59 +448,95 @@ test('the budgets come from the environment', async () => {
   assert.ok(launched(s.ec2));
 });
 
-// --- turns at a full budget: the jobs that wait launch in the order they came
+// --- the waiting line: jobs launch in the order they came -----------------
 const lastLog = (s) => JSON.parse(s.logs.at(-1));
-const launches = (s) => s.ec2.calls.filter(([op]) => op === 'createFleet').map(([, i]) => Number(tags(i)['ci-runner:job-id']));
-// One check of a job at a time: `at` seconds after T0, on its last re-sent message.
+const fleetTags = (s) => s.ec2.calls.filter(([op]) => op === 'createFleet').map(([, i]) => tags(i));
+const launches = (s) => fleetTags(s).map((t) => Number(t['ci-runner:job-id']));
+// The machine of the last launch, as EC2 lists it.
+const newest = (s) => { const t = fleetTags(s).at(-1); return { ...spot(Number(t['ci-runner:vcpus'])), job: t['ci-runner:job-id'], runner: 99, name: t['ci-runner:runner'] }; };
+// One check of a job at a time, `at` seconds after T0, on its message as SQS has
+// it: the last one sent, or after a failure the same one, with the time it was sent.
 function line(opts = {}) {
   let t = T0;
   const s = setup({ ...opts, now: () => t });
-  const last = new Map();
+  const queue = new Map();
   const check = async (msg, at) => {
     t = T0 + at * 1000;
-    const sent = s.sqs.length;
-    const r = await s.handler(sqsEvent(last.get(msg.job_id) || msg));
-    if (s.sqs.length > sent) last.set(msg.job_id, JSON.parse(s.sqs.at(-1).MessageBody));
+    if (!queue.has(msg)) queue.set(msg, { body: JSON.stringify(msg), sent: t });
+    const { body, sent } = queue.get(msg);
+    const before = s.sqs.length;
+    const r = await s.handler({ Records: [{ messageId: 'm', body, attributes: { SentTimestamp: String(sent) } }] });
+    if (s.sqs.length > before) queue.set(msg, { body: s.sqs.at(-1).MessageBody, sent: t });
     return r;
   };
   return { ...s, check };
 }
-const BIG = { ...MSG, job_id: 601, vcpus: 8 };
+// The large job comes first, but has the higher id: the ids say nothing of the order.
+const BIG = { ...MSG, job_id: 609, vcpus: 8 };
 const SMALL = { ...MSG, job_id: 602, vcpus: 2 };
+const NO_CAPACITY = { Instances: [], Errors: [{ ErrorCode: 'InsufficientInstanceCapacity', ErrorMessage: 'none' }] };
+const LAUNCHED = { Instances: [{ InstanceIds: ['i-0123'] }], Errors: [] };
 
-test('a small job leaves the vCPUs that come free to a larger job that has waited longer', async () => {
+test('a small job leaves the vCPUs that come free to a larger job that came before it', async () => {
   const running = [spot(16), spot(4)];
   const s = line({ ec2: fakeEc2({ running }) });
   await s.check(BIG, 0);
   assert.equal(lastLog(s).deferred, '20+8 of 24 spot vCPUs');
   // 20+2 fits, but not beside the 8 that came first.
   await s.check(SMALL, 5);
-  assert.deepEqual(lastLog(s), { repo: 'zeroae/app', job_id: 602, deferred: '20+2 of 24 spot vCPUs', ahead: 8 });
+  assert.deepEqual(lastLog(s), { repo: 'zeroae/app', job_id: 602, deferred: '20+2 of 24 spot vCPUs', ahead_vcpus: 8 });
   assert.deepEqual(launches(s), []);
   // 4 vCPUs come free: the large job takes them.
   running.pop();
+  await s.check(SMALL, 59);
   await s.check(BIG, 60);
-  assert.deepEqual(launches(s), [601]);
+  assert.deepEqual(launches(s), [609]);
 });
 
-test('a job that has launched, or left the queue, gives its place up at once', async () => {
-  // The large job launches: 16+8 = 24 of 24. Once 2 vCPUs are free, the small one follows.
-  const running = [spot(16), spot(4)];
-  let s = line({ ec2: fakeEc2({ running }) });
+test('a launched job counts once: by its place until its machine is listed, then by the machine', async () => {
+  const running = [spot(14)];
+  const s = line({ ec2: fakeEc2({ running }) });
   await s.check(BIG, 0);
-  running.pop();
-  await s.check(BIG, 60);
-  running.push(spot(4));
-  await s.check(SMALL, 61);
-  assert.deepEqual(launches(s), [601, 602], '20+2 of 24, and nobody before it');
+  // 14+8+2 = 24 fits; the next 2 don't, though EC2 lists only 14.
+  await s.check(SMALL, 1);
+  await s.check({ ...SMALL, job_id: 603 }, 2);
+  assert.deepEqual(launches(s), [609, 602]);
+  assert.deepEqual([lastLog(s).deferred, lastLog(s).ahead_vcpus], ['14+2 of 24 spot vCPUs', 10]);
+  running.push({ ...newest(s) });
+  await s.check({ ...SMALL, job_id: 604 }, 3);
+  assert.deepEqual([lastLog(s).deferred, lastLog(s).ahead_vcpus], ['16+2 of 24 spot vCPUs', 10], 'the small job is held now, and 603 is ahead');
+});
 
-  // The large job is cancelled while it waits.
-  s = line({ ec2: fakeEc2({ running: [spot(16), spot(4)] }) });
+test('a launched job whose machine is never listed frees its vCPUs after 30 s', async () => {
+  const s = line({ ec2: fakeEc2({ running: [spot(16)] }) });
   await s.check(BIG, 0);
-  s.gh.job.status = 'completed';
-  await s.check(BIG, 60);
-  s.gh.job.status = 'queued';
-  await s.check(SMALL, 61);
+  await s.check(SMALL, 29);
+  assert.equal(lastLog(s).ahead_vcpus, 8);
+  await s.check(SMALL, 31);
+  assert.deepEqual(launches(s), [609, 602]);
+});
+
+test('a job dropped while it waits gives its place up at once', async () => {
+  const ends = {
+    'cancelled on GitHub': async (s) => { s.gh.job.status = 'completed'; await s.check(BIG, 60); s.gh.job.status = 'queued'; },
+    'gone from GitHub': async (s) => { s.gh.job.http = 404; await s.check(BIG, 60); s.gh.job.http = 200; },
+  };
+  for (const [name, end] of Object.entries(ends)) {
+    const s = line({ ec2: fakeEc2({ running: [spot(16), spot(4)] }) });
+    await s.check(BIG, 0);
+    await end(s);
+    assert.ok(lastLog(s).dropped, name);
+    await s.check(SMALL, 61);
+    assert.deepEqual(launches(s), [602], name);
+  }
+  // Queued on GitHub for longer than the launcher retries it.
+  const s = line({ ec2: fakeEc2({ running: [spot(16), spot(4)] }) });
+  const bound = 25 * 3600;
+  await s.check(BIG, 0);
+  await s.check(BIG, bound - 60);
+  await s.check(BIG, bound);
+  assert.equal(lastLog(s).dropped, 'queued too long');
+  await s.check(SMALL, bound + 1);
   assert.deepEqual(launches(s), [602]);
 });
 
@@ -506,7 +544,7 @@ test('a waiting job that is never checked again loses its place after 4 minutes'
   const s = line({ ec2: fakeEc2({ running: [spot(16), spot(4)] }) });
   await s.check(BIG, 0);
   await s.check(SMALL, 239);
-  assert.equal(lastLog(s).ahead, 8);
+  assert.equal(lastLog(s).ahead_vcpus, 8);
   await s.check(SMALL, 241);
   assert.deepEqual(launches(s), [602]);
 });
@@ -514,29 +552,23 @@ test('a waiting job that is never checked again loses its place after 4 minutes'
 test('a job larger than the whole budget holds nobody up', async () => {
   // It can never launch (#83), so a place for it would close the capacity.
   const s = line({ ec2: fakeEc2({ running: [od(2)] }) });
-  await s.check({ ...OD_MSG, job_id: 601, vcpus: 16 }, 0);
+  await s.check({ ...OD_MSG, job_id: 609, vcpus: 16 }, 0);
   assert.equal(lastLog(s).deferred, '2+16 of 8 on-demand vCPUs');
   await s.check({ ...OD_MSG, job_id: 602 }, 5);
   assert.deepEqual(launches(s), [602]);
 });
 
-test('a job whose place outlives its launch is counted once, by its machine', async () => {
-  // Another delivery of the large job launched it: 16+8 = 24, so 8 of 32 are free.
-  const running = [spot(16), spot(16)];
-  const s = line({ ec2: fakeEc2({ running }), env: { ...ENV, SPOT_VCPU_CAP: '32' } });
-  await s.check(BIG, 0);
-  running[1] = { ...spot(8), job: 601 };
-  await s.check({ ...SMALL, vcpus: 8 }, 5);
-  assert.deepEqual(launches(s), [602]);
-});
-
-test('two deliveries of one job do not hold each other up', async () => {
+test('two deliveries of one job take the room of one, and do not hold each other up', async () => {
   const running = [spot(16), spot(4)];
   const s = line({ ec2: fakeEc2({ running }) });
-  await s.handler(sqsEvent({ ...BIG, first_seen: T0 - 1000 }));
+  const again = { ...BIG };
+  await s.check(BIG, 0);
+  await s.check(again, 1);
+  await s.check(SMALL, 5);
+  assert.equal(lastLog(s).ahead_vcpus, 8);
   running.pop();
-  await s.handler(sqsEvent({ ...BIG, first_seen: T0 }));
-  assert.deepEqual(launches(s), [601]);
+  await s.check(again, 61);
+  assert.deepEqual(launches(s), [609]);
 });
 
 test('each capacity has its own line', async () => {
@@ -550,10 +582,13 @@ test('each capacity has its own line', async () => {
 
 test('without the waiting table, jobs launch as the budget alone allows, and the log says so', async () => {
   const down = async () => { throw new Error('table is throttled'); };
-  const s = line({ ec2: fakeEc2({ running: [spot(16)] }), dynamodb: { putItem: down, query: down, deleteItem: down } });
-  assert.deepEqual(await s.check(SMALL, 0), { batchItemFailures: [] });
-  assert.deepEqual(launches(s), [602]);
-  assert.ok(s.logs.some((l) => JSON.parse(l).no_line === 'table is throttled'));
+  for (const op of ['putItem', 'query', 'deleteItem']) {
+    const s = line({ ec2: fakeEc2({ running: [spot(16)] }), dynamodb: { ...fakeTable(), [op]: down } });
+    assert.deepEqual(await s.check(SMALL, 0), { batchItemFailures: [] });
+    assert.deepEqual(launches(s), [602]);
+    await s.check(SMALL, 600); // its machine is gone, and a relaunch is not due yet
+    assert.ok(s.logs.some((l) => JSON.parse(l).no_line === `${op}: table is throttled`), op);
+  }
 });
 
 test('jobs that arrive at the same moment keep to the budget together', async () => {
@@ -563,32 +598,86 @@ test('jobs that arrive at the same moment keep to the budget together', async ()
   assert.deepEqual(launches(s).sort(), [601, 602]);
 });
 
-test('a service job that GitHub holds back gives its place up until it is tried again', async () => {
-  const s = line({ launchServiceJob: async () => ({ failure: 'GitHub gave the job to no runner', unassigned: true }) });
-  await s.check({ ...FG_MSG, job_id: 601, vcpus: 16, services: true }, 0);
-  assert.equal(lastLog(s).unassigned, 'GitHub gave the job to no runner');
-  await s.check({ ...FG_MSG, job_id: 602, vcpus: 16 }, 5);
+// A service job's launch takes minutes, and its task is listed only at its end.
+// `finish` ends the launch under way.
+function slowLaunch(outcome = { handoff: 'taken over', task: 'arn:task' }) {
+  let finish;
+  const launchServiceJob = () => new Promise((resolve) => { finish = () => resolve(outcome); });
+  return { launchServiceJob, finish: () => finish(), started: async () => { while (!finish) await new Promise(setImmediate); } };
+}
+
+test('a launch under way counts towards the budget, whichever job came first (#81)', async () => {
+  for (const [name, waits] of [['the later job', { ...FGOD_MSG, job_id: 602, vcpus: 8 }], ['the earlier job', { ...FGOD_MSG, job_id: 602, vcpus: 8, first_seen: T0 - 1000 }]]) {
+    const slow = slowLaunch();
+    const s = line(slow);
+    const first = s.check({ ...FGOD_MSG, job_id: 609, vcpus: 8, services: true }, 0);
+    await slow.started();
+    await s.check(waits, 5);
+    assert.deepEqual(lastLog(s), { repo: 'zeroae/app', job_id: 602, deferred: '0+8 of 8 fargate vCPUs', ahead_vcpus: 8 }, name);
+    slow.finish();
+    await first;
+  }
+});
+
+test("a launch counts for as long as the launcher can run, and no longer if it was cut off", async () => {
+  const template = fs.readFileSync(path.join(__dirname, '..', 'template.yaml'), 'utf8');
+  const timeout = Number(template.split(/^ {2}LauncherFunction:$/m)[1].match(/^ {6}Timeout: (\d+)$/m)[1]);
+  const slow = slowLaunch();
+  const s = line(slow);
+  s.check({ ...FGOD_MSG, job_id: 609, vcpus: 8, services: true }, 0); // never ends
+  await slow.started();
+  const next = { ...FGOD_MSG, job_id: 602, vcpus: 8 };
+  await s.check(next, timeout);
+  assert.equal(lastLog(s).ahead_vcpus, 8);
+  await s.check(next, timeout + 60);
   assert.equal(s.ecs.calls.filter(([op]) => op === 'runTask').length, 1);
 });
 
-test('a service job whose launch is still under way counts towards the budget (#81)', async () => {
-  // Its task appears minutes after the check; a second one, 5 s on, waits for it.
-  let accepted;
-  const done = { handoff: 'taken over', task: 'arn:task' };
-  const s = line({ launchServiceJob: () => (accepted ? done : new Promise((resolve) => { accepted = () => resolve(done); })) });
-  const first = s.check({ ...FGOD_MSG, job_id: 601, vcpus: 8, services: true }, 0);
-  while (!accepted) await new Promise(setImmediate);
-  await s.check({ ...FGOD_MSG, job_id: 602, vcpus: 8, services: true }, 5);
-  assert.deepEqual(lastLog(s), { repo: 'zeroae/app', job_id: 602, deferred: '0+8 of 8 fargate vCPUs', ahead: 8 });
-  accepted();
-  await first;
+test('a service job that GitHub holds back frees its vCPUs, and goes to the end of the line', async () => {
+  const launchServiceJob = async () => ({ failure: 'GitHub gave the job to no runner', unassigned: true });
+  const s = line({ launchServiceJob, ecs: fakeEcs({ tasks: [{ capacity: 'ci-fargate-spot', vcpus: 12 }] }) });
+  const held = { ...FG_MSG, job_id: 609, vcpus: 8, services: true, first_seen: T0 - 100e3 };
+  const other = { ...FG_MSG, job_id: 603, vcpus: 16, first_seen: T0 - 50e3 };
+  await s.check(held, 0);
+  assert.equal(lastLog(s).unassigned, 'GitHub gave the job to no runner');
+  await s.check(other, 5);
+  assert.deepEqual([lastLog(s).deferred, lastLog(s).ahead_vcpus], ['12+16 of 24 fargate-spot vCPUs', undefined]);
+  // It came before the other job, but was held back after: now it waits for it.
+  await s.check(other, 595);
+  await s.check(held, 600);
+  assert.deepEqual([lastLog(s).deferred, lastLog(s).ahead_vcpus], ['12+8 of 24 fargate-spot vCPUs', 16]);
 });
 
-test('a job whose launch fails keeps its place for the retry', async () => {
-  const s = line({ ec2: fakeEc2({ running: [spot(16)], fleet: { Instances: [], Errors: [{ ErrorCode: 'InsufficientInstanceCapacity', ErrorMessage: 'none' }] } }) });
+test('a failed launch frees its vCPUs, and its retry has the same place in line', async () => {
+  const fleet = { ...NO_CAPACITY };
+  const s = line({ ec2: fakeEc2({ running: [spot(16)], fleet }) });
   assert.equal((await s.check(BIG, 0)).batchItemFailures.length, 1);
+  Object.assign(fleet, LAUNCHED);
   await s.check(SMALL, 5);
-  assert.equal(lastLog(s).ahead, 8);
+  assert.deepEqual(launches(s), [609, 602], 'nothing is kept for a job between its retries');
+  // A job that came after the first one waits; the retry goes before it.
+  await s.check({ ...BIG, job_id: 603, vcpus: 16 }, 10);
+  await s.check(BIG, 120);
+  assert.equal(launches(s).at(-1), 609);
+});
+
+test('a swapped job waits in line while its first machine still runs', async () => {
+  const running = [spot(16), { ...spot(8), job: 609, runner: 50, name: 'ci-runner-old-609' }];
+  let took = 'queued'; // the job, as GitHub has it once the runner is read
+  const gh = fakeGitHub({ runners: { 50: () => { gh.job.status = took; return { busy: true }; } } });
+  const s = line({ gh, ec2: fakeEc2({ running }) });
+  await s.check(BIG, 0);
+  assert.deepEqual(lastLog(s).swapped, ['i-r1']);
+  running[0] = spot(12);
+  await s.check(SMALL, 5);
+  assert.deepEqual([lastLog(s).deferred, lastLog(s).ahead_vcpus], ['20+2 of 24 spot vCPUs', 8]);
+  // Its busy runner has just taken the job itself: the place goes.
+  took = 'in_progress';
+  await s.check(BIG, 60);
+  assert.equal(lastLog(s).dropped, 'in_progress');
+  gh.job.status = 'queued';
+  await s.check(SMALL, 65);
+  assert.deepEqual(launches(s), [602]);
 });
 
 test('a job no longer queued is dropped before the budget is checked', async () => {
