@@ -6,11 +6,11 @@ AWS      = aws --profile $(PROFILE) --region $(REGION)
 # The deploy bucket, made outside the stack (docs/runbook.md). Looked up only when used.
 BUCKET  ?= $(STACK)-deploy-$(shell $(AWS) sts get-caller-identity --query Account --output text)
 
-.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-live runner-versions
+.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-candidate runner-candidate-clear runner-prove runner-live runner-versions
 .DEFAULT_GOAL := help
 
 help: ## List the targets
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-15s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-22s %s\n", $$1, $$2}'
 	@echo "  Layout and conventions: docs/stack.md; procedures: docs/runbook.md; traps: docs/traps.md"
 
 test: ## Run the unit tests (node --test, no npm deps)
@@ -62,11 +62,20 @@ runner-test: ## Run the patched runner's tests, and GitHub's own suite with ours
 runner-build: ## Build the patched runner into build/patched-runner/<version> (needs Docker)
 	patched-runner/build.sh
 
-runner-publish: runner-test ## Build and publish the patched runner, and make it live, without a stack deploy
+runner-publish: runner-test ## Build and publish the patched runner. Nobody uses it until it is the candidate or live
 	$(RUNNER) publish
 
-runner-live: ## Make a published patched runner live again, e.g. VERSION=2.339.1-0123456789ab
+runner-candidate: ## Have the canary repo's service jobs try a published patched runner, e.g. VERSION=2.339.1-0123456789ab
+	$(RUNNER) candidate $(VERSION)
+
+runner-candidate-clear: ## Have the canary repo's service jobs use the live patched runner again
+	$(RUNNER) clear-candidate
+
+runner-prove: ## Start the workflow that proves the candidate, VERSION, with the canary repo's service job
+	gh workflow run patched-runner.yml --ref main -f version=$(VERSION)
+
+runner-live: ## Make a published patched runner live, a newer or an earlier one, e.g. VERSION=2.339.1-0123456789ab
 	$(RUNNER) live $(VERSION)
 
-runner-versions: ## List the published patched runners, and which is live
+runner-versions: ## List the published patched runners, and which is live and which the candidate
 	@$(RUNNER) list

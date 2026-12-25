@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Publishes the patched runner, and says which published version is live. No
-# command here deploys the stack.
+# Publishes the patched runner, and says which published version is live and
+# which is the candidate. No command here deploys the stack.
 #
 #   publish.sh publish [<folder>]  build the version, or take the folder build.sh made,
-#                                  then upload it and make it live
-#   publish.sh live <version>      make a published version live again (a rollback)
+#                                  then upload it. Nobody uses it yet
+#   publish.sh candidate <version> have the canary repo's service jobs try a published version
+#   publish.sh clear-candidate     have them use the live version again
+#   publish.sh live <version>      make a published version live, a newer or an earlier one
 #   publish.sh list                the published versions, newest last
 #
 # In the stack's RunnerBucketName bucket:
 #   versions/<version>/launcher.tar.gz   what the launcher needs
 #   versions/<version>/task.tar.gz       what the job's task needs
 #   live                                 the live version's name, and a newline
+#   candidate                            the same for the version under test, if there is one
 # launcher.tar.gz goes up last, so a version that has it is whole.
 #
 # Overrides: STACK PROFILE REGION RUNNER_BUCKET (BUCKET is the Makefile's deploy bucket)
@@ -51,14 +54,15 @@ upload() {
   echo "uploaded versions/$1/$2"
 }
 
-live() {
-  check_name "$1"
-  published "$1" | grep -qx launcher.tar.gz || { echo "$1 is not published; publish.sh list shows what is" >&2; exit 1; }
+# Has a pointer, `live` or `candidate`, name a published version.
+point() {
+  check_name "$2"
+  published "$2" | grep -qx launcher.tar.gz || { echo "$2 is not published; publish.sh list shows what is" >&2; exit 1; }
   local pointer; pointer=$(mktemp)
-  echo "$1" > "$pointer"
-  "${aws[@]}" s3api put-object --bucket "$bucket" --key live --body "$pointer" --content-type text/plain >/dev/null
+  echo "$2" > "$pointer"
+  "${aws[@]}" s3api put-object --bucket "$bucket" --key "$1" --body "$pointer" --content-type text/plain >/dev/null
   rm -f "$pointer"
-  echo "live: $1"
+  echo "$1: $2"
 }
 
 case ${1:-} in
@@ -73,16 +77,21 @@ case ${1:-} in
     fi
     upload "$version" task.tar.gz "$dir"
     upload "$version" launcher.tar.gz "$dir"
-    live "$version" ;;
-  live) live "${2:-}" ;;
+    echo "published: $version" ;;
+  candidate|live) point "$1" "${2:-}" ;;
+  # S3 takes it for done if there is none.
+  clear-candidate)
+    "${aws[@]}" s3api delete-object --bucket "$bucket" --key candidate >/dev/null
+    echo "no candidate" ;;
   list)
-    # One listing for both, so that a bucket with no pointer yet is no error.
+    # One listing for all, so that a bucket with no pointer yet is no error.
     objects=$("${aws[@]}" s3api list-objects-v2 --bucket "$bucket" --query 'Contents[].[LastModified, Key]' --output text | sort)
-    now=
-    if grep -q $'\tlive$' <<<"$objects"; then now=$("${aws[@]}" s3 cp --only-show-errors "s3://$bucket/live" -); fi
+    named() { if grep -q $'\t'"$1\$" <<<"$objects"; then "${aws[@]}" s3 cp --only-show-errors "s3://$bucket/$1" -; fi; }
+    now=$(named live)
+    next=$(named candidate)
     sed -n 's|^\(.*\)\tversions/\(.*\)/launcher\.tar\.gz$|\2 \1|p' <<<"$objects" \
       | while read -r v at; do
-        echo "$v $at$([[ $v == "$now" ]] && echo ' live')"
+        echo "$v $at$([[ $v == "$now" ]] && echo ' live')$([[ $v == "$next" ]] && echo ' candidate')"
       done ;;
-  *) echo "usage: publish.sh publish [<folder>] | live <version> | list" >&2; exit 2 ;;
+  *) echo "usage: publish.sh publish [<folder>] | candidate <version> | clear-candidate | live <version> | list" >&2; exit 2 ;;
 esac
