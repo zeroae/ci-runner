@@ -369,20 +369,20 @@ of:
 | `"launched": "i-..."`, `"runner"`, `"label"` | an instance is up for the job; with `"swapped": [...]`, because the machines launched for it ran other jobs (a swap, see `docs/traps.md`) |
 | `"served": "i-..."` | a machine launched for the job is still up and its runner idle; the job is checked again in 5 minutes |
 | `"waiting": "relaunch <n> from <time>"` | the job's runners never took it; it is relaunched no sooner than that |
-| `"deferred": "20+8 of 24 spot vCPUs"` | the job's 8 vCPUs would take the capacity's 20 over its budget of 24; the job is back on the queue in 60 s. With `"ahead_vcpus": 10`, 10 more are kept from it, for jobs before it in line and for launches whose machine isn't listed yet, so it can wait although its own would fit |
-| `"no_line": "query: ..."` | that call to the waiting table failed, for that reason. After a failed `putItem` or `query` the job goes on without the line, so while this lasts small jobs can overtake a large one, and a burst can go over the budget. After a failed `deleteItem` the job's vCPUs stay kept until its place lapses: 4 minutes, or 8 after a failed launch |
+| `"deferred": "20+8 of 24 spot vCPUs"` | the job's 8 vCPUs would take the capacity's 20 over its budget of 24; the job is back on the queue in 60 s. With `"kept_vcpus": 10`, 10 more are kept from it, for jobs before it in line and for launches whose machine isn't listed yet, so it can wait although its own would fit |
+| `"no_line": "query: ..."` | that call to the waiting table failed, for that reason. After a failed `putItem` the job has no place, so later jobs don't wait for it or count its launch. After a failed `query` it doesn't see the jobs before it or the launches under way. So while this lasts, small jobs can overtake a large one, and a burst can go over the budget. After a failed `deleteItem` the job's vCPUs stay kept until its place lapses: 4 minutes, or 8 after a failed launch |
 | `"dropped": "completed"` (or another status) | the job no longer waits (cancelled, or taken by another runner); nothing launched |
 | `"retrying": "job not readable yet"`, `"since"` | GitHub answered 404 for a job the launcher never read: it does for a second or two after it sends `queued`. The job is read again in 10 s, for up to 5 minutes from `since` |
 | `"dropped": "job not found"`, `"never_readable_s": 300` | the job still read 404 that long after its first 404; nothing launched. Read the job yourself (`gh api repos/<repo>/actions/jobs/<id>`); if it is queued, cancel and re-run it |
 | `"dropped": "job not found"` with no `never_readable_s` | GitHub answered 404 for a job read before (it had a launch, or was deferred or served before): the job is gone, such as a deleted run |
-| `"dropped": "queued too long"`, `"queued_h"` | GitHub still had the job queued 25 hours after the launcher first had it, past GitHub's own 24-hour limit; the launcher gave up. Cancel and re-run it |
+| `"dropped": "queued too long"`, `"queued_h"` | GitHub still had the job queued 25 hours after its first message, past GitHub's own 24-hour limit; the launcher gave up. Cancel and re-run it |
 | `"dropped": "malformed message"` | a message it can't read, consumed |
 | `"handoff": "taken over"`, `"task"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows |
 | `"handoff": "cancelled"` | a service job was cancelled before its task took it over; with a `task` if one was started |
 | `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub. With `"unreported": true`, the message may be missing there. The queue's message is consumed: re-run the job |
 | `"unstopped": "..."` beside a `handoff` | the launcher could not stop the job's task, for that reason. Stop it yourself (`$AWS ecs stop-task --cluster ci-runner --task <arn>`), or the sweeper does 2 hours after its start |
 | `"handoff": "not seen"`, `"why"` | the launcher ran out of time before the job's first step. Its task may still have run it: look at the job on GitHub |
-| `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group, or gave its runner another job (a swap). It is tried again at the next check, 5 minutes on |
+| `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group, or gave its runner another job (a swap). It is tried again at the next check, 5 minutes on, from the end of the waiting line |
 | `"error": "..."` | the attempt failed; the message comes back in 120 s, and after 5 failures it goes to the dead-letter queue. `no instance launched: <code>: <message>` carries EC2 Fleet's errors |
 
 To count how the handoffs of service jobs ended, and list the ones that were lost
@@ -804,12 +804,15 @@ types.
   | 256 | 256 | 5 min, 6 min |
 
   The wait is that of the size that waits longest, and includes about 90 s of
-  boot. Without the line, 128 gave up to 272 vCPUs held, 19 min and 23 min. At
-  112, every Fargate Spot job started within a minute. For 95% of the EC2 Spot
-  jobs to start within 5 minutes takes a budget of 256, and so a quota
-  (`L-34B43A08`) of about 420: 256, the 110 of the next item, and some room for
-  other projects. The 110 is from before the line and includes bursts over the
-  budget, so measure it again before you ask for a quota.
+  boot. Without the line, 128 gave up to 272 vCPUs held, 19 min and 23 min. The
+  simulation counts every launch at once, so with the line it never goes over a
+  budget; the launcher still can by a job or two. At 112, every Fargate Spot job
+  started within a minute. The EC2 Spot quota of 256 (`L-34B43A08`) is too small for
+  every job of that load to start within 5 minutes: that takes a budget of about
+  300, and so a quota of about 460 (300, the 110 of the next item, and some room for
+  other projects). For 95% of the jobs, it takes a budget of 256 and a quota of
+  about 420. The 110 is from before the line and includes bursts over the budget, so
+  measure it again before you ask for a quota.
 - **What the EC2 Spot quota counts** (2026-12-25): the vCPUs of open Spot
   requests, and a request stays open for a while after its machine has
   terminated. At one moment the runners held 128 vCPUs and the open requests 198;
@@ -826,16 +829,16 @@ types.
     --query 'SpotInstanceRequests[].LaunchSpecification.InstanceType' --output json \
     | jq '[.[] | split(".")[1] | {large: 2, xlarge: 4, "2xlarge": 8, "4xlarge": 16}[.]] | add'
   ```
-- **What the budgets can cost** (prices of 2026-12-25): at most about $8.00 an
-  hour with all four full, against $4.80 at 64 and 72 Spot vCPUs. That is $4.65
-  for EC2 Spot, $2.32 for Fargate Spot, $0.53 for EC2 On-Demand and $0.49 for
-  Fargate On-Demand, all in `ci-cpu-2` runners at the dearest price: a Spot
+- **What the budgets can cost** (prices of 2026-12-25): at most about $8.20 an
+  hour with all four full, against $4.95 at 64 and 72 Spot vCPUs. That is $4.65
+  for EC2 Spot, $2.50 for Fargate Spot, $0.53 for EC2 On-Demand and $0.50 for
+  Fargate On-Demand, all in `ci-cpu-2` runners at the dearest price found: a Spot
   `m8g.large` at $0.0622 in one of the stack's zones, an x64 Fargate Spot task at
   $0.0364, an On-Demand `m8a.large` at $0.1217 and an x64 Fargate task at $0.1165,
-  each with a public address ($0.005), and on EC2 a disk ($0.0055). A burst over
-  a budget costs more while it lasts: $0.36 an hour for each 10 vCPUs of EC2
-  Spot. The runners are paid by the second, so a larger budget changes the bill
-  per hour and hardly the bill per job.
+  each with a public address ($0.005) and a disk ($0.0055 on EC2, $0.0033 on
+  Fargate). A burst over a budget costs more while it lasts: $0.36 an hour for
+  each 10 vCPUs of EC2 Spot. The runners are paid by the second, so a larger
+  budget changes the bill per hour and hardly the bill per job.
 - **vCPU quotas** in `us-east-1`, read 2026-12-25. Each budget draws on one
   quota, shared with every other workload in the account:
 

@@ -368,8 +368,8 @@ detection stops a message after about 16 rounds and it ends in the dead-letter
 queue: about 15 minutes of budget deferrals, 80 of checks, or under 3 of
 retries of a job GitHub can't read yet. The loop ends when GitHub no longer has
 the job queued, which it cancels after 24 hours. For a job it never cancels, the
-launcher gives up 25 hours after it first had the job (`QUEUED_BOUND_MS`, from
-the message's `first_seen`), logged `"dropped": "queued too long"`.
+launcher gives up 25 hours after the job's first message reached the queue
+(`QUEUED_BOUND_MS`, from the message's `first_seen`), logged `"dropped": "queued too long"`.
 
 **launcher** (`functions/launcher.js`, fed one message at a time, reporting
 failures per message), for each job:
@@ -423,20 +423,21 @@ failures per message), for each job:
    | The job | Its place counts for | It lasts |
    |---|---|---|
    | waits for the budget | the jobs after it | until its next check, or 240 s without one |
-   | launches | every job | until the launch ends: up to 6 minutes for a service job, and at most 480 s if the launcher is cut off |
+   | launches | every job | until the launch ends, which for a service job can take most of the launcher's 450 s; 480 s if the launcher is cut off |
    | has launched | every job, until its machine is listed | 30 s |
 
-   Any other end of a check deletes the place: the job is dropped, served, or
-   waits for a relaunch, or its launch failed. A failed launch's retry takes the
-   same place again, since `first_seen` is when SQS got the job's message. A
-   service job that GitHub held back (`unassigned`) goes to the end of the line
-   instead (`line_from`), or a few such jobs would hold up the rest in turn. A job
-   larger than the whole budget takes no place, or it would close the capacity.
+   The place is deleted when the job is dropped, served or waits for a relaunch, and
+   when its launch fails. The retry then takes the same place again, since
+   `first_seen` is when the job's first message reached the queue. Any other error
+   (GitHub or AWS fails a call) leaves the place as it is. A service job whose
+   runner GitHub gave no job, or another one (`unassigned`), goes to the end of the
+   line instead (`line_from`), or a few such jobs would hold up the rest in turn. A
+   job larger than the whole budget takes no place, or it would close the capacity.
 
    A deferred job's log line gives the vCPUs that the line keeps from it as
-   `ahead_vcpus`. If a call to the table fails, the job goes on without the line,
-   with a `no_line` log line. The budget stays soft: two jobs checked within the
-   same few milliseconds can both take the last vCPUs.
+   `kept_vcpus`. If a call to the table fails, the launcher logs `no_line` and goes
+   on without its answer. The budget stays soft: two jobs checked within the same few
+   milliseconds can both take the last vCPUs.
 5. Looks up the `RunnerGroup` parameter's group id by name (cached), and
    mints a JIT config with the job's labels. The runner is named
    `${stack}-<UTC YYYYmmddHHMMSS>-<job id>`, as the sweeper requires.
@@ -482,8 +483,8 @@ never take it (the repo left the group, labels nothing matches) costs about one
 launch an hour, not one every check. The message carries `launches` and
 `launched_at` for this; one without them (the webhook's) has
 had no launch and launches at once. The checks end when GitHub
-no longer has the job queued, which drops the message, or 25 hours after the
-launcher first had the job (`dropped: queued too long`, see "The queue"), even
+no longer has the job queued, which drops the message, or 25 hours after
+the job's first message (`dropped: queued too long`, see "The queue"), even
 one still held behind a concurrency group: cancel and re-run it. This is why a job held
 behind a concurrency group the first job holds gets a runner once the group
 frees: a runner that idled out first is replaced at the next check. The sweeper
