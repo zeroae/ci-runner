@@ -201,16 +201,30 @@ jobs:
     if: "!cancelled() && (inputs.version || needs.publish.result == 'success')"
     runs-on: ubuntu-latest
     environment: runner-proof
-    # The proof gives up after 20 minutes, and then cancels its job.
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: patched-runner/prove.js "$VERSION"
+      # The proof gives up after 20 minutes, and then cancels its job. `exec`, since
+      # GitHub signals only the step's own process: a shell would leave prove.js
+      # running, and it could still start a job.
+      - id: prove
+        run: exec patched-runner/prove.js "$VERSION"
+        timeout-minutes: 26
         env:
           VERSION: ${{ inputs.version || needs.find.outputs.version }}
+          PROOF_APP_ID: ${{ vars.PROOF_APP_ID }}
+          PROOF_APP_PRIVATE_KEY: ${{ secrets.PROOF_APP_PRIVATE_KEY }}
+          PROOF_CANARY_REPO: ${{ secrets.PROOF_CANARY_REPO }}
+      # The job that a proof left when this run was cancelled, or when GitHub's answer
+      # to its start got lost. GitHub gives a cancelled job 5 minutes for this.
+      - name: Cancel the proof job, if one is left
+        if: always() && steps.prove.outcome != 'success'
+        run: exec patched-runner/prove.js cancel
+        timeout-minutes: 4
+        env:
           PROOF_APP_ID: ${{ vars.PROOF_APP_ID }}
           PROOF_APP_PRIVATE_KEY: ${{ secrets.PROOF_APP_PRIVATE_KEY }}
           PROOF_CANARY_REPO: ${{ secrets.PROOF_CANARY_REPO }}

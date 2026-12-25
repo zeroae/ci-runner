@@ -53,6 +53,10 @@ function createGitHub({ fetch, env, now }) {
 }
 
 // GitHub's own, which can leave a question open for good.
-const fetchInTime = (url, init) => globalThis.fetch(url, { ...init, signal: AbortSignal.timeout(30e3) });
+const fetchWithin = (ms) => (url, init) => globalThis.fetch(url, { ...init, signal: AbortSignal.timeout(ms) });
+const fetchInTime = fetchWithin(30e3);
 
-module.exports = { ORG, Failure, reason, createGitHub, fetchInTime };
+// The name of a version: <release>-<hash>, as build.sh makes it.
+const VERSION = /^\d+\.\d+\.\d+-[0-9a-f]{12}$/;
+
+module.exports = { ORG, VERSION, Failure, reason, createGitHub, fetchInTime, fetchWithin };

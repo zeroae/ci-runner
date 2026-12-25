@@ -2,6 +2,8 @@
 # its .github/workflows/, on main, under this name. prove.js starts it and waits
 # for it. GitHub doesn't run it here.
 name: patched-runner-proof
+# By this name, prove.js finds the run it started if GitHub's answer got lost.
+run-name: patched-runner-proof ${{ inputs.started_by }}
 
 on:
   workflow_dispatch:
@@ -9,6 +11,9 @@ on:
       version:
         description: The version of the patched runner that must run the job
         required: true
+      started_by:
+        description: The run and attempt of the update that starts it, set by prove.js. Empty by hand
+        required: false
 
 permissions: {}
 

@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { createProof } = require('../prove.js');
 
@@ -19,6 +20,7 @@ const LINK = `https://github.com/zeroae/${CANARY}/actions/runs/9001`;
 
 const workflow = fs.readFileSync(path.join(__dirname, '..', 'patched-runner-proof.yml'), 'utf8');
 const checkOfVersion = workflow.match(/- name: The job runs on the version under test\n {8}run: \|\n((?: {10}.*\n)+)/)[1];
+const runName = (given) => workflow.match(/^run-name: (.*)$/m)[1].replace(/\$\{\{ inputs\.(\w+) \}\}/g, (_, i) => given[i] || '').trim();
 const inputs = [...workflow.match(/\n {4}inputs:\n((?: {6}.*\n)+)/)[1].matchAll(/^ {6}(\w+):$/gm)].map((m) => m[1]);
 
 function isApp(authorization) {
@@ -29,10 +31,15 @@ function isApp(authorization) {
 
 // `candidate` is the version the canary repo's jobs run on. The run ends `takes`
 // ms after its start as `conclusion`, or as its check of the version says; an
-// ordinary cancellation does nothing if `stuck`. `answer` may stand in for GitHub's.
-function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, answer = () => undefined, env = ENV } = {}) {
+// ordinary cancellation does nothing if `stuck`. `answer` may stand in for GitHub's,
+// and `lost` starts the run without an answer. GitHub takes `slow` ms per answer, and
+// lists a run `listed` ms after its start. The proof is killed `kill` ms after its
+// start, as GitHub kills a step: `dead` then resolves.
+function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, lost, slow = 0, listed = 0, kill = Infinity, answer = () => undefined, env = ENV } = {}) {
   let clock = T0;
   let run;
+  let die;
+  const dead = new Promise((resolve) => { die = resolve; });
   const calls = [];
   const out = [];
   const err = [];
@@ -40,6 +47,7 @@ function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, answer = 
     const call = `${init.method} ${url.replace('https://api.github.com', '')}`;
     const body = init.body && JSON.parse(init.body);
     calls.push([call, body]);
+    clock += slow;
     const res = (status, json) => ({ ok: status < 300, status, json: async () => { if (json === undefined) throw new SyntaxError('no body'); return json; } });
     const other = answer(call, calls.filter(([c]) => c === call).length);
     if (other instanceof Error) throw other;
@@ -51,22 +59,31 @@ function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, answer = 
     if (call === `POST ${REPO}/actions/workflows/patched-runner-proof.yml/dispatches`) {
       if (body.ref !== 'main' || Object.keys(body.inputs).some((i) => !inputs.includes(i))) return res(422, { message: 'Unexpected inputs provided' });
       const checked = spawnSync('bash', ['-e', '-c', checkOfVersion], { env: { PATH: process.env.PATH, VERSION: body.inputs.version, CI_RUNNER_VERSION: candidate } });
-      run = { ends: clock + takes, conclusion: conclusion || (checked.status === 0 ? 'success' : 'failure') };
+      run = { name: runName(body.inputs), listed: clock + listed, ends: clock + takes, conclusion: conclusion || (checked.status === 0 ? 'success' : 'failure') };
+      if (lost) throw new TypeError('fetch failed');
       return body.return_run_details ? res(200, { workflow_run_id: 9001, html_url: LINK }) : res(204);
     }
     if (call === `GET ${REPO}/actions/runs/9001`) return clock >= run.ends ? res(200, { status: 'completed', conclusion: run.conclusion, html_url: LINK }) : res(200, { status: 'queued', conclusion: null });
+    if (call.startsWith(`GET ${REPO}/actions/workflows/patched-runner-proof.yml/runs?`)) {
+      const theirs = { id: 8999, display_title: runName({ started_by: '76-1' }), status: 'in_progress' };
+      return res(200, { workflow_runs: [...(run && clock >= run.listed ? [{ id: 9001, display_title: run.name, html_url: LINK }] : []), theirs] });
+    }
     const cancel = call.match(/^POST .*\/actions\/runs\/9001\/(cancel|force-cancel)$/);
     if (cancel) {
-      if (!stuck || cancel[1] === 'force-cancel') run = { ends: clock + 5e3, conclusion: 'cancelled' };
+      if (!stuck || cancel[1] === 'force-cancel') run = { ...run, ends: clock + 5e3, conclusion: 'cancelled' };
       return res(202, {});
     }
     return res(404, { message: 'Not Found' });
   };
-  const prove = createProof({
-    fetch, env, now: () => clock, sleep: async (ms) => { clock += ms; },
+  const sleep = async (ms) => {
+    if (die && clock + ms >= T0 + kill) { clock = T0 + kill; die(); die = undefined; await new Promise(() => {}); }
+    clock += ms;
+  };
+  const { prove, cancel } = createProof({
+    fetch, env, now: () => clock, sleep,
     print: (l) => out.push(l), explain: (l) => err.push(l),
   });
-  return { prove, out, err, calls, of: (re) => calls.filter(([c]) => re.test(c)), minutes: () => (clock - T0) / 60e3 };
+  return { prove, cancel, dead, spare: () => { die = undefined; }, run: () => run, out, err, calls, of: (re) => calls.filter(([c]) => re.test(c)), minutes: () => (clock - T0) / 60e3 };
 }
 
 test('a version whose proof job succeeds has passed', async () => {
@@ -161,7 +178,108 @@ test('without a version, or a setting it needs, nothing is started', async () =>
   assert.deepEqual([bad.out, bad.err, bad.calls], [['proof failed'], ['PROOF_APP_PRIVATE_KEY can\'t sign'], []]);
 });
 
+// In a workflow: the run that starts the proof, and its folder for a job's files.
+const inRun = (more) => ({ ...ENV, GITHUB_RUN_ID: '77', GITHUB_RUN_ATTEMPT: '2', RUNNER_TEMP: fs.mkdtempSync(path.join(os.tmpdir(), 'runner-')), ...more });
+
+// A proof whose step ends early, and then the command that ends the job it left.
+async function left(options) {
+  const t = setup({ takes: Infinity, kill: 60e3, env: inRun(), ...options });
+  await Promise.race([t.prove(VERSION), t.dead]);
+  t.spare();
+  for (const list of [t.out, t.err, t.calls]) list.length = 0;
+  const from = t.minutes();
+  const status = await t.cancel();
+  return { ...t, status, took: t.minutes() - from, cancels: t.of(/^POST .*cancel$/).map(([c]) => c.split('/runs/')[1]) };
+}
+
+test('a proof that is killed leaves the id of its run, and cancel ends that run', async () => {
+  const t = await left();
+  assert.deepEqual([t.status, t.out, t.err, t.cancels], [0, [], ['the proof job was cancelled'], ['9001/cancel']]);
+  assert.equal(t.run().conclusion, 'cancelled');
+  assert.equal(t.of(/workflows/).length, 0);
+});
+
+test('a run whose id never came is found by its name, also when GitHub lists it a little later', async () => {
+  for (const listed of [0, 8e3]) {
+    const t = await left({ lost: true, listed });
+    assert.deepEqual([t.status, t.cancels], [0, ['9001/cancel']]);
+    assert.equal(t.run().conclusion, 'cancelled');
+  }
+});
+
+test('when no run was started, cancel does nothing, and leaves another update\'s alone', async () => {
+  const t = setup({ env: inRun() });
+  assert.equal(await t.cancel(), 0);
+  assert.deepEqual([t.out, t.err, t.of(/cancel/)], [[], ['no proof job was started'], []]);
+  assert.ok(t.minutes() < 0.5);
+});
+
+test('a run that has finished is not cancelled', async () => {
+  // Just before the proof would have seen it, or after the proof saw it fail.
+  for (const options of [{ takes: 60e3 }, { takes: 30e3, conclusion: 'failure' }]) {
+    const t = await left(options);
+    assert.deepEqual([t.status, t.err, t.cancels], [0, ['the proof job has finished'], []]);
+  }
+});
+
+test('a run that ignores its cancellation is cancelled by force, inside the 5 minutes GitHub gives, however slow it answers', async () => {
+  const t = await left({ stuck: true, slow: 10e3, lost: true, listed: 8e3 });
+  assert.deepEqual([t.status, t.err, t.cancels], [0, ['the proof job was cancelled'], ['9001/cancel', '9001/force-cancel']]);
+  assert.ok(t.took < 4, `${t.took} minutes`);
+});
+
+test('when GitHub fails, cancel fails, says so in our own words, and ends in time', async () => {
+  const words = `${LINK} of zeroae/${CANARY} failed`;
+  for (const lost of [false, true]) {
+    for (const [step, why] of [
+      [/installation$/, /^finding the App's installation: GitHub (answered 500|didn't answer)$/],
+      [/access_tokens$/, /^getting the App's token: GitHub (answered 500|didn't answer)$/],
+      ...(lost ? [[/workflows.*\/runs/, /^looking for the proof job: GitHub (answered 500|didn't answer)$/]] : []),
+      [/^POST .*cancel$/, /^the proof job could not be cancelled$/],
+    ]) {
+      for (const answer of [[500, { message: words }], Object.assign(new TypeError(words), { cause: new Error(words) })]) {
+        let failing = false;
+        const t = setup({ takes: Infinity, kill: 60e3, slow: 10e3, lost, env: inRun(), answer: (call) => (failing && step.test(call) ? answer : undefined) });
+        await Promise.race([t.prove(VERSION), t.dead]);
+        t.spare();
+        failing = true;
+        const from = t.minutes();
+        t.err.length = 0;
+        assert.equal(await t.cancel(), 1, String(step));
+        assert.equal(t.err.length, 1);
+        assert.match(t.err[0], why);
+        assert.ok(t.minutes() - from < 4, `${t.minutes() - from} minutes`);
+      }
+    }
+  }
+});
+
+test('a failure that passes doesn\'t keep cancel from finding the run', async () => {
+  let n = 0;
+  const t = await left({ lost: true, answer: (call) => (/workflows.*\/runs/.test(call) && (n += 1) < 3 ? [502, {}] : undefined) });
+  assert.deepEqual([t.status, t.cancels], [0, ['9001/cancel']]);
+});
+
+test('the run\'s id is printed nowhere, and a proof goes on when it can\'t be saved', async () => {
+  const env = inRun();
+  const t = setup({ env });
+  assert.equal(await t.prove(VERSION), 0);
+  assert.equal(await t.cancel(), 0);
+  assert.doesNotMatch([...t.out, ...t.err].join('\n'), /9001/);
+  const unsaved = setup({ env: { ...env, RUNNER_TEMP: '/nowhere' } });
+  assert.equal(await unsaved.prove(VERSION), 0);
+  assert.deepEqual([unsaved.out, unsaved.err], [['proof passed'], []]);
+});
+
+test('cancel needs a run to look for: outside a workflow it starts nothing and cancels nothing', async () => {
+  const t = setup();
+  assert.equal(await t.cancel(), 1);
+  assert.deepEqual([t.err, t.calls], [['GITHUB_RUN_ID is not set'], []]);
+});
+
 test('as a command it answers by its exit status, and by one line on its output', () => {
   const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'prove.js'), VERSION], { env: { PATH: process.env.PATH }, encoding: 'utf8' });
   assert.deepEqual([r.status, r.stdout, r.stderr], [1, 'proof failed\n', 'PROOF_APP_ID is not set\n']);
+  const c = spawnSync(process.execPath, [path.join(__dirname, '..', 'prove.js'), 'cancel'], { env: { PATH: process.env.PATH }, encoding: 'utf8' });
+  assert.deepEqual([c.status, c.stdout, c.stderr], [1, '', 'PROOF_APP_ID is not set\n']);
 });

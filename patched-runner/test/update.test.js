@@ -98,7 +98,7 @@ test('a proof that never finishes counts as failed', async () => {
   let clock = Date.parse('2026-12-24T12:00:00Z');
   const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const answers = [[/\/installation$/, { id: 1 }], [/access_tokens$/, { token: 't' }], [/dispatches$/, { workflow_run_id: 9 }], [/\/runs\/9$/, { status: 'queued', conclusion: null }], [/cancel$/, {}]];
-  const prove = createProof({
+  const { prove } = createProof({
     fetch: async (url) => ({ ok: true, status: 200, json: async () => answers.find(([re]) => re.test(url))[1] }),
     env: { PROOF_APP_ID: '1', PROOF_APP_PRIVATE_KEY: privateKey.export({ type: 'pkcs1', format: 'pem' }), PROOF_CANARY_REPO: 'canary' },
     now: () => clock, sleep: async (ms) => { clock += ms; }, print: () => {}, explain: () => {},
