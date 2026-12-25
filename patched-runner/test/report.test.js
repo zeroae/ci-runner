@@ -277,6 +277,55 @@ test('an old run opens no issue for a version that has gone live since', async (
   assert.deepEqual([w.github.issues, w.github.comments], before);
 });
 
+// The patch changed on main, and `broken` says whether that change's own update fails.
+// Then the failed jobs of the run before it are run again.
+async function patchChanged(w, input, broken) {
+  const first = await run(w, input);
+  Object.assign(w, { ours: 'bbbbbbbbbbbb', broken, proof: () => done() });
+  await run(w);
+  const before = structuredClone([w.github.issues, w.github.comments]);
+  Object.assign(w, { broken: undefined, outdated: true, proof: () => failed('not the candidate') });
+  const again = await run(w, { ...input, again: first });
+  assert.equal(again.results.report, 'success', again.say);
+  assert.match(again.say, /main has newer files/);
+  assert.deepEqual([w.github.issues, w.github.comments], before);
+  return { first, again };
+}
+
+test('once our patch changed on main, an older run closes no issue, also of a named release', async () => {
+  for (const input of [{}, { release: '2.340.0' }]) {
+    const w = setup({ broken: 'clean' });
+    const { first, again } = await patchChanged(w, input, 'test');
+    assert.deepEqual([first.failed, again.failed, w.github.open().length], [['tidy'], [], 1]);
+  }
+});
+
+test('once our patch changed on main, an older run that fails neither opens nor rewrites an issue, also of a named release', async () => {
+  for (const input of [{}, { release: '2.340.0' }]) {
+    // The first run's own issue is open, until the change goes live or fails.
+    for (const [broken, open] of [[undefined, 0], ['test', 1]]) {
+      const w = setup({ proof: () => failed('no') });
+      const { again } = await patchChanged(w, input, broken);
+      assert.deepEqual([again.failed, w.github.open().length], [['prove'], open]);
+    }
+  }
+});
+
+test('while it can\'t be told whether main has newer files, the update is reported as ever', async () => {
+  const w = setup({ proof: () => { w.broken = 'outdated'; return failed('no'); } });
+  const r = await run(w);
+  assert.equal(r.results.report, 'success');
+  assert.match(r.say, /could not be compared with main's/);
+  assert.match(w.github.open()[0].body, /2\.340\.0 failed at \*\*proving\*\*/);
+
+  Object.assign(w, { broken: undefined, proof: () => done() });
+  const publish = w.scripts['publish.sh'];
+  w.scripts['publish.sh'] = (command, ...args) => { if (command === 'clean') w.broken = 'outdated'; return publish(command, ...args); };
+  const good = await run(w);
+  assert.match(good.say, /could not be compared with main's/);
+  assert.deepEqual([w.bucket.live, w.github.open()], [NEW, []]);
+});
+
 // An old run that failed at `prove` or `decide`, whose failed jobs are run again once
 // a later run has put a newer release live. `then` changes the world in between.
 async function runAgain(broken, input, then = () => {}) {

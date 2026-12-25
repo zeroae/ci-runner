@@ -1000,7 +1000,7 @@ changes can take their turns in the wrong order. So `decide` and `live` compare 
 files that decide a version's hash with those at `main`'s head, and nothing else, since
 another merge changes no version. If they differ, the run stops without a failure:
 nothing goes live, `tidy` clears its candidate, and the issue stays as it is. The change
-to those files has a run of its own. What the run published before `main` moved stays,
+to those files has a run of its own. `report` compares them too (below). What the run published before `main` moved stays,
 and nobody uses it.
 
 **An old run puts no older GitHub release live.** "Re-run failed jobs" can run only the
@@ -1016,17 +1016,20 @@ in an environment, whose OIDC token has another `sub`, so `prove` and `deadline`
 publish and the other jobs can't reach the App's key.
 
 **The issue.** `report` runs whatever became of the other jobs, and reads only
-their results and outputs. There is one issue, open while the patched runner is not
+their results and outputs, and whether `main` has newer files of ours. There is one issue, open while the patched runner is not
 up to date:
 
 - It opens, with `needs-triage`, when a step fails, crashes, runs out of time or is
   cancelled, and when GitHub's newest release makes a refused version. A later
   failure rewrites it. It closes when a run puts a version of GitHub's newest release
   live, or finds it live.
+- When `main` has newer files of ours by then, the issue stays as it is however the run
+  ended, also if a person named its release: the change to those files has a run of its
+  own, which reports. If that can't be told, the run is reported as any other.
 - An update to a release that someone named, and that is older than GitHub's newest,
   says nothing of the newest when it finds that version live or refused. The issue then
   stays as it is, as it does after a proof by hand and after a run that stopped because
-  `main` has newer files or a newer release is live. When that older version goes live,
+  a newer release is live. When that older version goes live,
   an open issue stays open and gives the new live version and its date; none is opened.
 - An old run whose failed jobs are run again leaves the issue as it is when its own
   version or a newer release is live, whether it fails once more or finds its version

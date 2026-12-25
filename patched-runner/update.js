@@ -30,7 +30,8 @@
 //   update.js current                       which version is live now: `live=`
 //   update.js deadline <version>            when GitHub says it stops getting jobs: `stops=`, a
 //                                           date, or nothing if GitHub or the App can't say
-//   update.js report                        open, change or close the issue (report.js)
+//   update.js report                        open, change or close the issue (report.js), unless
+//                                           main has newer files of ours
 //
 // The lines `name=value` go to the output, for the workflow, and everything else
 // to the error output. Exit status: 0 done; anything else failed.
@@ -150,7 +151,13 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
       print(`stops=${stops}`);
     },
 
-    report: () => report({ fetch, env, now, explain }),
+    // An older commit's run says nothing of main's patch, however it ended: the change
+    // of those files started a run of its own, which reports.
+    async report() {
+      const older = await outdated().catch((e) => { explain(`${e.message}: the update is reported all the same`); return false; });
+      if (older) { explain('the issue stays as it is'); return; }
+      await report({ fetch, env, now, explain });
+    },
   };
 
   // Each command answers the exit status.

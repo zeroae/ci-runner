@@ -587,7 +587,8 @@ that is started again. It looks when it starts and again just before it puts a v
 live, and compares only the files that decide a version (`listener.patch`, `start.py`,
 `hook.js` and `build.sh`), so any other merge doesn't stop it. Its log says `main has
 newer files`, nothing goes live, and the issue stays as it is: the change to those
-files started a run of its own.
+files started a run of its own. It looks once more before it reports, so the issue also
+stays as it is if the run failed, or if its version went live before `main` changed.
 
 **So does a run that would go back to an older GitHub release**, just before it puts
 its version live. Its log says `is live, of a newer release`, and the issue stays as it

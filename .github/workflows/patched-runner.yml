@@ -328,7 +328,8 @@ jobs:
           PROOF_APP_PRIVATE_KEY: ${{ secrets.PROOF_APP_PRIVATE_KEY }}
 
   # The only job that may write issues. It has the jobs' results and outputs, and
-  # none of their logs. After a proof by hand it leaves the issue alone.
+  # none of their logs. After a proof by hand it leaves the issue alone, and also when
+  # main has newer files of ours, which it fetches with the checkout's own token.
   report:
     needs: [find, decide, patch, test, build, publish, prove, live, tidy, current, deadline]
     if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
