@@ -805,14 +805,14 @@ types.
 
   The wait is that of the size that waits longest, and includes about 90 s of
   boot. Without the line, 128 gave up to 272 vCPUs held, 19 min and 23 min. The
-  simulation counts every launch at once, so with the line it never goes over a
-  budget; the launcher still can by a job or two. At 112, every Fargate Spot job
-  started within a minute. The EC2 Spot quota of 256
+  simulation counts each launch from the moment it starts, so with the line it
+  never goes over a budget; the launcher still can by a job or two. At 112, every
+  Fargate Spot job started within a minute. The EC2 Spot quota of 256
   (`L-34B43A08`) is too small for every job of that load to start within 5 minutes.
   That takes a budget of about 300, at which AWS would count up to 436 vCPUs in the
   same runs (see the next item), and so a quota of about 500 with some room for
-  other projects. For 95% of the jobs, it takes a budget of 256 and a quota of about
-  450.
+  other projects. For 95% of the jobs, it takes a budget of 256 and a quota of
+  about 450.
 - **What the EC2 Spot quota counts** (2026-12-25): the vCPUs of open Spot
   requests, and a request stays open for a while after its machine has
   terminated: until 81 s after its job ended in the median, and 137 s at most, over
