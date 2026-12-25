@@ -10,8 +10,9 @@
 #                                  already published is done
 #   publish.sh candidate <version> have the canary repo's service jobs try a published version
 #   publish.sh clear-candidate     have them use the live version again
-#   publish.sh live <version>      make a published version live, a newer or an earlier one.
-#                                  Going back to an earlier one refuses the one it leaves
+#   publish.sh live <version>      make a published version live. Going back refuses the one
+#                                  it leaves: to an older GitHub release or, of the same
+#                                  release, to a version published earlier or live before
 #   publish.sh live --update <version>
 #                                  the same, but as the weekly update and not a person:
 #                                  never a refused version
@@ -23,6 +24,8 @@
 #
 # Exit status: 0 done, or yes; 3 no (not refused, or refused to the update); anything
 # else is a failure, and says neither. A live or a clean that failed can be run again.
+# A live that failed left the pointer alone; one that only missed the record is done,
+# and warns.
 #
 # In the stack's RunnerBucketName bucket:
 #   versions/<version>/launcher.tar.gz   what the launcher needs
@@ -132,13 +135,13 @@ read_last() {
   last_replaced=$(jq -r .replaced "$tmp/last")
 }
 
-# S3 refuses the write if the entry exists, so none is ever changed.
+# S3 refuses the write if the entry exists, so none is ever changed. Its status
+# says whether the entry is there, and the caller what that means.
 record() { # <version> <replaced> <when> <person|update>
-  jq -n --arg version "$1" --arg replaced "$2" --arg at "$3" --arg by "$4" '$ARGS.named' > "$tmp/entry"
   last=$(printf %06d $((10#${last:-0} + 1)))
-  "${aws[@]}" s3api put-object --bucket "$bucket" --key "record/$last" --body "$tmp/entry" \
-    --content-type application/json --if-none-match '*' >/dev/null \
-    || { echo "$1 is live, but the record misses it: publish.sh live $1 adds it" >&2; exit 1; }
+  jq -n --arg version "$1" --arg replaced "$2" --arg at "$3" --arg by "$4" '$ARGS.named' > "$tmp/entry" \
+    && "${aws[@]}" s3api put-object --bucket "$bucket" --key "record/$last" --body "$tmp/entry" \
+      --content-type application/json --if-none-match '*' >/dev/null
 }
 
 # Adds the entry the record misses, when the last command stopped between the
@@ -146,8 +149,30 @@ record() { # <version> <replaced> <when> <person|update>
 # before there was a record gets none: the first entry names it as replaced.
 mend_record() {
   if ! is_name "$now" || [[ $now == "$last_version" ]]; then return 0; fi
-  if [[ $live_by != None ]]; then record "$now" "$live_replaced" "$live_at" "$live_by"
-  elif [[ -n $last ]]; then record "$now" "$last_version" "$live_at" person; fi
+  local entry=("$now" "$live_replaced" "$live_at" "$live_by")
+  if [[ $live_by == None ]]; then
+    [[ -n $last ]] || return 0
+    entry=("$now" "$last_version" "$live_at" person)
+  fi
+  record "${entry[@]}" || { echo "the record misses $now, which is live, and could not be mended: nothing else was changed" >&2; exit 1; }
+}
+
+# Whether going from the live version to this one is going back, as `back`. The
+# dates of publication can't say it alone: a version whose proof failed can go live
+# after one that was published later.
+read_back() { # <version>
+  back=''
+  is_name "$now" || return 0
+  local from=${now%-*} to=${1%-*} were_live
+  if [[ $from != "$to" ]]; then
+    if printf '%s\n' "$to" "$from" | sort -VC; then back=yes; fi
+  elif [[ $(since "versions/$1/launcher.tar.gz") < $(since "versions/$now/launcher.tar.gz") ]]; then back=yes
+  elif [[ -n $last ]] && ! has "refused/$1"; then
+    "${aws[@]}" s3 cp --only-show-errors --recursive "s3://$bucket/record/" "$tmp/record"
+    # The version live before there was a record is only named as replaced.
+    were_live=$(jq -r '.version, .replaced' "$tmp"/record/*)
+    if grep -qxF "$1" <<<"$were_live"; then back=yes; fi
+  fi
 }
 
 live() { # <version> <person|update>
@@ -164,7 +189,9 @@ live() { # <version> <person|update>
   read_last
   mend_record
   if [[ $now != "$1" ]]; then
-    if [[ $2 == person && $(since "versions/$1/launcher.tar.gz") < $(since "versions/$now/launcher.tar.gz") ]]; then
+    back=''
+    if [[ $2 == person ]]; then read_back "$1"; fi
+    if [[ -n $back ]]; then
       "${aws[@]}" s3api put-object --bucket "$bucket" --key "refused/$now" >/dev/null
       echo "refused: $now"
     fi
@@ -175,7 +202,10 @@ live() { # <version> <person|update>
     "${aws[@]}" s3api put-object --bucket "$bucket" --key live --body "$tmp/pointer" --content-type text/plain \
       --metadata "by=$2,replaced=$replaced" "${unchanged[@]}" >/dev/null \
       || { echo "$1 was not made live. If the live version changed meanwhile, see publish.sh list, then run this again" >&2; exit 1; }
-    record "$1" "$replaced" "$(date -u +%FT%TZ)" "$2"
+    # The version is live, so this is no failure. The pointer's metadata keeps what
+    # the entry says, and clean removes nothing until it is there.
+    record "$1" "$replaced" "$(date -u +%FT%TZ)" "$2" \
+      || echo "warning: $1 is live, but the record misses it. The next publish.sh live adds it; to add it now: publish.sh live $1" >&2
   fi
   if has "refused/$1"; then
     "${aws[@]}" s3api delete-object --bucket "$bucket" --key "refused/$1" >/dev/null

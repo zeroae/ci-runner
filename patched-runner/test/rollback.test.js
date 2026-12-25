@@ -35,6 +35,60 @@ describe('rolling back', { skip, concurrency: 4 }, () => {
     assert.match(list, new RegExp(`^${OLD} \\S+ live$`, 'm'));
   });
 
+  // By a person, from each version to the next; answers which are refused then.
+  async function refusedAfter(b, ...versions) {
+    for (const v of versions) ok(await b.publish('live', v));
+    return [...ok(await b.publish('list')).matchAll(/^(\S+) .* ?refused$/gm)].map((m) => m[1]);
+  }
+
+  test('an older release is a rollback also when it was published later, so the next update can\'t undo it', async () => {
+    const b = await runnerBucket(aws);
+    // NEW's proof failed at first, and MID, which a person named, went live meanwhile.
+    await b.published(NEW, MID);
+    ok(await b.publish('live', '--update', MID));
+    ok(await b.publish('live', '--update', NEW));
+    assert.deepEqual(await refusedAfter(b, MID), [NEW]);
+    assert.equal((await b.publish('live', '--update', NEW)).status, NO);
+    assert.equal(await b.read('live'), `${MID}\n`);
+  });
+
+  test('a newer release is no rollback, also when it was published earlier, and releases compare as numbers', async () => {
+    const b = await runnerBucket(aws);
+    const nine = '2.99.0-aaaaaaaaaaaa';
+    const hundred = '2.100.0-aaaaaaaaaaaa';
+    await b.published(hundred, nine);
+    assert.deepEqual(await refusedAfter(b, nine, hundred), []);
+    assert.deepEqual(await refusedAfter(b, nine), [hundred]);
+  });
+
+  test('of one release, the version that was published earlier is a rollback, and a new one is not', async () => {
+    const b = await runnerBucket(aws);
+    const [first, second] = ['2.340.0-aaaaaaaaaaaa', MID];
+    await b.published(first, second);
+    assert.deepEqual(await refusedAfter(b, first, second), []);
+    assert.deepEqual(await refusedAfter(b, first), [second]);
+  });
+
+  test('of one release, a version that was live before is a rollback, unless it is refused', async () => {
+    const [first, second] = ['2.340.0-aaaaaaaaaaaa', MID];
+    const b = await runnerBucket(aws);
+    await b.published(first, second);
+    // Our files went back to what they were, so the update put the earlier one live.
+    ok(await b.publish('live', second));
+    ok(await b.publish('live', '--update', first));
+    assert.deepEqual(await refusedAfter(b, second), [first]);
+    // Now a refused one is accepted again, by going forward to it.
+    assert.deepEqual(await refusedAfter(b, first), [second]);
+    assert.deepEqual(await refusedAfter(b, second), []);
+
+    // Only the first entry's `replaced` says that this one was live.
+    const old = await runnerBucket(aws);
+    await old.published(first, second);
+    await old.put('live', `${second}\n`);
+    ok(await old.publish('live', '--update', first));
+    assert.deepEqual(await refusedAfter(old, second), [first]);
+  });
+
   test('the mark is on that exact version: the same release with another patch, or another release with the same one, is not refused', async () => {
     const b = await runnerBucket(aws);
     await b.published(OLD, MID);
@@ -151,9 +205,15 @@ describe('the record', { skip, concurrency: 4 }, () => {
     await b.published(OLD, MID, NEW);
     await b.put('live', `${OLD}\n`);
     const r = await b.publishRefusing('*put-object*record/*', ['live', '--update', MID]);
-    assert.ok(![0, NO].includes(r.status));
-    assert.match(r.stderr, new RegExp(`${MID} is live, but the record misses it`));
+    // The version is live, so the command has done its work, and warns.
+    assert.match(ok(r), new RegExp(`^live: ${MID}$`, 'm'));
+    assert.match(r.stderr, new RegExp(`warning: ${MID} is live, but the record misses it`));
     assert.equal(await b.read('live'), `${MID}\n`);
+    // Until the entry is there, no other version goes live, and none is removed.
+    const next = await b.publishRefusing('*put-object*record/*', ['live', NEW]);
+    assert.ok(![0, NO].includes(next.status));
+    assert.equal(await b.read('live'), `${MID}\n`);
+    assert.match((await b.publish('clean')).stderr, /nothing was removed/);
     ok(await b.publish('live', NEW));
     assert.deepEqual(await record(b), [
       `${MID} replaced=${OLD} by=update helped=yes`,
