@@ -37,14 +37,15 @@ const releaseOf = (version) => version && version.split('-')[0];
 const isNewer = (a, b) => a.localeCompare(b, 'en', { numeric: true }) > 0;
 const day = (ms) => new Date(ms).toISOString().slice(0, 10);
 
-// How the update ended: `live`, `nothing` new, `refused`, or `failed` with the
-// step or steps to name. A clean-up that fails after a version went live is no
+// How the update ended: `live`, `nothing` new, `refused`, `outdated`, or `failed`
+// with the step or steps to name. A clean-up that fails after a version went live is no
 // failed update: the run is red, and the next update cleans up again.
 function outcome(needs) {
   const result = (job) => (needs[job] || {}).result;
   const { next } = (needs.decide || {}).outputs || {};
-  if (result('live') === 'success') return { end: 'live' };
-  if (next === 'nothing' || next === 'refused') return { end: next };
+  const { went } = (needs.live || {}).outputs || {};
+  if (went === 'live' || went === 'outdated') return { end: went };
+  if (next === 'nothing' || next === 'refused' || next === 'outdated') return { end: next };
   const failed = Object.keys(STEPS).filter((job) => result(job) === 'failure');
   if (failed.length) return { end: 'failed', where: `failed at **${failed.map((job) => STEPS[job]).join('** and **')}**` };
   // Nothing says it failed, so it was cancelled or ran out of time: the first
@@ -87,6 +88,7 @@ async function report({ fetch, env, now, explain }) {
   const output = (job, name) => ((needs[job] || {}).outputs || {})[name];
 
   const { end, where } = outcome(needs);
+  if (end === 'outdated') { explain('main has newer files of ours, whose own run reports: the issue stays as it is'); return; }
   const version = like(VERSION, output('find', 'version'));
 
   // The newest hundred go back years. The issue is made without them if need be.

@@ -16,10 +16,12 @@ const done = (stdout = '') => ({ status: 0, stdout, stderr: '' });
 const failed = (stderr, status = 1) => ({ status, stdout: '', stderr });
 
 // build.sh, for a GitHub whose newest release is `newest`. `broken` names the
-// step that fails: release, source, test or build.
+// step that fails: release, source, test or build. `outdated` says whether main has
+// newer files of ours by now.
 function fakeBuild(w) {
   return (command, release) => {
     if (w.broken === command) return failed(`${command} failed`);
+    if (command === 'outdated') return w.outdated ? done() : failed('', 3);
     w.ran.push(command);
     const about = release && release.startsWith('{') ? JSON.parse(release) : { release: release || w.newest, commit: 'c'.repeat(40), sha256: 'd'.repeat(64) };
     const version = `${about.release}-${w.ours}`;
@@ -117,8 +119,8 @@ function fakeGitHub({ issues = [], releases = RELEASES, dates = {}, mayRead = tr
   return g;
 }
 
-function setup({ newest = '2.340.0', ours = OURS, live = LIVE, published = [live], refused = [], broken, proof = () => done(), app = APP, now = '2026-12-24T12:00:00Z', ...github } = {}) {
-  const w = { app, now, github: fakeGitHub(github), newest, ours, broken, ran: [], proof, bucket: { live, published: [...published], refused: [...refused], candidate: undefined, record: [], cleaned: 0 } };
+function setup({ newest = '2.340.0', ours = OURS, live = LIVE, published = [live], refused = [], broken, outdated = false, proof = () => done(), app = APP, now = '2026-12-24T12:00:00Z', ...github } = {}) {
+  const w = { app, now, github: fakeGitHub(github), newest, ours, outdated, broken, ran: [], proof, bucket: { live, published: [...published], refused: [...refused], candidate: undefined, record: [], cleaned: 0 } };
   w.scripts = { 'build.sh': fakeBuild(w), 'publish.sh': fakePublish(w), 'prove.js': (v) => { w.ran.push('prove'); return w.proof(v, w.bucket); } };
   return w;
 }
@@ -154,10 +156,11 @@ async function run(w, { release = '', version: proved = '', cancelled, crashed }
   await job('publish', next === 'prove' || (results.test === 'success' && results.build === 'success'), () => updateFor('publish').publish(version, next === 'build' ? folder : undefined));
   await job('prove', proved || results.publish === 'success', direct('prove.js', proved || version));
   await job('live', results.publish === 'success' && results.prove === 'success', () => updateFor('live').live(version, results.prove));
-  await job('tidy', ['build', 'prove'].includes(next), () => updateFor('tidy').tidy(results.live), true);
+  await job('tidy', ['build', 'prove'].includes(next), () => updateFor('tidy').tidy((outputs.live || {}).went), true);
   const updated = Object.keys(results).filter((j) => ['failure', 'cancelled'].includes(results[j]));
 
-  await job('current', !proved && results.live !== 'success' && next !== 'nothing', () => updateFor('current').current(), true);
+  const { went } = outputs.live || {};
+  await job('current', !proved && !['nothing', 'outdated'].includes(next) && went !== 'outdated' && (went !== 'live' || release), () => updateFor('current').current(), true);
   const { live } = outputs.current || {};
   await job('deadline', live, () => updateFor('deadline', w.app).deadline(live), true);
   const needs = Object.fromEntries(Object.entries(results).map(([name, result]) => [name, { result, outputs: outputs[name] || {} }]));

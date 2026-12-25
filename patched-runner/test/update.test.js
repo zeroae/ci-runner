@@ -22,9 +22,9 @@ test('a new release is built, tested, published, proved and put live, as the upd
   assert.equal(w.bucket.cleaned, 1);
 });
 
-test('with nothing new, nothing is built, proved or published, and a candidate someone set stays', async () => {
-  const w = setup({ newest: '2.339.1' });
-  w.bucket.candidate = LIVE;
+test('with nothing new, nothing is built, proved or published, and another candidate that someone set stays', async () => {
+  const w = setup({ newest: '2.339.1', published: [LIVE, '2.338.2-bbbbbbbbbbbb'] });
+  w.bucket.candidate = '2.338.2-bbbbbbbbbbbb';
   const before = structuredClone(w.bucket);
   const r = await run(w);
   assert.deepEqual([r.next, r.failed], ['nothing', []]);
@@ -46,6 +46,47 @@ test('a refused version is skipped, also once its files are gone, until our patc
     assert.deepEqual((await run(w)).failed, []);
     assert.equal(w.bucket.live, `${w.newest}-${w.ours}`);
   }
+});
+
+test('a candidate that an earlier update left is cleared once its version is live or refused', async () => {
+  for (const [next, bucket] of [['nothing', { live: NEW }], ['refused', { refused: [NEW] }]]) {
+    const w = setup({ published: [LIVE, NEW], ...bucket });
+    w.bucket.candidate = NEW;
+    const r = await run(w);
+    assert.deepEqual([r.next, r.failed, w.bucket.candidate], [next, [], undefined]);
+
+    // The run is red if it can't be, and the decision stands.
+    const other = setup({ published: [LIVE, NEW], broken: 'clear-candidate', ...bucket });
+    other.bucket.candidate = NEW;
+    const s = await run(other);
+    assert.deepEqual([s.next, s.failed], [next, ['decide']]);
+    assert.match(s.say, /candidate was not cleared: make runner-candidate-clear/);
+  }
+});
+
+test('a run whose files of ours are no longer main\'s stops quietly, at its start or before it goes live', async () => {
+  const early = setup({ outdated: true });
+  const before = structuredClone(early.bucket);
+  const r = await run(early);
+  assert.deepEqual([r.next, r.failed, early.bucket], ['outdated', [], before]);
+  assert.deepEqual(early.ran, ['release', 'version']);
+
+  // Main moved while it was proved.
+  const late = setup();
+  late.proof = () => { late.outdated = true; return done(); };
+  const s = await run(late);
+  assert.deepEqual([s.next, s.failed], ['build', []]);
+  assert.match(s.say, /main has newer files/);
+  assert.deepEqual([late.bucket.live, late.bucket.candidate, late.bucket.cleaned], [LIVE, undefined, 0]);
+});
+
+test('nothing goes live while it can\'t be told whether main has newer files', async () => {
+  const early = setup({ broken: 'outdated' });
+  assert.deepEqual((await run(early)).failed, ['decide']);
+  const late = setup();
+  late.proof = () => { late.broken = 'outdated'; return done(); };
+  assert.deepEqual((await run(late)).failed, ['live']);
+  assert.deepEqual([early.bucket.live, late.bucket.live], [LIVE, LIVE]);
 });
 
 test('a change of our patch alone goes through the same tests and proof', async () => {

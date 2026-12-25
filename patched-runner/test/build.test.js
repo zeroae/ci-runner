@@ -173,3 +173,25 @@ test('a patch that doesn\'t apply, or a test that fails, ends in failure', () =>
   fs.writeFileSync(path.join(g.bin, 'tests-fail'), '');
   assert.notEqual(g.build('test').status, 0);
 });
+
+test('it says whether main has changed a file that decides a version since this commit, and nothing else counts', () => {
+  const dir = temp('main-');
+  const git = { GIT_AUTHOR_NAME: 'x', GIT_AUTHOR_EMAIL: 'x', GIT_COMMITTER_NAME: 'x', GIT_COMMITTER_EMAIL: 'x', GIT_CONFIG_GLOBAL: '/dev/null' };
+  sh(dir, `git init -qb main main; mkdir main/patched-runner; cp ${FILES}/{build.sh,start.py,hook.js,listener.patch,report.js} main/patched-runner; cd main; git add -A; git commit -qm one`, git);
+  // As actions/checkout leaves it: one commit, and a head that is on no branch.
+  sh(dir, `git clone -q --depth 1 file://${dir}/main run; git -C run checkout -q --detach`, git);
+  const outdated = () => spawnSync(path.join(dir, 'run/patched-runner/build.sh'), ['outdated'], { env: { ...process.env, ...git }, encoding: 'utf8' });
+  const change = (file) => sh(path.join(dir, 'main'), `echo '#' >> ${file}; git add -A; git commit -qm more`, git);
+
+  assert.equal(outdated().status, 3);
+  for (const file of ['README.md', 'patched-runner/report.js']) change(file);
+  assert.equal(outdated().status, 3);
+  for (const file of ['build.sh', 'start.py', 'hook.js', 'listener.patch']) {
+    change(`patched-runner/${file}`);
+    assert.equal(outdated().status, 0, file);
+    sh(path.join(dir, 'main'), 'git revert --no-edit HEAD', git);
+    assert.equal(outdated().status, 3, file);
+  }
+  fs.renameSync(path.join(dir, 'main'), path.join(dir, 'gone'));
+  assert.ok(![0, 3].includes(outdated().status));
+});

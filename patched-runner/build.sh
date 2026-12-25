@@ -9,6 +9,9 @@
 #   build.sh source [<release>]   leave the patched source in build/patched-runner/src, to edit the patch
 #   build.sh test [<release>]     run GitHub's unit tests, ours among them, on the patched source
 #   build.sh [build [<release>]]  build the version, and print the folder that holds it
+#   build.sh outdated             whether main has newer ones of the files that decide a
+#                                 version than this commit: exit status 0 yes, 3 no, and
+#                                 anything else says neither
 #
 # <release> is a GitHub release, such as 2.339.1; without one it is GitHub's
 # newest, never a pre-release. It can also be the JSON that `release` prints,
@@ -28,6 +31,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(dirname "$here")/build/patched-runner
 src=$out/src
+# Every file of ours that decides what a version holds.
+ours=(listener.patch start.py hook.js build.sh)
 
 github() { # <path under the runner's repo>
   curl -fsSL --retry 3 --config - "https://api.github.com/repos/actions/runner/$1" \
@@ -110,18 +115,31 @@ build() {
   echo "$out/$version"
 }
 
+# Compares only those files: anything else that reached main changes no version.
+outdated() {
+  git -C "$here" fetch --quiet origin main
+  local differ=0
+  git -C "$here" diff --quiet HEAD FETCH_HEAD -- "${ours[@]}" || differ=$?
+  case $differ in
+    0) echo "main has the same files"; exit 3 ;;
+    1) echo "main has newer files" ;;
+    *) exit 1 ;;
+  esac
+}
+
 command=${1:-build}
 case $command in
+  outdated) outdated; exit ;;
   release|version|source|test|build) ;;
-  *) echo "usage: build.sh [release|version|source|test|build] [<release>]" >&2; exit 2 ;;
+  *) echo "usage: build.sh [release|version|source|test|build] [<release>] | outdated" >&2; exit 2 ;;
 esac
 release=$(find_release "${2:-}")
 RUNNER_VERSION=$(jq -r .release <<<"$release")
 RUNNER_COMMIT=$(jq -r .commit <<<"$release")
 RUNNER_X64_SHA256=$(jq -r .sha256 <<<"$release")
-# The hash covers every file of ours that decides what a version holds, and
-# nothing of GitHub's: two versions with the same one differ only by the release.
-hash=$(cd "$here" && sha256sum listener.patch start.py hook.js build.sh | sha256sum | cut -c1-12)
+# The hash covers nothing of GitHub's: two versions with the same one differ only
+# by the release.
+hash=$(cd "$here" && sha256sum "${ours[@]}" | sha256sum | cut -c1-12)
 version=$RUNNER_VERSION-$hash
 
 case $command in

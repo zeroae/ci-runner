@@ -238,13 +238,16 @@ jobs:
     permissions:
       contents: read
       id-token: write # the OIDC token for the publishing role
+    outputs:
+      went: ${{ steps.live.outputs.went }}
     steps:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_IMAGE_PUSH_ROLE_ARN }}
           aws-region: us-east-1
-      - run: patched-runner/update.js live "$VERSION" "$PROOF"
+      - id: live
+        run: patched-runner/update.js live "$VERSION" "$PROOF" >> "$GITHUB_OUTPUT"
         env:
           VERSION: ${{ needs.find.outputs.version }}
           PROOF: ${{ needs.prove.result }}
@@ -268,22 +271,24 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_IMAGE_PUSH_ROLE_ARN }}
           aws-region: us-east-1
-      - run: patched-runner/update.js tidy "$LIVE"
+      - run: patched-runner/update.js tidy "$WENT"
         env:
-          LIVE: ${{ needs.live.result }}
+          WENT: ${{ needs.live.outputs.went }}
           RUNNER_BUCKET: ${{ vars.RUNNER_BUCKET }}
           PROFILE: ""
 
   # The report: one issue, open while the patched runner is not up to date. Three
   # jobs, since each fact needs a credential that the others must not hold. They
   # run whatever became of the update, and the issue is made without the first two
-  # if they fail. Which version is live is read last, as `live` can fail after it
-  # moved the pointer.
+  # if they fail. Which version is live is read last, as `live` can lose its machine
+  # after it moved the pointer. It is also read when a named release went live, which
+  # can be an older one: an open issue then gets that version's date.
   current:
     needs: [find, decide, live]
     if: >-
       always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.version
-      && needs.live.result != 'success' && needs.decide.outputs.next != 'nothing'
+      && needs.decide.outputs.next != 'nothing' && needs.decide.outputs.next != 'outdated'
+      && needs.live.outputs.went != 'outdated' && (needs.live.outputs.went != 'live' || inputs.release)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

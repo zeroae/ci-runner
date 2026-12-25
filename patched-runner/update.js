@@ -9,16 +9,21 @@
 //                                           unless one is named: `release=`, for build.sh, and
 //                                           `version=`, the version it makes with our files
 //   update.js decide <version>              what that version needs, as `next=`:
+//                                             outdated  main has newer files of ours, and
+//                                                       their own run updates to them
 //                                             nothing   it is live
 //                                             refused   the owner rolled back from it
 //                                             prove     it is published, so an earlier proof failed
 //                                             build     it isn't published
+//                                           For `nothing` and `refused`, a candidate that
+//                                           still names the version is cleared
 //   update.js publish <version> [<folder>]  publish the folder build.sh made, if there is one,
 //                                           and have the canary repo's service jobs try the version
 //   update.js live <version> <proof>        put it live, if <proof> is `success`: how the
-//                                           proof's job ended
-//   update.js tidy [<live>]                 end the test, and if <live> is `success`, how that
-//                                           job ended, remove the old versions
+//                                           proof's job ended. `went=` is `live`, or
+//                                           `outdated` if main has newer files of ours by now
+//   update.js tidy [<went>]                 end the test, and if <went> is `live`, remove the
+//                                           old versions
 //   update.js current                       which version is live now: `live=`
 //   update.js deadline <version>            when GitHub says it stops getting jobs: `stops=`, a
 //                                           date, or nothing if GitHub or the App can't say
@@ -31,8 +36,10 @@ const path = require('node:path');
 const { ORG, reason, createGitHub, fetchInTime } = require('./github.js');
 const { report } = require('./report.js');
 
-// publish.sh's exit status for "no".
+// The scripts' exit status for "no".
 const NO = 3;
+
+const NOT_CLEARED = 'the candidate was not cleared: make runner-candidate-clear';
 
 // `run` runs a script of this folder, and answers its exit status and output.
 function createUpdate({ run, print, explain, fetch, env, now }) {
@@ -41,6 +48,14 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
     const { status, stdout } = await run(script, ...args);
     if (status !== 0) throw new Error(`${script} ${args[0]} failed`);
     return stdout.trim();
+  }
+
+  // An older commit's run, started again or late, would put an older patch live.
+  async function outdated() {
+    const { status } = await run('build.sh', 'outdated');
+    if (status !== 0 && status !== NO) throw new Error('this run\'s files could not be compared with main\'s');
+    if (status === 0) explain('main has newer files of ours, and their own run updates to them: this one stops');
+    return status === 0;
   }
 
   // The published versions and their marks, as [version, when, ...marks].
@@ -55,6 +70,7 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
 
     // From one listing, so that the answers belong together.
     async decide(version) {
+      if (await outdated()) { print('next=outdated'); return; }
       const [, when, ...marks] = (await listing()).find(([v]) => v === version) || [];
       let next = 'build';
       if (marks.includes('live')) next = 'nothing';
@@ -67,6 +83,10 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
         build: `${version} is new`,
       }[next]);
       print(`next=${next}`);
+      // An earlier update that couldn't clear it: no proof will follow. Any other
+      // candidate may be a person's.
+      if ((next === 'nothing' || next === 'refused') && marks.includes('candidate')
+        && (await run('publish.sh', 'clear-candidate')).status !== 0) throw new Error(NOT_CLEARED);
     },
 
     async publish(version, folder) {
@@ -76,17 +96,19 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
 
     async live(version, proof) {
       if (proof !== 'success') throw new Error(`${version} has not passed its proof, so it does not go live`);
+      if (await outdated()) { print('went=outdated'); return; }
       const { status } = await run('publish.sh', 'live', '--update', version);
       if (status === NO) throw new Error(`${version} was refused during the update`);
       if (status !== 0) throw new Error(`publish.sh live failed: make runner-versions says which version is live`);
+      print('went=live');
     },
 
     // The clean-up needs a version that went live: until then, the versions it
     // would remove are the ones to go back to. It is tried whatever became of the
     // candidate, and neither failure undoes the update.
-    async tidy(live) {
-      const jobs = [['clear-candidate', 'the candidate was not cleared: make runner-candidate-clear']];
-      if (live === 'success') jobs.push(['clean', 'the old versions were not removed: make runner-clean']);
+    async tidy(went) {
+      const jobs = [['clear-candidate', NOT_CLEARED]];
+      if (went === 'live') jobs.push(['clean', 'the old versions were not removed: make runner-clean']);
       const failures = [];
       for (const [command, why] of jobs) if ((await run('publish.sh', command)).status !== 0) failures.push(why);
       if (failures.length) throw new Error(failures.join('\n'));
@@ -137,6 +159,8 @@ if (require.main === module) {
   // The scripts' own words go to the error output, so that only the lines the
   // workflow reads are on the other.
   const run = (script, ...args) => new Promise((resolve, reject) => {
+    // Without it publish.sh would ask the stack, which the workflow's role may not.
+    if (script === 'publish.sh' && !process.env.RUNNER_BUCKET) throw new Error('RUNNER_BUCKET is not set: docs/runbook.md, "Keep the patched runner up to date"');
     const child = spawn(path.join(__dirname, script), args, { stdio: ['ignore', 'pipe', 'inherit'] });
     let stdout = '';
     child.stdout.on('data', (d) => { stdout += d; process.stderr.write(d); });
@@ -144,9 +168,7 @@ if (require.main === module) {
     child.on('close', (status) => resolve({ status, stdout }));
   });
   const update = createUpdate({ run, print: console.log, explain: console.error, fetch: fetchInTime, env: process.env, now: Date.now });
-  const [name, ...args] = process.argv.slice(2);
-  // Without it publish.sh would ask the stack, which the workflow's role may not.
-  if (Object.hasOwn(update, name || '') && !['find', 'deadline', 'report'].includes(name) && !process.env.RUNNER_BUCKET) { console.error('RUNNER_BUCKET is not set: docs/runbook.md, "Keep the patched runner up to date"'); process.exitCode = 1; }
-  else if (Object.hasOwn(update, name || '')) update[name](...args).then((status) => { process.exitCode = status; });
-  else { console.error('usage: update.js find [<release>] | decide <version> | publish <version> [<folder>] | live <version> <proof> | tidy [<live>] | current | deadline <version> | report'); process.exitCode = 2; }
+  const [name = '', ...args] = process.argv.slice(2);
+  if (Object.hasOwn(update, name)) update[name](...args).then((status) => { process.exitCode = status; });
+  else { console.error(`usage: update.js ${Object.keys(update).join(' | ')}, with what the head of this file says`); process.exitCode = 2; }
 }
