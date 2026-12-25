@@ -699,9 +699,10 @@ service that never gets there. The launcher does, from what `DescribeTasks` show
   nothing about one, and starts the runner if it recovers.
 - A service that stops while the runner waits makes ECS end the task, with only
   `Task failed to start`. By then every container is shown as stopped, and nothing
-  says which was first. Two signs point to it: an exit code that isn't that of a process
-  asked to end (0, 137 or 143), and that it wasn't healthy yet. The message names the
-  service with the most signs, or says "one of" if several have as many.
+  says which was first. A service that ECS stops may end with any exit code, so an
+  error points to none. Only one that was healthy and ended by a signal (137 or 143)
+  is ruled out; the message names the service that is left, or says "one of the
+  services" if several are.
 - One that isn't healthy 60 s before the launcher's time runs out fails the job too.
   ECS sets no limit here, because `startTimeout` is left unset: the most AWS documents
   for it, 120 s, would cut a start period of 300 s short. So a service has what is

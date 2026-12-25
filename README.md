@@ -210,7 +210,8 @@ jobs:
     retries and a start period of 0 to 300 s, in whole seconds.
   - A service has about 5 minutes from its start to become healthy, whatever its
     settings allow, or less when GitHub is slow to hand the job over. One that takes longer, becomes unhealthy or stops first fails
-    the job before its first step, with a message that names it.
+    the job before its first step, with a message that names it. If one stops, Fargate
+    stops the others too, so the message may name several it could be.
   - As on EC2, double quotes group the words of a command, and single quotes don't.
   - The command can be read in AWS's settings, so take a password from the service's
     `env:`, as `$POSTGRES_PASSWORD`, rather than write it there.

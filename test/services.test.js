@@ -768,15 +768,18 @@ for (const [what, task, why] of [
   ['becomes unhealthy once the runner has started', inTurn(waitingFor({ db: 'HEALTHY', cache: 'HEALTHY' }), shownAs({ lastStatus: 'RUNNING' }, { lastStatus: 'RUNNING' }, { db: 'UNHEALTHY', cache: 'HEALTHY' })),
     'The service db is unhealthy: its --health-cmd kept failing.'],
   // ECS names no service, and shows them all as stopped: it stopped the others.
-  ['fails before it is healthy', inTurn(failedToStart({ db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 0, healthStatus: 'UNKNOWN' } })),
-    'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+  // The one that ends with an error may be the one that ECS stopped.
+  ...[0, 1, 143].map((exitCode) => [`ends beside one that ends with ${exitCode}, neither healthy yet,`, inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode, healthStatus: 'UNKNOWN' } })),
+    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy']),
+  ['fails beside a healthy one that ends without an error', inTurn(failedToStart({ db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 0, healthStatus: 'HEALTHY' } })),
+    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
   ['fails after it was healthy, while another is not yet', inTurn(failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' }, cache: { exitCode: 143, healthStatus: 'UNKNOWN' } })),
     'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
   ['fails after the only other one was healthy too', inTurn(failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' }, cache: { exitCode: 143, healthStatus: 'HEALTHY' } })),
     'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
   ['ends without an error before it is healthy', inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode: 137, healthStatus: 'HEALTHY' } })),
     'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
-  ['ends as one that ECS stopped would', inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode: 0, healthStatus: 'UNKNOWN' } })),
+  ['is stopped by a signal, as the other one is,', inTurn(failedToStart({ db: { exitCode: 143, healthStatus: 'HEALTHY' }, cache: { exitCode: 137, healthStatus: 'HEALTHY' } })),
     'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
 ]) {
   test(`a service that ${what} fails the job before its first step, by name, and its task is stopped`, async () => {

@@ -273,16 +273,15 @@ const checkedIn = (task, checked) => ((task && task.containers) || []).filter((c
 
 // Who ended a task that ECS could not start the runner in, for a service it waited
 // for stopped. ECS says neither that nor which, and by then it has stopped them all.
-// Two signs tell the one that ended on its own: an exit code that isn't that of a
-// process asked to end, and that it wasn't healthy yet. Either can be wrong, so where
-// they disagree, both are named.
-const ASKED_TO_END = [0, 137, 143];
+// A service may answer that with any exit code, so an error doesn't point to one. Only
+// a service that was healthy and ended by a signal was surely stopped by ECS: one that
+// ran out of memory has a reason. All the others are named.
+const BY_SIGNAL = [137, 143];
 function stoppedBefore(task, checked) {
   if (task.stopCode !== 'TaskFailedToStart' || task.containers.some((c) => c.reason)) return [];
   const ended = checkedIn(task, checked).filter((c) => Number.isInteger(c.exitCode));
-  const signs = (c) => !ASKED_TO_END.includes(c.exitCode) + (c.healthStatus !== 'HEALTHY');
-  const most = Math.max(...ended.map(signs));
-  const ids = ended.filter((c) => signs(c) === most).map((c) => c.name);
+  const suspects = ended.filter((c) => c.healthStatus !== 'HEALTHY' || !BY_SIGNAL.includes(c.exitCode));
+  const ids = (suspects.length ? suspects : ended).map((c) => c.name);
   return ids.length ? [`${ids.length > 1 ? 'one of the ' : 'the '}${plural(ids, 'stopped', 'stopped')} while the job waited for its services to be healthy`] : [];
 }
 
