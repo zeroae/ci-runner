@@ -577,10 +577,14 @@ Only `main` can run it. An update that starts while another runs waits for it. T
 try a failed one again, start a new update. "Re-run failed jobs" goes on with the
 version of the old run. If its proof failed, it fails again, since that version is no
 longer the candidate. If only going live failed, the version goes live with the proof
-it has, unless a newer GitHub release is live by then (below). An open issue stays as it
-is if GitHub has a newer release than that version. A version that was published but not
-proved is proved again without a new build. After an update to an older release, the next
-weekly one goes back to the newest.
+it has, unless a newer GitHub release is live by then (below). A version that was
+published but not proved is proved again without a new build. After an update to an older
+release, the next weekly one goes back to the newest.
+
+**Running a run's jobs again never touches the issue**, however it ends, since the jobs
+that aren't run again keep their old results. Its log says `this run was run again`. To
+bring the issue up to date, start a new update: `make runner-update`. Do the same if only
+the `report` job failed.
 
 **A run whose patch is not `main`'s any more stops by itself**, for example an old run
 that is started again. It looks when it starts and again just before it puts a version
@@ -592,8 +596,7 @@ stays as it is if the run failed, or if its version went live before `main` chan
 
 **So does a run that would go back to an older GitHub release**, just before it puts
 its version live. Its log says `is live, of a newer release`, and the issue stays as it
-is, also if the run fails before that, or if its own version is live by then. A release
-that you named may be older.
+is, also if the run fails before that. A release that you named may be older.
 
 **Hold the updates** while someone proves a branch on the live stack: an update
 takes over the candidate, and its proof would run through that branch's launcher.
@@ -630,9 +633,9 @@ make runner-update
 jobs go on with the live version until the date in the issue. Each failed update
 rewrites its text, so keep notes in comments. It closes by itself: don't close it by
 hand, or the next failure opens another. If a good run leaves it open, its log says why,
-such as GitHub's releases that couldn't be read: the next weekly run that finds all well
-closes it. After an update to an older release that you named, an open issue stays open,
-with the new live version and its date.
+such as that the run was run again: the next update that finds all well closes it. After
+an update to an older release that you named, an open issue stays open, with the new live
+version and its date.
 
 The issue names the step. Its link leads to the run, whose log says why:
 
@@ -651,8 +654,10 @@ A step that was cancelled or ran out of time has nothing to mend:
 `make runner-update`. If the issue says that the candidate was not cleared, end the
 test: `make runner-candidate-clear`.
 
-**A red run and no failed update.** Then the new version is live, and only what comes
-after failed. The log says what is left to do:
+**A red run that opened no issue.** Its `report` log says why. A run that was run again,
+that has older files of ours than `main`, or that is for an older release than the live
+one says nothing of how things are now: `make runner-update` does. If the run's version
+is live, only what comes after failed, and the log says what is left to do:
 
 - the `live` job is red, but `make runner-versions` shows its version as live: the job
   was lost just after it moved the pointer. `make runner-live VERSION=<version>` adds its
@@ -840,8 +845,8 @@ nothing. It is going back when the version you name is:
 
 The first move forward after a rollback refuses nothing: back to the version you left, or
 on to one of the same release that was published later. A second one is judged as above:
-if it goes to a version that was live before and isn't refused itself, it refuses the
-one it leaves.
+if it goes to a version of the same release that was live before and isn't refused
+itself, it refuses the one it leaves.
 
 The command prints `refused: <version>` when it marks one, and `make runner-versions`
 shows the marks. If the version you left is not marked and must not come back, the next
