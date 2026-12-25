@@ -241,6 +241,9 @@ A Postgres with its password in a secret, ready before the first step:
           PGPASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
 ```
 
+(This image doesn't ask for the password of a connection from `localhost`, so a wrong
+one goes unnoticed there; on EC2 it is refused.)
+
 Not supported: any other option under `options`, `volumes`, `command`,
 `entrypoint` and `credentials` of a service, UDP, a service named `runner`,
 `container:` and `arm64`. A job that uses one fails before its first
