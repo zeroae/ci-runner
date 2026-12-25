@@ -82,7 +82,7 @@ test('the image repo keeps the last 4 tagged images', () => {
   assert.deepEqual(rules[0].action, { type: 'expire' });
 });
 
-// The Fargate capacities (#29, ADR-0001).
+// The Fargate capacities (#29, ADR-0002-001).
 const statements = (policy) => policy.split(/\n {14}- Effect: /).slice(1);
 
 test('the cluster offers both Fargate capacity providers', () => {
@@ -126,19 +126,23 @@ test('the tasks log to /ecs/<stack>-runner, kept 7 days', () => {
   assert.match(g, /RetentionInDays: 7\n/);
 });
 
-test('the execution role may only pull the stack\'s image and write the task log group', () => {
+test('the execution role may only pull the stack\'s image, write the task log group and read the service jobs\' secrets', () => {
   const r = resource('RunnerExecutionRole');
   assert.match(r, /RoleName: !Sub "PowerUserPB-\$\{AWS::StackName\}-runner-exec"/);
   assert.match(r, /Principal: \{ Service: ecs-tasks\.amazonaws\.com \}/);
   const st = statements(r.split('PolicyDocument:')[2]);
-  assert.equal(st.length, 3);
+  assert.equal(st.length, 4);
   assert.match(st[0], /^Allow\n {16}Action: ecr:GetAuthorizationToken\n {16}Resource: "\*"\n?$/);
   assert.match(st[1], /^Allow\n {16}Action: \[ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability\]\n {16}Resource: !GetAtt ImageRepository\.Arn\n?$/);
   assert.match(st[2], /^Allow\n {16}Action: \[logs:CreateLogStream, logs:PutLogEvents\]\n {16}Resource: !GetAtt RunnerTaskLogGroup\.Arn\n?$/);
+  assert.match(st[3], /^Allow\n {16}Action: secretsmanager:GetSecretValue\n {16}Resource: !Sub "arn:[^"]*:secret:\$\{AWS::StackName\}-job-\*"\n?$/);
 });
 
+// A service job's stack, secret and task definition are named <stack>-job-*.
+const JOB_RESOURCE = /(:stack\/|:secret:|:task-definition\/)\$\{AWS::StackName\}-job-\*/;
+
 test('the launcher\'s role runs only the two task definitions in the cluster, and passes only the execution role', () => {
-  const st = statements(resource('LauncherRole'));
+  const st = statements(resource('LauncherRole')).filter((s) => !JOB_RESOURCE.test(s));
   const run = st.find((s) => /Action: ecs:RunTask\n/.test(s));
   assert.ok(run, 'no ecs:RunTask statement');
   assert.match(run, /Resource: \[!Ref RunnerTaskDefinition, !Ref Arm64RunnerTaskDefinition\]\n/);
@@ -154,6 +158,41 @@ test('the launcher\'s role runs only the two task definitions in the cluster, an
     assert.doesNotMatch(s, /Action: .*(ecs:\*|StopTask|ecs:(Create|Delete|Update|Register))/, s);
     assert.match(s, /RunnerCluster|RunnerTaskDefinition/, `${s}: not limited to the cluster`);
   }
+});
+
+// Service jobs (#78).
+test('for a service job the launcher may make and read the job\'s own resources only, and neither delete them nor read the secret', () => {
+  const all = statements(resource('LauncherRole'));
+  const st = all.filter((s) => JOB_RESOURCE.test(s));
+  const actions = st.map((s) => s.match(/Action: (.*)/)[1]);
+  assert.deepEqual(actions, [
+    '[cloudformation:CreateStack, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents]',
+    '[secretsmanager:CreateSecret, secretsmanager:TagResource, secretsmanager:DescribeSecret]',
+    'secretsmanager:PutSecretValue',
+    '[ecs:RegisterTaskDefinition, ecs:TagResource]',
+    'ecs:RunTask',
+  ]);
+  for (const s of st) assert.equal((s.match(/arn:/g) || []).length, 1, s);
+  // What CloudFormation does with the launcher's rights, it alone may do.
+  for (const i of [1, 3]) assert.match(st[i], /StringEquals:\n\s+aws:CalledViaLast: cloudformation\.amazonaws\.com(\n|$)/);
+  assert.match(st[4], /ArnEquals:\n\s+ecs:cluster: !GetAtt RunnerCluster\.Arn/);
+  // Nothing of the kind outside those resources.
+  for (const s of all.filter((x) => !st.includes(x))) assert.doesNotMatch(s, /cloudformation:|CreateSecret|PutSecretValue|RegisterTask/, s);
+  const read = all.filter((s) => /s3:/.test(s));
+  assert.equal(read.length, 1);
+  assert.match(read[0], /^Allow\n {16}Action: s3:GetObject\n {16}Resource: \[!Sub "\$\{RunnerBucket\.Arn\}\/live", !Sub "\$\{RunnerBucket\.Arn\}\/versions\/\*"\]\n?$/);
+});
+
+test('the queue hides a message for longer than the launcher can run', () => {
+  const visibility = Number(resource('JobQueue').match(/VisibilityTimeout: (\d+)/)[1]);
+  const timeout = Number(resource('LauncherFunction').match(/\n {6}Timeout: (\d+)/)[1]);
+  assert.equal(timeout, 450);
+  assert.ok(visibility > timeout, `${visibility} <= ${timeout}`);
+});
+
+test('the launcher has the memory and the temporary space the patched runner takes', () => {
+  assert.match(resource('LauncherFunction'), /\n {6}MemorySize: 1536\n/);
+  assert.match(resource('LauncherFunction'), /\n {6}EphemeralStorage: \{ Size: 512 \}\n/);
 });
 
 // Tasks get the instances' lifecycle (#30).
@@ -271,6 +310,28 @@ test('the S3 gateway endpoint is on the stack\'s route table, with the default f
   assert.match(e, /RouteTableIds: \[!Ref RouteTable\]\n/);
   // A narrower policy would break ECR layer pulls and jobs' own S3 use.
   assert.doesNotMatch(e, /PolicyDocument/);
+});
+
+// The published versions of the patched runner (patched-runner/).
+test('the runner bucket is private, encrypted, the stack\'s, kept on a stack delete, and never expires its objects', () => {
+  const b = resource('RunnerBucket');
+  assert.match(b, /^ {4}Type: AWS::S3::Bucket\n {4}DeletionPolicy: Retain\n {4}UpdateReplacePolicy: Retain\n/);
+  assert.match(b, /BucketName: !Sub "\$\{AWS::StackName\}-runners-\$\{AWS::AccountId\}"\n/);
+  assert.match(b, /SSEAlgorithm: AES256\n/);
+  for (const k of ['BlockPublicAcls', 'BlockPublicPolicy', 'IgnorePublicAcls', 'RestrictPublicBuckets']) assert.match(b, new RegExp(`${k}: true\\n`));
+  assert.match(b, /ObjectOwnership: BucketOwnerEnforced\n/);
+  assert.match(b, /Key: ci-runner:stack, Value: !Ref AWS::StackName/);
+  assert.doesNotMatch(b, /Lifecycle|Expiration/);
+  assert.match(template, /\n {2}RunnerBucketName:\n(?: {4}Description: .*\n)? {4}Value: !Ref RunnerBucket\n/);
+});
+
+test('the runner bucket refuses to overwrite a published version, whoever writes', () => {
+  const p = resource('RunnerBucketPolicy');
+  assert.match(p, /Bucket: !Ref RunnerBucket\n/);
+  const [deny, ...rest] = p.split(/\n {10}- Effect: /).slice(1);
+  assert.equal(rest.length, 0, 'one statement');
+  assert.match(deny, /^Deny\n {12}Principal: "\*"\n {12}Action: s3:PutObject\n {12}Resource: !Sub "\$\{RunnerBucket\.Arn\}\/versions\/\*"\n/);
+  assert.match(deny, /Condition:\n {14}"Null":\n {16}s3:if-none-match: "true"\n {14}Bool:\n {16}s3:ObjectCreationOperation: "true"\n$/);
 });
 
 test('the outputs name the artifact role, the broker and the bucket', () => {

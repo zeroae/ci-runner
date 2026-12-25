@@ -1,0 +1,71 @@
+'use strict';
+// The hook as the runner's worker runs it: a request on its input, then its
+// response file and its exit code.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const inTask = [
+  { id: 'redis', image: 'redis:7', ports: ['6379:6379'] },
+  { id: 'web', image: 'nginx:stable', ports: ['80', '443/tcp'] },
+];
+// A service as the worker sends it (HookInput.cs), with the settings it always sends.
+const service = (image, portMappings) => ({
+  image, portMappings, dockerfile: null, entryPointArgs: [], entryPoint: null, workingDirectory: null,
+  createOptions: null, registry: null, environmentVariables: {}, systemMountVolumes: [], userMountVolumes: [],
+});
+const asDeclared = () => [service('redis:7', ['6379:6379']), service('nginx:stable', ['80', '443/tcp'])];
+
+function hook(command, args) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-'));
+  const responseFile = path.join(dir, 'response.json');
+  // The worker creates the file empty, then reads it back.
+  fs.writeFileSync(responseFile, '');
+  const { status, stderr } = spawnSync(process.execPath, [path.join(__dirname, '..', 'hook.js')], {
+    input: JSON.stringify({ command, responseFile, args, state: null }),
+    env: { ...process.env, SERVICE_LAYOUT: JSON.stringify(inTask) }, encoding: 'utf8',
+  });
+  const text = fs.readFileSync(responseFile, 'utf8');
+  fs.rmSync(dir, { recursive: true });
+  return { status, stderr, response: text && JSON.parse(text) };
+}
+
+test('matching services are reported with their ports, in every form, by container port', () => {
+  const r = hook('prepare_job', { container: null, services: asDeclared() });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.response, { context: { services: [
+    { id: 'redis', network: 'task', ports: { 6379: '6379' } },
+    { id: 'web', network: 'task', ports: { 80: '80', 443: '443' } },
+  ] } });
+});
+
+test('services that differ from the task\'s stop the job, and the message names the difference', () => {
+  const [redis, web] = asDeclared();
+  for (const [services, message] of [
+    [[redis], /declares 1 service.*task has 2/],
+    [[{ ...redis, image: 'redis:8' }, web], /redis.*image.*redis:8.*redis:7/],
+    [[{ ...redis, portMappings: ['6380:6379'] }, web], /redis.*ports.*6380:6379.*6379:6379/],
+    [[web, redis], /redis.*image/],
+  ]) {
+    const r = hook('prepare_job', { container: null, services });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, message);
+    assert.equal(r.response, '');
+  }
+});
+
+test('a job container or a container step is refused: there is no Docker on Fargate', () => {
+  const job = hook('prepare_job', { container: service('node:24', []), services: asDeclared() });
+  const step = hook('run_container_step', service('alpine', []));
+  for (const r of [job, step]) {
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /no Docker.*ci-spot/);
+  }
+});
+
+test('the job\'s cleanup has nothing to do: ECS stops the services with the task', () => {
+  assert.equal(hook('cleanup_job', {}).status, 0);
+});

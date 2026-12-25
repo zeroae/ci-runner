@@ -15,7 +15,8 @@ boundary `arn:aws:iam::aws:policy/PowerUserAccess` (the stack's) or
 AWS="aws --profile zeroae-code/ZAEPowerUserAccess --region us-east-1"
 ```
 
-You need `aws`, `gh`, `jq`, `curl` and `node`. For anything that touches the
+You need `aws`, `gh`, `jq`, `curl` and `node`, and Docker to publish the
+patched runner. For anything that touches the
 runner group, your `gh` login also needs the `admin:org` scope
 (`gh auth refresh -h github.com -s admin:org`).
 
@@ -374,7 +375,33 @@ of:
 | `"dropped": "job not found"` with no `never_readable_s` | GitHub answered 404 for a job read before (it had a launch, or was deferred or served before): the job is gone, such as a deleted run |
 | `"dropped": "queued too long"`, `"queued_h"` | GitHub still had the job queued 25 hours after the launcher first had it, past GitHub's own 24-hour limit; the launcher gave up. Cancel and re-run it |
 | `"dropped": "malformed message"` | a message it can't read, consumed |
+| `"handoff": "taken over"`, `"task"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows |
+| `"handoff": "cancelled"` | a service job was cancelled before its task took it over; with a `task` if one was started |
+| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub. With `"unreported": true`, the message may be missing there. The queue's message is consumed: re-run the job |
+| `"handoff": "not seen"`, `"why"` | the launcher ran out of time before the job's first step. Its task may still have run it: look at the job on GitHub |
+| `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group, or gave its runner another job (a swap). It is tried again at the next check, 5 minutes on |
 | `"error": "..."` | the attempt failed; the message comes back in 120 s, and after 5 failures it goes to the dead-letter queue. `no instance launched: <code>: <message>` carries EC2 Fleet's errors |
+
+To count how the handoffs of service jobs ended, and list the ones that were lost
+(`--start-time` takes up to 30 days back, as long as the log is kept):
+
+```bash
+insights() {
+  id=$($AWS logs start-query --log-group-name /aws/lambda/ci-runner-launcher \
+    --start-time "$(date -d '-30 days' +%s)" --end-time "$(date +%s)" \
+    --query-string "$1" --query queryId --output text)
+  sleep 5
+  $AWS logs get-query-results --query-id "$id" --output json \
+    | jq '{status, results: [.results[] | map(select(.field != "@ptr") | {(.field): .value}) | add]}'
+}
+insights 'filter ispresent(handoff) | stats count(*) as jobs by handoff'
+insights 'filter handoff in ["failed", "not seen"] | fields @timestamp, repo, job_id, why, unreported, task | sort @timestamp desc'
+```
+
+If `status` is `Running`, the counts are partial: ask again. A job refused for a
+setting that isn't supported is `failed` too, and its `why` starts with `This job
+can't run with its services`. If the launcher itself crashed, there is no line,
+and GitHub fails the job about 10 minutes later, as it does an `unreported` one.
 
 To count what is waiting, and what has failed for good:
 
@@ -388,7 +415,8 @@ done
 ```
 
 **A Fargate task's runner** logs to `/ecs/ci-runner-runner` (kept 7 days),
-one stream per task, `runner/runner/<task id>`: `Listening for Jobs`, then
+one stream per task, `runner/runner/<task id>` (a service of a service job
+has its own, `runner/<service id>/<task id>`): `Listening for Jobs`, then
 `Running job: <name>`, or the idle exit's `ci-runner: no job within 900s,
 stopping`. The launcher's `launched` line names the task's ARN; its last part
 is the task id.
@@ -405,12 +433,19 @@ $AWS ecs describe-tasks --cluster ci-runner --tasks <arn> --include TAGS \
 `sweeper: stopped arn:aws:ecs:...:task/ci-runner/<id>` (a task launched over
 2 hours ago; its `stoppedReason` says `ci-runner sweeper`),
 `sweeper: removed runner <name> (id <id>)` (an offline registration with no
-instance or task), or that it skipped the registrations: `the GitHub App is
-not set up yet`, or `no runner group named ci-runner yet`.
+instance or task),
+`sweeper: out of time; registrations left for the next run: <count>`,
+`sweeper: deleting job stack <name>` (a service job's stack, once its task has
+stopped or if it never started), or that it skipped the registrations: `the
+GitHub App is not set up yet`, or `no runner group named ci-runner yet`. If the
+last deletion of a job stack failed, its line goes on `again, its last deletion
+failed: <reason>` (see "Delete a job stack that won't go"). A failure on GitHub
+or CloudFormation logs `sweeper: <error>`, and the run fails once the other steps
+are done; one on EC2 or ECS mostly ends the run at once, with Lambda's error line.
 
 ```bash
 make runners     # the stack's instances that are not terminated
-make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": [...], "removed": [...]}
+make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": [...], "removed": [...], "deleted": [...]}
 ```
 
 ## Find an artifact
@@ -482,6 +517,125 @@ $AWS s3api delete-bucket --bucket "$BUCKET"
 The bucket isn't versioned, so that empties it. A stack created again with
 the same name and account would try to create the same bucket name and fail
 while the old one remains.
+
+## Publish or roll back the patched runner
+
+The **patched runner** is GitHub's runner with our patch, for service jobs
+(see "The patched runner" in [stack.md](stack.md)). Its versions sit in the
+stack's bucket `RunnerBucketName`, and the object `live` names the one in use.
+Publishing and rolling back never deploy the stack. Both need Docker, for the
+.NET SDK, and work from an x64 or an arm64 machine.
+
+**GitHub sets a deadline.** It stops giving jobs to a runner 63 days after a
+newer version is available, or sooner for a critical security fix. Publish an
+update before then: nothing does it for you yet.
+
+**Publish:**
+
+1. To move to a newer GitHub release, put its version, commit and x64 SHA-256
+   in `patched-runner/release.env` (the file says where each comes from;
+   `gh release list -R actions/runner -L 3` shows the newest).
+2. Build, test, publish and make it live, in about 6 minutes:
+
+   ```bash
+   make runner-publish
+   make runner-versions     # every published version, oldest first; one says "live"
+   ```
+
+A version is named `<release>-<hash>`, for example `2.339.1-0123456789ab`: the
+hash covers the patch and every other file in `patched-runner/` that decides
+what the version holds, so any change to them makes a new name. A published
+version is never overwritten: publishing it again is refused, by the script
+and by the bucket's policy.
+
+If the patch no longer applies, or a test fails, nothing is published and the
+live version stays. To mend the patch, run `patched-runner/build.sh source`,
+which leaves the patched source in `build/patched-runner/src` (apply it by
+hand there if it doesn't apply), edit it, then write it back:
+
+```bash
+git -C build/patched-runner/src add -N .
+git -C build/patched-runner/src diff -- src/Runner.Listener src/Test > patched-runner/listener.patch
+```
+
+**Roll back** to any published version, at once:
+
+```bash
+make runner-versions
+make runner-live VERSION=<version>
+```
+
+A running copy of the launcher keeps the version it fetched at its first
+service job; new copies take the live one. To make every service job use it from
+now on, replace the running copies. Any configuration change does that, and the
+next deploy that changes the function brings its description back:
+
+```bash
+$AWS lambda update-function-configuration --function-name ci-runner-launcher \
+  --description "restarted $(date -u +%FT%TZ) for another patched runner" >/dev/null
+```
+
+If an upload stops halfway, the next `make runner-publish` refuses and prints
+the command that removes the half. The bucket has `DeletionPolicy: Retain`, so
+deleting the stack leaves it; empty and delete it as under "Find an artifact".
+
+## Delete a job stack that won't go
+
+Each service job has a CloudFormation stack, `ci-runner-job-<stamp>-<job id>`,
+with its secret and its task definition (see "A service job" in
+[stack.md](stack.md)). The sweeper deletes it 10 to 20 minutes after it was made
+if its task never started, and otherwise within 10 minutes of the task's stop. A
+stack that stays costs its secret, $0.40 a month, and holds up nothing else.
+
+1. List the job stacks that are left, and put the name of the one to look at in
+   `S`:
+
+   ```bash
+   $AWS cloudformation describe-stacks --output table --query \
+     "Stacks[?starts_with(StackName, 'ci-runner-job-')].[StackName,StackStatus,CreationTime,StackStatusReason]"
+   S=ci-runner-job-<stamp>-<job id>
+   ```
+
+2. Find out why it stays:
+
+   - **`DELETE_FAILED`.** The sweeper tries again every 10 minutes. This names the
+     resource that didn't go, and why:
+
+     ```bash
+     $AWS cloudformation describe-stack-events --stack-name "$S" --output text --query \
+       "StackEvents[?ResourceStatus=='DELETE_FAILED'].[Timestamp,LogicalResourceId,ResourceStatusReason]"
+     ```
+
+     `not authorized` means the sweeper's role lacks a permission. Add it to
+     `SweeperRole` in `template.yaml` and deploy, and the next run deletes the
+     stack.
+   - **`CREATE_COMPLETE` or `CREATE_FAILED`, and older than 20 minutes.** Its task
+     still runs, or the sweeper fails. Look for the task; the sweeper stops it 2
+     hours after its launch. If there is none, read the sweeper's log.
+
+     ```bash
+     $AWS ecs list-tasks --cluster ci-runner --started-by "$S"
+     $AWS logs tail /aws/lambda/ci-runner-sweeper --since 1h
+     ```
+
+3. To delete it by hand, first make sure that `list-tasks` above shows no task:
+   a task that is still starting can't start without its secret.
+
+   ```bash
+   $AWS cloudformation delete-stack --stack-name "$S"
+   $AWS cloudformation wait stack-delete-complete --stack-name "$S"
+   ```
+
+   If one resource still blocks it, leave that one out, with its logical name from
+   step 2, and delete it by its own name, which is the stack's:
+
+   ```bash
+   $AWS cloudformation delete-stack --stack-name "$S" --retain-resources Secret          # or TaskDefinition
+   $AWS secretsmanager delete-secret --secret-id "$S" --force-delete-without-recovery    # if it was Secret
+   $AWS ecs deregister-task-definition --task-definition "$S:1" >/dev/null               # if it was TaskDefinition
+   ```
+
+   `--retain-resources` works only on a stack that is `DELETE_FAILED`.
 
 ## Re-register the App
 
@@ -663,7 +817,7 @@ types.
   the default budgets, a job then fails to launch instead of waiting (see
   [traps.md](traps.md)).
 
-- **Template size:** 55,871 bytes, 5% of the S3 deploy's 1 MB limit. It's
+- **Template size:** 118,230 bytes, 11% of the S3 deploy's 1 MB limit. It's
   already over the 51,200 bytes a template can be sent inline, so it deploys
   only through the deploy bucket.
 

@@ -1,0 +1,32 @@
+name: patched-runner
+
+# The patched runner (patched-runner/): build it and run its tests, on the pull
+# requests that touch it. Nothing here publishes: `make runner-publish` does.
+on:
+  pull_request:
+    paths:
+      - "patched-runner/**"
+      - "Makefile"
+      - "scripts/install-aws-emulator.sh"
+      - "test/aws-emulator.js"
+      - ".github/workflows/patched-runner.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # For publish.sh's tests.
+      - name: Install aws-emulator
+        run: scripts/install-aws-emulator.sh
+      # The scripts' tests, then GitHub's own suite on the patched source, with ours in it.
+      - run: make runner-test
+        env:
+          REQUIRE_AWS_EMULATOR: "1"
+      - run: make runner-build

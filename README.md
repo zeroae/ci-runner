@@ -16,8 +16,8 @@ Docker.
 |---|---|---|
 | `ci-spot` | EC2 Spot (`m8i`/`m8a`/`m7i`/`m6i`/`m6a`/`m7a` for `x64`, `m7g`/`m6g`/`m8g` for `arm64`) | long jobs: a job that runs well over 2 minutes, which is about how long a CI runner takes to come up |
 | `ci-ondemand` | EC2 On-Demand (the same families) | critical jobs: a job that, cut off half-way, leaves state a person must repair (`terraform apply`) |
-| `ci-fargate-spot` | Fargate Spot, **no Docker** | Docker-free jobs that should start fast: about 30 s from queued to started |
-| `ci-fargate` | Fargate On-Demand, **no Docker** | Docker-free jobs that must not be cut off half-way |
+| `ci-fargate-spot` | Fargate Spot, **no Docker** but for [`services:`](#services-on-fargate) | Docker-free jobs that should start fast: about 30 s from queued to started |
+| `ci-fargate` | Fargate On-Demand, **no Docker** but for [`services:`](#services-on-fargate) | Docker-free jobs that must not be cut off half-way |
 | (none; `ubuntu-latest`) | GitHub-hosted | everything else |
 
 A **size label** picks the vCPUs, at 4 GB of memory per vCPU, and an
@@ -81,9 +81,11 @@ it's in both.
    a reusable workflow needs an input in it too (see "The job label" in
    [docs/stack.md](docs/stack.md)).
    A job on `ci-fargate-spot` or `ci-fargate` promises not to use Docker
-   (no `services:`, `container:`, Docker actions or `docker` commands): a
-   Fargate task has no Docker daemon
-   ([ADR-0001](docs/adr/0001-fargate-capacities-have-no-docker.md)).
+   (no `container:`, Docker actions or `docker` commands): a Fargate task has
+   no Docker daemon
+   ([ADR-0002-001](docs/adr/0002-001-services-run-as-sidecars-on-fargate.md)).
+   It can have `services:`, with one more label: see
+   [Services on Fargate](#services-on-fargate).
 
    While the variable is unset (the default), every job runs on `ubuntu-latest`,
    so the change can merge before the repo is switched on. Once the variable
@@ -102,7 +104,8 @@ it's in both.
 **The label contract:** `runs-on` must include `self-hosted`, exactly one of
 `ci-spot`, `ci-ondemand`, `ci-fargate-spot` or `ci-fargate`, exactly one size label (`ci-cpu-2`, `ci-cpu-4`,
 `ci-cpu-8`, `ci-cpu-16`), exactly one of `x64` or `arm64`, and exactly one
-job label of its own run and attempt. It may also include `linux`. None of
+job label of its own run and attempt. It may also include `linux`, and
+`ci-services` once (see [Services on Fargate](#services-on-fargate)). None of
 them has a default. A job missing a size, an architecture or a job label, or
 with any other label (`aarch64`, an unknown `ci-cpu-*`, two size labels, both
 `x64` and `arm64`), is ignored, and it waits for a runner that never comes. Before changing the contract, `make consumers`
@@ -131,9 +134,10 @@ each built and smoke-tested on its own native runner.
 
 - **No Docker.** There is no daemon and no socket (the `docker` CLI is still
   there, and fails). Picking `ci-fargate-spot` or `ci-fargate` is the job's
-  promise never to use Docker: no `services:`, no `container:`, no Docker
-  actions, no `docker build`. A job that breaks it fails at that step
-  ([ADR-0001](docs/adr/0001-fargate-capacities-have-no-docker.md)).
+  promise never to use Docker: no `container:`, no Docker actions, no `docker
+  build`. A job that breaks it fails at that step
+  ([ADR-0002-001](docs/adr/0002-001-services-run-as-sidecars-on-fargate.md)).
+  `services:` work with the label `ci-services`: see below.
 - **Older CPUs.** A Fargate task starts in about 30 s against EC2's 100 s,
   but its CPUs are older: a 4-minute Rust build ran about 45% longer. So
   Fargate wins for short jobs, and is even at about 4 minutes; for builds
@@ -145,6 +149,52 @@ each built and smoke-tested on its own native runner.
   itself by `nproc` some other way should be given `-j$CI_RUNNER_VCPUS`.
 
 `/tmp`, `$HOME` and `_work` are the container's own paths on its 50 GB disk.
+
+### Services on Fargate
+
+A job on `ci-fargate-spot` or `ci-fargate`, on `x64`, can declare `services:`
+if its `runs-on` also carries the label `ci-services`:
+
+```yaml
+jobs:
+  tests:
+    runs-on: [self-hosted, ci-fargate-spot, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-tests-${{ strategy.job-index }}"]
+    timeout-minutes: 30
+    services:
+      redis:
+        image: public.ecr.aws/docker/library/redis:7-alpine
+        ports: ['6379:6379']
+    steps:
+      - run: |
+          exec 3<>"/dev/tcp/localhost/$PORT"
+          echo PING >&3
+          head -1 <&3     # +PONG
+        env:
+          PORT: ${{ job.services.redis.ports['6379'] }}
+```
+
+- **A service is at `localhost`**, at the port it declares, from the steps and
+  from the other services. Its name (`redis`) doesn't resolve.
+- **`ports:`** takes `6379:6379` or `6379`; both give 6379. The two numbers
+  can't differ, and two services can't share a port.
+- **`image:`** is any public image. Prefer the copies of Docker's official
+  images at `public.ecr.aws/docker/library/`: Docker Hub limits how many images
+  an address may pull without an account. Image and ports take expressions, and a
+  service whose image is empty is left out.
+- **The size label is shared**: the job and its services run on its vCPUs and
+  memory.
+- **A service that stops doesn't stop the job.** GitHub doesn't wait for a
+  service to be ready, only started, so a step that needs it at once should try
+  again for a few seconds.
+- **It starts later** than a Fargate job without services: about a minute from
+  queued to the first step.
+
+Not supported: `env`, `options` (health checks included), `volumes`,
+`command`, `entrypoint` and `credentials` of a service, UDP, a service named
+`runner`, `container:` and `arm64`. A job that uses one fails before its first
+step; run it on `ci-spot` or `ci-ondemand`, where services run in Docker and
+`ci-services` changes nothing. Without the label, a Fargate job that declares
+`services:` fails on the missing Docker daemon.
 
 **Deploy jobs** keep their AWS access as before (typically GitHub OIDC into the
 repo's own role). A trust policy that pins `runner_environment: github-hosted`

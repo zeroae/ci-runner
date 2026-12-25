@@ -20,10 +20,11 @@ async function startEmulator() {
   const proc = spawn('aws-emulator', ['-p', '0', '-a', 'off', '-t', 'off', '--idle-timeout', '300'], { stdio: ['ignore', 'pipe', 'inherit'] });
   let endpoint;
   let ca;
+  let caFile;
   // The startup line names the endpoint and its CA.
   for await (const line of readline.createInterface({ input: proc.stdout })) {
     const m = line.startsWith('{') && JSON.parse(line).fields;
-    if (m && m.endpoint_url) { endpoint = m.endpoint_url; ca = fs.readFileSync(m.ca_file); break; }
+    if (m && m.endpoint_url) { endpoint = m.endpoint_url; caFile = m.ca_file; ca = fs.readFileSync(caFile); break; }
   }
   proc.stdout.resume();
 
@@ -63,13 +64,59 @@ async function startEmulator() {
     return r.text;
   }
 
+  // CloudFormation speaks the query protocol too; the answer is the operation's
+  // result, as the SDK gives it.
+  async function cloudformation(op, input = {}) {
+    const params = { Action: op, Version: '2010-05-15' };
+    const flatten = (value, name) => {
+      if (Array.isArray(value)) value.forEach((v, i) => flatten(v, `${name}.member.${i + 1}`));
+      else if (value !== null && typeof value === 'object') for (const [k, v] of Object.entries(value)) flatten(v, name ? `${name}.${k}` : k);
+      else params[name] = value;
+    };
+    flatten(input, '');
+    const r = await call(new URLSearchParams(params).toString(), {
+      'content-type': 'application/x-www-form-urlencoded', authorization: auth('cloudformation'),
+    });
+    if (r.status >= 300) throw new Error(r.text);
+    return fromXml(r.text)[`${op}Response`][`${op}Result`] || {};
+  }
+
   return {
     ecs: json('ecs', 'AmazonEC2ContainerServiceV20141113', '1.1'),
     events: json('events', 'AWSEvents', '1.1'),
     sqs: json('sqs', 'AmazonSQS', '1.0'),
+    secretsmanager: json('secretsmanager', 'secretsmanager', '1.1'),
     ec2,
+    cloudformation,
+    // What the AWS CLI needs in its environment to talk to the emulator. A test
+    // that can ask the emulator itself does: the CLI takes seconds to start on a
+    // busy machine.
+    cliEnv: {
+      AWS_ENDPOINT_URL: endpoint, AWS_CA_BUNDLE: caFile, AWS_REGION: 'us-east-1',
+      AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test',
+    },
     stop: () => proc.kill('SIGTERM'),
   };
+}
+
+// The query protocol's XML as an object: an element holding only `member`s is a
+// list, one holding no element is a string (an empty list reads as '').
+function fromXml(xml) {
+  const text = (s) => s.replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => ({ lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' })[e]);
+  const root = { children: [] };
+  const open = [root];
+  for (const [, close, name, empty, chars] of xml.replace(/<\?.*?\?>/g, '').matchAll(/<(\/?)([\w:.-]+)[^>]*?(\/?)>([^<]*)/g)) {
+    if (close) { open.pop(); continue; }
+    const node = { name, children: [], text: chars };
+    open.at(-1).children.push(node);
+    if (!empty) open.push(node);
+  }
+  const value = ({ children, text: chars = '' }) => {
+    if (!children.length) return text(chars);
+    if (children.every((c) => c.name === 'member')) return children.map(value);
+    return Object.fromEntries(children.map((c) => [c.name, value(c)]));
+  };
+  return value(root);
 }
 
 const idIn = (xml, tag) => xml.match(new RegExp(`<${tag}>([^<]+)</${tag}>`))[1];

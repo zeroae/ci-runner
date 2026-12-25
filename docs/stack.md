@@ -6,9 +6,12 @@ One CloudFormation stack, `ci-runner`, in `zeroae-code` / `us-east-1`.
 
 ```
 template.yaml               source template (valid YAML, with inline markers)
-functions/<name>.js         one Lambda each: one CommonJS file, no npm deps
+functions/<name>.js         one Lambda each: one CommonJS file, no npm deps. cloud-config.js,
+                            services.js and unpack.js are the launcher's, bundled into it
 test/<name>.test.js         node --test tests, run against functions/<name>.js
 scripts/build-template.js   template.yaml -> build/template.yaml (git-ignored)
+patched-runner/             GitHub's runner with our patch, for service jobs: the patch, the
+                            task's start script and hook, their tests, build and publish
 ```
 
 ## Adding a Lambda
@@ -17,7 +20,8 @@ scripts/build-template.js   template.yaml -> build/template.yaml (git-ignored)
    built-ins, plus `@aws-sdk/*` (shipped with the `nodejs22.x` runtime)
    required lazily inside `exports.handler`, never at the top of the file.
    The one exception is a local `require('./<other>.js')` on one line, which
-   the build bundles in (the launcher bundles `cloud-config.js` this way). If
+   the build bundles in (the launcher bundles `cloud-config.js` and
+   `services.js` this way). If
    the file sets `module.exports = {...}`, export the handler with
    `module.exports.handler = ...`, not `exports.handler`.
 2. Put the logic behind a `createHandler(deps)` factory that takes its
@@ -165,13 +169,31 @@ terminated.
    **2 hours** ago. Every task in the stack's cluster counts, a hand-run one
    too.
 4. Removes each runner in the group that is `offline`, not busy, and has no
-   instance or task (see below). A GitHub failure doesn't stop steps 2 and 3,
-   but fails the run; an ECS failure fails it after step 2, before any
-   registration is removed.
+   instance or task (see below). One that GitHub refuses to remove is logged, and
+   doesn't keep the others; one already gone (`404`) is no failure.
+5. Deletes each **job stack** (see "A service job") that is over **10 minutes**
+   old and has no task, or whose task has stopped. A task told to stop counts
+   until it is `STOPPED`, so for this step the sweeper also lists the tasks whose
+   desired status is `STOPPED`. The 10 minutes are longer than the launcher can
+   run (450 s), so no launch is still about to start the task. Only this deletes
+   job stacks, and a finished job's stack lasts up to 10 minutes longer than its
+   task.
 
-Runners are listed before instances and tasks are, so a runner whose
-machine launches in between is still seen with it. The run returns
-`{terminated, stopped, removed}`.
+CloudFormation deletes a stack after the run has ended. If that fails, the stack
+is `DELETE_FAILED`: the next run deletes it again, and its log line names the
+stack and the reason. A stack that was never finished is deleted as any other.
+
+A failure on GitHub (steps 1 and 4) or CloudFormation (step 5) is logged and
+doesn't stop the other steps, but fails the run. A failure in step 2 or 3, on EC2
+or ECS, ends the run there, before any registration or stack is removed.
+
+A slow GitHub mustn't take all of the run's 60 s from step 5. So a call to GitHub
+is given up after 10 s, and step 4 starts no removal later than 35 s into the run:
+it logs how many registrations it leaves for the next one.
+
+Runners and job stacks are listed before tasks are (and runners before
+instances), so one whose machine launches in between is still seen with it. The
+run returns `{terminated, stopped, removed, deleted}`.
 
 Its role allows `GetSecretValue` on the secret, `ec2:DescribeInstances`, and
 `ec2:TerminateInstances` only on instances whose `aws:ResourceTag/ci-runner:stack`
@@ -179,6 +201,13 @@ is the stack's name. A `TerminateInstances` naming an untagged instance, or
 another stack's, is denied. On ECS it allows `ecs:ListTasks` with the
 condition `ecs:cluster` = the cluster, and `ecs:DescribeTasks`/`ecs:StopTask`
 only on the cluster's tasks (`task/<cluster>/*`).
+
+For job stacks it allows `cloudformation:DeleteStack` on stacks named
+`${stack}-job-*` only. CloudFormation deletes what is in a stack with the
+sweeper's rights, so the role also allows, to CloudFormation alone
+(`aws:CalledViaLast`), deleting the secret of that name and deregistering a task
+definition. AWS can scope neither that last action nor listing the stacks
+(`DescribeStacks` with no name, which also takes `ListStacks`), so both are on `*`.
 
 ### How a runner finds its instance
 
@@ -195,9 +224,9 @@ Whatever launches a runner (`scripts/hand-launch.sh`, the launcher) must:
 
 Every instance not yet `terminated` counts, so a runner whose instance is
 shutting down is removed on a later run. A task counts until it is told to
-stop: the sweeper lists only tasks whose desired status is `RUNNING`, so a
-runner whose task the sweeper stops is removed on the next run. (ECS itself
-keeps a stopped task's tags readable through `DescribeTasks`.)
+stop: for registrations the sweeper looks only at tasks whose desired status is
+`RUNNING`, so a runner whose task the sweeper stops is removed on the next run.
+(ECS itself keeps a stopped task's tags readable through `DescribeTasks`.)
 
 ## Launching for queued jobs: webhook, queue, launcher
 
@@ -216,7 +245,8 @@ App's webhook points at), for each delivery:
 6. Ignores (`200`) actions other than `queued`, and jobs outside the label
    contract (case-insensitive): `self-hosted`, exactly one of
    `ci-spot`/`ci-ondemand`/`ci-fargate-spot`/`ci-fargate`, exactly one size label (`ci-cpu-2`, `-4`, `-8`,
-   `-16`), exactly one of `x64`/`arm64`, and optionally `linux`. None has a
+   `-16`), exactly one of `x64`/`arm64`, and optionally `linux` and `ci-services`, the
+   **service label**, once. None has a
    default: a missing size or architecture label, an unknown `ci-cpu-*`, or
    both `x64` and `arm64`, are outside it. A job label (below) is required on
    top, and checked once the rest passes: a job with none is ignored (`200`,
@@ -230,7 +260,9 @@ App's webhook points at), for each delivery:
    `job label over 255 characters`.
 7. Enqueues `{repo, job_id, run_id, head_sha, job_name, label, vcpus, arch,
    labels, installation_id}` (`label` is the capacity label, lower case;
-   `vcpus` is 2, 4, 8 or 16; `arch` is `x64` or `arm64`) and answers `202`.
+   `vcpus` is 2, 4, 8 or 16; `arch` is `x64` or `arm64`), plus `services: true`
+   for a job with the service label, and answers `202`. A message without
+   `services` is an ordinary job.
 
 **The job label** (ADR-0004). A job must carry one label unique to it,
 `ci-job-<run_id>-<run_attempt>-<job key>-<matrix index>`, compared
@@ -321,7 +353,12 @@ running on it). Until ADR-0004 the webhook repaired swaps instead (ADR-0003).
 Its role allows `GetSecretValue` on the secret, `SendMessage` on the queue and
 `lambda:InvokeFunction` on the notifier, and nothing on EC2 or ECS.
 
-**The queue** `${stack}-jobs` has a 120 s visibility timeout. A message that
+**The queue** `${stack}-jobs` has a 600 s visibility timeout, longer than the
+launcher's 450 s, or a service job's message would be delivered again while the
+launcher still holds the job. A message the launcher fails comes back after 120 s
+all the same: the launcher sets that on the message itself (`RETRY_SECONDS`, with
+`ChangeMessageVisibility`). Only one whose launcher crashed or ran out of time
+waits the 600 s. A message that
 fails 5 receives goes to `${stack}-jobs-dlq` (kept 14 days). The outputs are
 `JobQueueUrl` and `JobDeadLetterQueueUrl`.
 
@@ -371,13 +408,17 @@ failures per message), for each job:
    a 60 s delay and consumes the original, so waiting doesn't count towards
    the dead-letter queue. Nothing is minted. A job that brings the sum exactly
    to the budget launches. It's a soft budget: messages checked at the same
-   moment can overshoot it. A shutting-down instance no longer counts.
+   moment can overshoot it. For service jobs that moment lasts minutes: such a
+   job's task, and so its vCPUs, appear only once GitHub has given the job to the
+   launcher (up to 180 s) and its job stack is made (about 10 s), and any job
+   checked in between doesn't count it. A shutting-down instance no longer counts.
    A Fargate job counts the cluster's tasks instead (see "The Fargate
    capacities").
 5. Looks up the `RunnerGroup` parameter's group id by name (cached), and
    mints a JIT config with the job's labels. The runner is named
    `${stack}-<UTC YYYYmmddHHMMSS>-<job id>`, as the sweeper requires.
-6. For a Fargate job, runs one task (see "The Fargate capacities"). Otherwise
+6. For a Fargate job, runs one task (see "The Fargate capacities"), or, with
+   `services: true`, a task made for the job (see "A service job"). Otherwise
    renders the `#cloud-config` and launches one instance as in "Launching one
    by hand": Spot `capacity-optimized` for `ci-spot`, On-Demand `lowest-price`
    for `ci-ondemand`, at the job's size, from the launch template and the
@@ -390,7 +431,9 @@ failures per message), for each job:
    `ci-runner:stack`. The `launched` log line carries `label`, `vcpus` and
    `arch`.
 7. If no instance or task launches, it removes the registration it just
-   minted and fails the message, which comes back 120 s later.
+   minted and fails the message, which comes back 120 s later. A service job
+   that was already accepted is failed on GitHub instead, and its message
+   consumed: GitHub never queues it again.
 
 **The check that follows (#51).** Every launch, and every check that finds the
 job still queued and served, sends the job's own message again, delayed 300 s
@@ -445,7 +488,8 @@ allows `ecs:RunTask` on the two task definitions in the stack's cluster
 `ecs-tasks.amazonaws.com`, `ecs:TagResource` only while creating
 (`ecs:CreateAction: RunTask`), and `ecs:ListTasks`/`ecs:DescribeTasks` on the
 cluster (for the budgets). It has no other `iam:PassRole`. All four conditions
-hold live (checked 2026-11-14 with one job on each Fargate capacity).
+hold live (checked 2026-11-14 with one job on each Fargate capacity). What it
+may do for a service job is under "A service job".
 
 Its permissions boundary is the account's `ZAEPowerUserBoundary`, not
 `PowerUserAccess` like every other role: `RunTask` passes the task
@@ -461,7 +505,7 @@ are granted to `CreateFleet` without one. `RunInstances` keeps the condition.
 
 `ci-fargate-spot` (Fargate Spot) and `ci-fargate` (Fargate On-Demand) run a
 job in a Fargate task: no instance to boot, no host to clean up, and **no
-Docker daemon** (ADR-0001). The template's Fargate resources:
+Docker daemon** (ADR-0002-001). The template's Fargate resources:
 
 - **`RunnerCluster`**, named after the stack, with the `FARGATE` and
   `FARGATE_SPOT` capacity providers and no default strategy.
@@ -479,7 +523,8 @@ Docker daemon** (ADR-0001). The template's Fargate resources:
   (`ECS_CONTAINER_METADATA_URI_V4`) is there, and holds no credentials.
 - **`RunnerExecutionRole`**, `PowerUserPB-${stack}-runner-exec`, which ECS
   uses to start a task and the job never sees: `ecr:GetAuthorizationToken`,
-  the pull calls on `ImageRepository` only, and writing to the log group.
+  the pull calls on `ImageRepository` only, writing to the log group, and
+  reading the service jobs' secrets (`${stack}-job-*`).
 - **`RunnerTaskLogGroup`**, `/ecs/${stack}-runner`, kept 7 days: the runner's
   output (`Listening for Jobs`, `Running job`), one stream per task
   (`runner/runner/<task id>`).
@@ -559,6 +604,128 @@ other's budgets.
 **A task's lifecycle** is an instance's: the sweeper stops it 2 hours after
 launch and keeps its runner's registration while it lives, and the notifier
 reports a Fargate Spot reclaim (below).
+
+## A service job
+
+A job on a Fargate capacity that carries `ci-services` runs in one task with its
+service containers beside the runner, and reaches them on `localhost`
+([ADR-0002-001](adr/0002-001-services-run-as-sidecars-on-fargate.md),
+[ADR-0002-002](adr/0002-002-patched-runner-accepts-service-jobs.md)). ECS fixes a
+task's containers when it starts, but GitHub gives a job's services only to the
+runner that accepts the job. So the launcher accepts the job itself, with the
+patched runner (below), makes a task for it, and hands the job over: the
+**handoff**. On an EC2 capacity the label changes nothing.
+
+**The service module**, `functions/services.js`, holds all of it, behind one
+call. The launcher makes it after its ordinary checks and after it mints the
+runner's registration:
+
+```js
+createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
+  -> launchServiceJob({ name, runnerId, jitConfig, arch, request, readJob, remaining })
+  -> { handoff, why, unreported, task, version } | { failure, unassigned }
+```
+
+- `name`, `runnerId` and `jitConfig` are the registration; `request` is the
+  ordinary `RunTask` without a task definition and a command; `readJob` reads
+  the job from GitHub; `remaining` gives the milliseconds the launcher has left.
+- `handoff` is the answer for a job GitHub gave to this runner, whatever became of
+  it: `taken over`, `cancelled`, `failed` or `not seen` (below), with `why` for the
+  last two. `task` is the task's ARN, if one was started, and `version` the
+  patched runner's. GitHub never queues such a job again, so the message is never
+  retried; a job that failed has already been failed on GitHub, with `why` as the
+  message on the job, or has `unreported: true`.
+- `failure` is the reason a job was not accepted, which GitHub still has queued:
+  the launcher unregisters the runner and retries the message, as for any job.
+  `unassigned` marks a job GitHub gave to no runner in 180 s, one held behind a
+  concurrency group, or whose runner took another job (a swap, ADR-0004): the
+  launcher unregisters the runner and tries again at the next check, 5 minutes on,
+  without spending one of the message's 5 receives. That other job is failed: with
+  a message that asks for a job label, unless it is refused for its services.
+  When the 180 s end, the patched runner is stopped before GitHub is asked for the
+  last time, so that this job can't be given to it unseen: one that GitHub shows
+  with the runner's id, whatever its status, is carried on with, or is a `failed`
+  or `cancelled` handoff. If GitHub can't be read then, `failure` says so, and the
+  message is retried.
+
+What it does, in order:
+
+1. Reads `live` and fetches that version's `launcher.tar.gz`, once per copy of
+   the launcher, at that copy's first service job, so ordinary jobs never wait for
+   it. The task gets the same version, whatever `live` says by then.
+2. Starts the patched runner in a private folder under `/tmp`, removed when the
+   call ends, with an environment of `PATH`, `HOME`, `TMPDIR`, `CI_HANDOFF_DIR` and
+   one .NET setting: no AWS credentials.
+3. Reads the job's services as GitHub evaluated them. `refusal()` is the one place
+   that decides what isn't supported: it returns the message the job is failed
+   with, which names the service and the setting, never a value. A setting it
+   doesn't know is refused too. It also keeps CloudFormation's `{{resolve:...}}` out of the template,
+   which would be resolved with the launcher's rights, so nothing a job declares
+   may reach the template without passing it.
+4. Creates the **job stack** and waits for it, about 10 s.
+5. Writes the job's secret: the assignment, the runner's configuration, and a link
+   to `task.tar.gz`, signed for 15 minutes.
+6. Checks that GitHub still has the job in progress on this runner, then calls
+   `RunTask`. A job cancelled by then gets no task.
+7. Tells the patched runner to release its session, and looks at the task and the
+   job every 3 s until a step has started on this runner. Until then the patched
+   runner keeps renewing the job. A task that ends first (a wrong image name, no
+   capacity) fails the job with ECS's reason. One told to stop but still running,
+   as in a Spot reclaim's 2-minute warning, has not ended.
+
+**A cancelled job** is reported to GitHub by whichever runner has the session: the
+patched runner until step 7, the task's own after. If the patched runner reported
+it just as the task started, the task's runner finds the job gone and exits.
+
+**The job stack** is `${stack}-job-<stamp>-<job id>`: the runner's name with
+`-job` after the main stack's. Its secret and its task definition's family have
+the same name, and the task's `startedBy` too. Its tags are five of the task's, as
+`STACK_TAGS` lists them: `ci-runner:stack`, `ci-runner:runner`, `ci-runner:repo`,
+`ci-runner:job-id` and `ci-runner:run-id`. A stack and its task have the same
+`ci-runner:runner`, which no other launch has.
+
+- `Secret` is created empty and written after, so nothing secret is in the
+  template, which anyone who can read the stack can read.
+- `TaskDefinition` has the runner's container, `runner`, and one container per
+  service, named after its id. `runner` is essential and the services are not: a
+  service that stops doesn't stop the job, and the task ends with the runner.
+  Everything logs to the Fargate runners' log group, a service in the stream
+  `runner/<service id>/<task id>`.
+- A stack that fails is left as it is (`OnFailure: DO_NOTHING`): only the sweeper
+  deletes job stacks.
+
+**The task** has the tags, size, network, disk and environment of an ordinary
+one, so the budgets, the sweeper and the reclaim report find it the same way.
+Its `runner` container's first process is a short script (`START`) that caps
+cargo's jobs through the image's wrapper, downloads and unpacks `task.tar.gz` over
+the image's own runner, and turns into `start.py`. The secret is only ever in that
+process's environment, and `start.py` drops it, so a step finds it in no process.
+That is why the wrapper doesn't stay around, and why the task has no init process,
+as an ordinary one has: either would keep the secret where a step can read it.
+
+Measured live on 2026-12-24, on `ci-fargate-spot` with 2 vCPUs: 48 to 77 s from
+queued to the first step in 4 service jobs, against 24 to 30 s in 3 ordinary ones.
+In those service jobs a step found neither the secret nor the signed link in any
+process's environment or command line.
+
+**Permissions.** The launcher may read the runner bucket; create and read stacks
+named `${stack}-job-*`; have CloudFormation, and only it (`aws:CalledViaLast`),
+create the secret and register the task definition of that name; write that secret,
+but not read it; and run that task definition in the stack's cluster. It may delete
+none of them. Only the execution role reads the secrets.
+
+**Its log** has one line per accepted job, `{repo, job_id, handoff, why,
+unreported, task, version}`:
+
+| `handoff` | Meaning |
+|---|---|
+| `taken over` | a step started in the task |
+| `cancelled` | GitHub ended the job as cancelled before the launcher saw a step start |
+| `failed` | lost before its first step, for the reason in `why`. With `unreported`, the reason may not be on the job in GitHub, which fails one still in progress about 10 minutes later. |
+| `not seen` | no step had started 60 s before the launcher's time ran out. The job is left to its task, which can take it over for about 10 minutes more |
+
+The ordinary `launched` line follows `taken over` and `not seen`. The runbook's
+"Read the logs" has the query that counts them.
 
 ## Reporting a Spot reclaim: the notifier
 
@@ -709,6 +876,95 @@ it is on `main`. Make an `image/` change its own commit, and land it on
 `main` before anything that needs it live. An integration branch that
 carries such commits (cherry-picked to `main`, then merged back) lands with
 a merge commit: a rebase would re-resolve every one of those conflicts.
+
+## The patched runner
+
+`patched-runner/` builds GitHub's runner with a patch of ours, so that a job
+can be accepted in one place and run in a task that starts later
+([ADR-0002-002](adr/0002-002-patched-runner-accepts-service-jobs.md)). The
+launcher uses it for service jobs (see "A service job"). The runbook's "Publish or roll back the patched runner"
+has the commands.
+
+- **`release.env`** names the GitHub release: version, commit and the x64
+  archive's SHA-256. The build checks all three.
+- **`listener.patch`** touches only the listener. Its logic is in the new file
+  `Handoff.cs`, called from `Runner.cs` and `JobDispatcher.cs`; its tests are
+  `HandoffL0.cs`, inside GitHub's own suite.
+- **`start.py`** and **`hook.js`** run in the task (below).
+- **`build.sh`** makes a version, **`publish.sh`** publishes it.
+  `.github/workflows/patched-runner.yml` tests and builds it on the pull
+  requests that touch it.
+
+**A version** is two files, because the listener runs without the worker and
+is a quarter of the size. Everything in them is GitHub's own build, but for
+our `Runner.Listener.dll` and `handoff/`:
+
+| Object in `RunnerBucketName` | Holds |
+|---|---|
+| `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
+| `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
+| `live` | the live version's name and a newline, such as `2.339.1-0123456789ab` |
+
+`functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
+`tar` or `gzip`. Downloading and unpacking it takes a new copy at 1,536 MiB
+about 1.5 s (ten copies, 2026-12-24: 1.5 to 1.9 s) and 410 MB of memory.
+
+**Holding a job.** Run `<root>/bin/Runner.Listener run --jitconfig <config>`
+with `CI_HANDOFF_DIR` naming an empty folder, and with
+`DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` where there is no ICU, as in Lambda.
+The runner's root is the folder that holds `bin/`: it writes `.runner`,
+`.credentials` and `.credentials_rsaparams` there, so each job needs its own
+root. It never starts a worker. The two sides talk through files in the folder:
+
+| File | Written by | Meaning |
+|---|---|---|
+| `ready` | runner | the job is accepted and renewed once; `services` and `job` can be read |
+| `services` | runner | JSON: `{container, services: [{id, image, ports, settings}], error}` |
+| `job` | runner | the assignment, for the task. It holds the job's secrets |
+| `renewed` | runner | the time the assignment now lasts until, ISO 8601 in UTC; rewritten every minute |
+| `release` | launcher | the task was accepted by ECS: close the GitHub session, keep renewing |
+| `failed` | launcher | give up: report the job failed with this file's text |
+| `done` | launcher | the task has taken over: stop renewing and exit |
+| `stopped` | runner | the job is no longer held here |
+
+Write `failed` under another name and rename it, so the runner never reads
+half a message; the runner writes its own files that way.
+
+In `services`, GitHub's evaluator has run, with the contexts the worker gives
+it. `container` says whether the job declares `container:`. `ports` are as
+declared (`6379:6379` or `6379`). `settings` names the other settings a service
+uses (`command`, `credentials`, `entrypoint`, `env`, `options`, `volumes`) and
+never gives a value. A service whose image is empty is left out, as GitHub
+does. If the services don't evaluate, `error` is GitHub's message, with the
+job's secrets masked. The runner refuses nothing itself: what is unsupported is
+the launcher's to decide.
+
+GitHub sends a cancellation to the open session. Until `release` that is this
+runner's, which then reports the job cancelled; after it, the task's. A
+renewal that fails is tried again until 5 minutes past the assignment's end.
+
+**Resuming it in the task.** Unpack `task.tar.gz` and run `handoff/start.py`,
+with two variables:
+
+- `WORKER_BOOTSTRAP`, the job's secret: base64 of gzip of a JSON object with
+  `job` (the file's text) and `.runner`, `.credentials` and
+  `.credentials_rsaparams` (each file's base64). Other keys are ignored. The
+  script removes it from the environment, so no step inherits it. Make the
+  script the container's entry point: a wrapper that starts it would keep the
+  secret in its own environment, which a step can read in `/proc`.
+- `SERVICE_LAYOUT`, the `services` array the task was built from.
+
+The start script puts the files back, then becomes the runner, whose exit
+status is the task's. Before the first step the worker runs `hook.js` in place
+of Docker. It fails the job unless the services the worker evaluated have the
+same images and ports, in the same order, as `SERVICE_LAYOUT`; otherwise it
+tells the worker their ports, so `job.services.<id>.ports['6379']` works for
+both forms. It doesn't wait for a port to answer.
+
+**The bucket**, `RunnerBucket` (`${stack}-runners-<account id>`): SSE-S3, all
+public access blocked, no expiry, `DeletionPolicy: Retain`. Its policy refuses
+a write under `versions/` that carries no `If-None-Match`, so nobody can
+overwrite a published file.
 
 ## The artifact store
 

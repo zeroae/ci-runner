@@ -26,7 +26,7 @@ The `runs-on` label that picks a CI runner's CPU architecture: `x64` or `arm64`.
 A CI runner's capacity, size and architecture together. Runners of the same shape are interchangeable.
 
 **Label contract**:
-The labels a job must carry to be served: `self-hosted`, exactly one capacity label, exactly one size label and exactly one architecture label, plus `linux` if the job wants it, and a job label. Nothing else is allowed. It holds on every capacity.
+The labels a job must carry to be served: `self-hosted`, exactly one capacity label, exactly one size label and exactly one architecture label, plus `linux` if the job wants it, the **service label** if it declares **service containers**, and a job label. Nothing else is allowed. It holds on every capacity.
 
 **Job label**:
 The `runs-on` label unique to one job: `ci-job-<run_id>-<run_attempt>-<job key>-<matrix index>`. The CI runner launched for the job registers with it, so it can take no job with another job label. The job key is written by hand, since `github.job` is empty inside `runs-on`.
@@ -36,8 +36,22 @@ _Avoid_: run label (that names a run, shared by its jobs)
 A CI runner taking a queued job other than the one it was launched for. GitHub gives a job only to a runner whose labels include all of the job's, and each runner carries its own job's job label, so no job that carries one can swap. A job of our shape without one gets no runner of its own but can still take another job's, so swaps end only once every such job carries its label. The webhook logs a swap as an anomaly, and repairs nothing.
 
 **Fargate capacity**:
-Fargate Spot or Fargate On-Demand, the two capacities with no Docker daemon. A job that picks one promises not to use Docker.
+Fargate Spot or Fargate On-Demand, the two capacities with no Docker daemon. A job that picks one promises not to use Docker, except to declare **service containers**.
 _Avoid_: Fargate pool
+
+**Service container**:
+A container a job declares under `services:`, such as a database. It runs beside the job's steps and is gone when the job ends.
+_Avoid_: container job (that is `container:`, where the steps themselves run inside an image), companion task
+
+**Service job**:
+A job on a **Fargate capacity** that declares **service containers**. On an EC2 capacity, a job with services is an ordinary job.
+
+**Service label**:
+The `runs-on` label `ci-services`, which says a job declares **service containers**. A **service job** must carry it; on an EC2 capacity it changes nothing.
+
+**Handoff**:
+Passing a **service job** that GitHub has already assigned from the launcher to the job's own task, without GitHub seeing a change of **CI runner**.
+_Avoid_: reassignment, takeover
 
 **vCPU budget**:
 The most vCPUs that the CI runners of one capacity may hold at once. A job that would go over it waits.

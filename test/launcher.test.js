@@ -306,6 +306,27 @@ test('a failed launch removes the registration, deletes the version, and retries
   assert.ok(logs.some((l) => /InsufficientInstanceCapacity/.test(l)));
 });
 
+test('a failed launch that outlasts the installation token removes the registration with a new one', async () => {
+  for (const status of [201, 500]) {
+    let clock = T0;
+    const gh = fakeGitHub();
+    const ec2 = fakeEc2();
+    ec2.createFleet = async () => { clock = T0 + 3600e3; return { Instances: [], Errors: [{ ErrorCode: 'InsufficientInstanceCapacity', ErrorMessage: 'none' }] }; };
+    const removals = [];
+    const fetch = async (url, init) => {
+      const later = clock > T0;
+      if (later && url.endsWith('/access_tokens')) return { ok: status < 300, status, json: async () => ({ token: 'ghs_new', expires_at: new Date(clock + 3600e3).toISOString() }) };
+      if (init.method === 'DELETE') { removals.push(init.headers.authorization); return { ok: true, status: 204, json: async () => null }; }
+      return gh.fetch(url, init);
+    };
+    const { handler, logs } = setup({ gh: { fetch }, ec2, now: () => clock });
+    assert.deepEqual(await handler(sqsEvent(MSG)), { batchItemFailures: [{ itemIdentifier: 'm0' }] });
+    assert.deepEqual(removals, status === 201 ? ['Bearer ghs_new'] : []);
+    // GitHub refusing the token doesn't hide why the launch failed.
+    assert.ok(logs.some((l) => /InsufficientInstanceCapacity/.test(l)));
+  }
+});
+
 test('a missing runner group fails the message so it is retried', async () => {
   const { handler, ec2 } = setup({ gh: fakeGitHub({ groups: [{ id: 1, name: 'Default' }] }) });
   assert.deepEqual(await handler(sqsEvent(MSG)), { batchItemFailures: [{ itemIdentifier: 'm0' }] });
