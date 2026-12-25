@@ -52,7 +52,7 @@ jobs:
         env:
           PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
       # Before the installation, which would give a slow database time. Nothing here
-      # tries again: that the steps find it ready is part of what is proved.
+      # tries again, so a database that isn't ready yet fails the job.
       - name: The database takes connections at once
         run: exec 3<>"/dev/tcp/localhost/$PORT"
         env:
@@ -71,7 +71,7 @@ jobs:
           answer=$(psql -XAtc 'select 6 * 7')
           echo "the query answered $answer"
           test "$answer" = 42
-          if refusal=$(PGPASSWORD=wrong psql -XAtc 'select 1' 2>&1); then
+          if refusal=$(PGPASSWORD="not-$PGPASSWORD" psql -XAtc 'select 1' 2>&1); then
             echo "::error::Postgres took a wrong password, so the right one proves nothing"
             exit 1
           fi

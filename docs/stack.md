@@ -1057,7 +1057,7 @@ that a Spot reclaim can't fail it. It passes only if:
 
 - `CI_RUNNER_VERSION` is the version under test;
 - its service, a Postgres with a health check, takes a connection as soon as the steps
-  start. Nothing tries again, so a job that didn't wait for its services fails;
+  start. Nothing tries again, so a job that didn't wait for its services can fail;
 - the password from the canary repo's secret `POSTGRES_PASSWORD`, which the service got
   through `env:`, is taken for a query, and a wrong one is refused. The step connects to
   the task's own address, because the image asks for no password on `localhost`.

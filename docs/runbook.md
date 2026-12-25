@@ -819,7 +819,8 @@ then fails; do both again:
   it the job runs on the live version, and fails for that.
 - the workflow [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml)
   in the canary repo, in `.github/workflows/` on `main`. Copy it again when it
-  changes here: GitHub refuses to start a copy that lacks an input the proof sends.
+  changes here, before the next proof. An old copy can pass and prove less than this
+  one, and nothing says so. GitHub refuses only a copy that lacks an input the proof sends.
 - the canary repo's secret `POSTGRES_PASSWORD`, for the job's database. Each job has a
   new database, so any one line will do, and it can be changed at any time. This sets a
   random one and doesn't show it:
@@ -844,6 +845,10 @@ with no launcher restart:
 make runner-versions
 make runner-live VERSION=<version>
 ```
+
+On a version from before [#72](https://github.com/zeroae/ci-runner/issues/72), a job whose
+services set `env:`, `options:`, `command:`, `entrypoint:` or `volumes:` fails before its
+first step, and so does the proof.
 
 Going back marks the version you leave as **refused**: the weekly update never makes
 it live again. The mark is on that exact version, so a new GitHub release or a change
