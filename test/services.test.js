@@ -172,6 +172,20 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
 }
 
 const container = (definition, name) => definition.ContainerDefinitions.find((c) => c.Name === name);
+// The runner's own entry of the job's secret, as start.py reads it.
+const runnerEntry = (put) => JSON.parse(gunzipSync(Buffer.from(JSON.parse(put.SecretString).runner, 'base64')));
+// The environment ECS gives a container: its plain values, and those it reads
+// from the job's secret by their keys. A name may come from one of them only.
+function environment(t, name) {
+  const { Environment, Secrets } = container(t.definition(), name);
+  const secret = JSON.parse(t.of('putSecret')[0].SecretString);
+  const pairs = [
+    ...Environment.map((e) => [e.Name, e.Value]),
+    ...Secrets.map((e) => [e.Name, secret[/^\$\{Secret\}:([^:]+)::$/.exec(e.ValueFrom['Fn::Sub'])[1]]]),
+  ];
+  assert.equal(new Set(pairs.map(([n]) => n)).size, pairs.length, 'ECS refuses a name that is given twice');
+  return Object.fromEntries(pairs);
+}
 
 for (const [label, provider] of [['ci-fargate-spot', 'FARGATE_SPOT'], ['ci-fargate', 'FARGATE']]) {
   test(`a service job on ${label} runs in one task with its services, from its own stack`, async () => {
@@ -218,13 +232,73 @@ test('no container of the task has an AWS role, and only the runner gets the sec
   const d = t.definition();
   assert.ok(!('TaskRoleArn' in d), 'no task role: a job finds no AWS credentials');
   assert.equal(d.ExecutionRoleArn, ENV.EXECUTION_ROLE_ARN);
-  assert.deepEqual(container(d, 'runner').Secrets, [{ Name: 'WORKER_BOOTSTRAP', ValueFrom: { Ref: 'Secret' } }]);
+  assert.deepEqual(container(d, 'runner').Secrets, [{ Name: 'WORKER_BOOTSTRAP', ValueFrom: { 'Fn::Sub': '${Secret}:runner::' } }]);
   // An init process, or a shell that stayed, would keep it in /proc.
   assert.ok(!('LinuxParameters' in container(d, 'runner')));
   assert.match(container(d, 'runner').EntryPoint.at(-1), /\nexec handoff\/start\.py$/);
   for (const id of ['cache', 'web']) {
-    assert.deepEqual(Object.keys(container(d, id)).sort(), ['Essential', 'Image', 'LogConfiguration', 'Name'], id);
+    assert.deepEqual(Object.keys(container(d, id)).sort(), ['Environment', 'Essential', 'Image', 'LogConfiguration', 'Name', 'Secrets'], id);
+    assert.deepEqual(container(d, id).Secrets, []);
     assert.equal(container(d, id).LogConfiguration.Options['awslogs-group'], '/ecs/ci-runner-runner');
+  }
+});
+
+// Values that a shell, JSON or CloudFormation would change, or an empty one.
+const AWKWARD = {
+  POSTGRES_PASSWORD: 'hunter2 & "more" \'quotes\'', MULTILINE: '-----BEGIN-----\nline two\r\n\ttabbed\n', DOLLARS: '$HOME ${HOME} $(id) `id` $$ \\n',
+  RESOLVE: '{{resolve:secretsmanager:ci-runner/github-app}} ${AWS::AccountId}', ACCENTS: 'é 日本 🐘', SPACES: '  around  ', 'discovery.type': 'single-node-value',
+};
+
+test('each service gets its own env: values exactly as written, and never another\'s or the runner\'s', async () => {
+  const services = [
+    { ...redis, id: 'db', env: { ...AWKWARD, EMPTY: '' } },
+    { ...redis, id: 'web', ports: [], env: { POSTGRES_PASSWORD: 'of-the-web' } },
+    { ...redis, id: 'plain', ports: [] },
+  ];
+  const t = setup({ plan: { report: { services } } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.failed(), '');
+  const ours = { CI: 'true', GITHUB_ACTIONS: 'true' };
+  assert.deepEqual(environment(t, 'db'), { ...ours, ...AWKWARD, EMPTY: '' });
+  assert.deepEqual(environment(t, 'web'), { ...ours, POSTGRES_PASSWORD: 'of-the-web' });
+  assert.deepEqual(environment(t, 'plain'), ours);
+  assert.deepEqual(container(t.definition(), 'runner').Secrets.map((e) => e.Name), ['WORKER_BOOTSTRAP']);
+});
+
+test('a CI that the author sets wins, even an empty one, and GITHUB_ACTIONS is always true, as on EC2', async () => {
+  const services = [{ ...redis, id: 'a', env: { CI: 'mine', GITHUB_ACTIONS: 'ignored-value' } }, { ...redis, id: 'b', ports: [], env: { CI: '' } }];
+  const t = setup({ plan: { report: { services } } });
+  await t.deliver();
+  assert.deepEqual(environment(t, 'a'), { CI: 'mine', GITHUB_ACTIONS: 'true' });
+  assert.deepEqual(environment(t, 'b'), { CI: '', GITHUB_ACTIONS: 'true' });
+  assert.doesNotMatch(t.of('putSecret')[0].SecretString, /ignored-value/);
+});
+
+test('an env: value is in the job\'s secret and in nothing else sent to AWS or GitHub, nor in the log', async () => {
+  const values = Object.values(AWKWARD);
+  const nowhere = (t, but) => {
+    const sent = JSON.stringify([t.calls.filter(([op]) => op !== but), t.logs, t.sent, t.failed()]);
+    // As written, and as JSON would carry it inside a template or a log line.
+    for (const value of values) for (const form of [value, JSON.stringify(value).slice(1, -1)]) assert.ok(!sent.includes(JSON.stringify(form).slice(1, -1)), form);
+  };
+  const services = [{ ...redis, id: 'db', env: AWKWARD }];
+  const t = setup({ plan: { report: { services } } });
+  await t.deliver();
+  nowhere(t, 'putSecret');
+  // The hook is told the names, to compare.
+  const layout = JSON.parse(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value);
+  assert.deepEqual(layout, [{ id: 'db', image: 'redis', ports: ['6379'], env: Object.keys(AWKWARD) }]);
+  // Nor when the job fails, whoever refuses it.
+  for (const given of [
+    { plan: { report: { services: [{ ...services[0], options: AWKWARD.POSTGRES_PASSWORD }] } } },
+    { plan: { report: { services: [...services, { ...redis, id: 'x', image: '{{x}}' }] } } },
+    { plan: { report: { services: [{ ...services[0], env: { ...AWKWARD, BIG: 'x'.repeat(65536) } }] } } },
+    { plan: { report: { services } }, stack: ['CREATE_FAILED'] },
+  ]) {
+    const f = setup(given);
+    await f.deliver();
+    assert.notEqual(f.failed(), '');
+    nowhere(f);
   }
 });
 
@@ -247,7 +321,7 @@ test('the job stack is named after the main stack, its tags name both, and nothi
   assert.deepEqual(ops, ['createStack', 'putSecret', 'runTask']);
   const [put] = t.of('putSecret');
   assert.equal(put.SecretId, 'arn:secret');
-  const secret = JSON.parse(gunzipSync(Buffer.from(put.SecretString, 'base64')));
+  const secret = runnerEntry(put);
   assert.equal(secret.job, '{"token":"job-token"}');
   assert.equal(Buffer.from(secret['.credentials_rsaparams'], 'base64').toString(), 'content of .credentials_rsaparams');
 });
@@ -260,7 +334,7 @@ test('the launcher and the task use the same version, though the live one change
   await t.deliver();
   assert.deepEqual(t.of('s3.get'), ['live', `versions/${VERSION}/launcher.tar.gz`], 'read and fetched once per copy');
   for (const put of t.of('putSecret')) {
-    const { archive: link } = JSON.parse(gunzipSync(Buffer.from(put.SecretString, 'base64')));
+    const { archive: link } = runnerEntry(put);
     assert.equal(link, `https://signed.example/versions/${VERSION}/task.tar.gz?for=900`);
   }
 });
@@ -313,15 +387,23 @@ test('images from any registry, with or without a tag, and both forms of a port 
   const t = setup({ plan: { report: { services } } });
   await t.deliver();
   assert.deepEqual(t.definition().ContainerDefinitions.slice(1).map((c) => c.Image), images);
-  assert.deepEqual(JSON.parse(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value), services.map(({ settings, ...s }) => s));
+  assert.deepEqual(JSON.parse(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value), services.map(({ settings, ...s }) => ({ ...s, env: [] })));
 });
 
 // A job that can't run with its services: what it is failed with on GitHub.
 const cant = (why) => `This job can't run with its services on a Fargate capacity: ${why}. Use ci-spot or ci-ondemand instead.`;
+const TOO_LARGE = /^This job's secret is too large to hand over: \d{5,} bytes of at most 65,536\. The env: values of its services take \d+, the job itself \d+, compressed: its steps, env:, inputs and matrix\. Shorten them, or use ci-spot or ci-ondemand instead\.$/;
 const REFUSED = [
+  // An older patched runner reports each by its name only, `env` too.
   ...['env', 'options', 'volumes', 'command', 'entrypoint', 'credentials'].map((setting) => [
     `${setting}:`, { report: { services: [redis, { ...redis, id: 'db', ports: [], settings: [setting] }] } }, cant(`the service db sets ${setting}`),
   ]),
+  ...Object.entries({ options: '--health-cmd s3cret', volumes: ['s3cret:/data'], command: 's3cret', entrypoint: 's3cret' }).map(([setting, value]) => [
+    `${setting}: with its value`, { report: { services: [redis, { ...redis, id: 'db', ports: [], env: { A: 's3cret' }, [setting]: value }] } }, cant(`the service db sets ${setting}`),
+  ]),
+  // The names are in the template: see the image below.
+  ['a CloudFormation reference as a variable\'s name', { report: { services: [{ ...redis, env: { OK: 'x', '{{resolve:ssm:x}}': 's3cret' } }] } }, cant('the service cache sets env with a name that is not made of letters, digits, _, . and -')],
+  ['a variable with no name', { report: { services: [{ ...redis, env: { '': 's3cret' } }] } }, cant('the service cache sets env with a name that is not made of letters, digits, _, . and -')],
   ['several settings', { report: { services: [{ ...redis, settings: ['env', 'options'] }] } }, cant('the service cache sets env, options')],
   ['a setting nobody knows yet', { report: { services: [{ ...redis, settings: ['gpus'] }] } }, cant('the service cache sets gpus')],
   // A newer patched runner may report one in a field of its own.
@@ -336,7 +418,10 @@ const REFUSED = [
   ['container:', { report: { container: true } }, cant('container: needs Docker')],
   ['arm64', { report: { services: [redis] } }, cant('ci-services is not supported on arm64 yet'), { arch: 'arm64' }],
   ['services that don\'t evaluate', { report: { error: 'Unrecognized function' } }, 'GitHub could not evaluate this job\'s services: Unrecognized function'],
-  ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }, /^This job's secret is too large to hand over: \d{5,} bytes, compressed, of at most 65,536\. Use ci-spot or ci-ondemand instead\.$/],
+  ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }, TOO_LARGE],
+  ['env: values too large for the secret', { report: { services: [{ ...redis, env: { A: 'x'.repeat(40000), B: 'x'.repeat(26000) } }] } }, TOO_LARGE],
+  // 3 bytes each.
+  ['env: values too large in bytes, though not in characters', { report: { services: [{ ...redis, env: { A: '日'.repeat(22000) } }] } }, TOO_LARGE],
 ];
 // Together, since each mostly waits for its patched runner to start.
 test('a job that can\'t run with its services is failed on GitHub, gets no stack and no task, and is not retried', { concurrency: 8 }, (all) => Promise.all(

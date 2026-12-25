@@ -9,24 +9,24 @@ const os = require('node:os');
 const path = require('node:path');
 
 const inTask = [
-  { id: 'redis', image: 'redis:7', ports: ['6379:6379'] },
-  { id: 'web', image: 'nginx:stable', ports: ['80', '443/tcp'] },
+  { id: 'redis', image: 'redis:7', ports: ['6379:6379'], env: ['PASSWORD', 'EMPTY'] },
+  { id: 'web', image: 'nginx:stable', ports: ['80', '443/tcp'], env: [] },
 ];
 // A service as the worker sends it (HookInput.cs), with the settings it always sends.
-const service = (image, portMappings) => ({
+const service = (image, portMappings, environmentVariables = {}) => ({
   image, portMappings, dockerfile: null, entryPointArgs: [], entryPoint: null, workingDirectory: null,
-  createOptions: null, registry: null, environmentVariables: {}, systemMountVolumes: [], userMountVolumes: [],
+  createOptions: null, registry: null, environmentVariables, systemMountVolumes: [], userMountVolumes: [],
 });
-const asDeclared = () => [service('redis:7', ['6379:6379']), service('nginx:stable', ['80', '443/tcp'])];
+const asDeclared = () => [service('redis:7', ['6379:6379'], { EMPTY: '', PASSWORD: 's3cret' }), service('nginx:stable', ['80', '443/tcp'])];
 
-function hook(command, args) {
+function hook(command, args, layout = inTask) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-'));
   const responseFile = path.join(dir, 'response.json');
   // The worker creates the file empty, then reads it back.
   fs.writeFileSync(responseFile, '');
   const { status, stderr } = spawnSync(process.execPath, [path.join(__dirname, '..', 'hook.js')], {
     input: JSON.stringify({ command, responseFile, args, state: null }),
-    env: { ...process.env, SERVICE_LAYOUT: JSON.stringify(inTask) }, encoding: 'utf8',
+    env: { ...process.env, SERVICE_LAYOUT: JSON.stringify(layout) }, encoding: 'utf8',
   });
   const text = fs.readFileSync(responseFile, 'utf8');
   fs.rmSync(dir, { recursive: true });
@@ -49,12 +49,26 @@ test('services that differ from the task\'s stop the job, and the message names 
     [[{ ...redis, image: 'redis:8' }, web], /redis.*image.*redis:8.*redis:7/],
     [[{ ...redis, portMappings: ['6380:6379'] }, web], /redis.*ports.*6380:6379.*6379:6379/],
     [[web, redis], /redis.*image/],
+    [[{ ...redis, environmentVariables: { PASSWORD: 's3cret' } }, web], /redis.*env.*\["PASSWORD"\].*\["EMPTY","PASSWORD"\]/],
+    [[redis, { ...web, environmentVariables: { TOKEN: 's3cret' } }], /web.*env.*\["TOKEN"\].*\[\]/],
   ]) {
     const r = hook('prepare_job', { container: null, services });
     assert.equal(r.status, 1);
     assert.match(r.stderr, message);
+    assert.doesNotMatch(r.stderr, /s3cret/, 'names only');
     assert.equal(r.response, '');
   }
+});
+
+test('env: values are not compared: the task has no way to know them', () => {
+  const [redis, web] = asDeclared();
+  assert.equal(hook('prepare_job', { container: null, services: [{ ...redis, environmentVariables: { PASSWORD: 'other', EMPTY: 'x' } }, web] }).status, 0);
+});
+
+test('a task that an older launcher built, which refuses env:, says nothing of it', () => {
+  const layout = inTask.map(({ env, ...service }) => service);
+  const services = asDeclared().map((s) => ({ ...s, environmentVariables: {} }));
+  assert.equal(hook('prepare_job', { container: null, services }, layout).status, 0);
 });
 
 test('a job container or a container step is refused: there is no Docker on Fargate', () => {

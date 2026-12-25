@@ -23,11 +23,13 @@ before(async () => {
 });
 after(() => { if (aws) aws.stop(); });
 
+const SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:000000000000:secret:x';
 // A task definition as the template writes it, as ECS's own API takes it.
 const asEcs = (x) => {
   if (Array.isArray(x)) return x.map(asEcs);
   if (x === null || typeof x !== 'object') return x;
-  if (x.Ref) return x.Ref === 'AWS::Region' ? 'us-east-1' : 'arn:aws:secretsmanager:us-east-1:000000000000:secret:x';
+  if (x.Ref) return 'us-east-1';
+  if (x['Fn::Sub']) return x['Fn::Sub'].replace('${Secret}', SECRET_ARN);
   return Object.fromEntries(Object.entries(x).map(([k, v]) => [/^[A-Z]/.test(k) ? k[0].toLowerCase() + k.slice(1) : k, asEcs(v)]));
 };
 
@@ -39,7 +41,7 @@ async function launchJob(jobId, steps, running = async () => {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   const services = [
-    { id: 'cache', image: 'redis:7-alpine', ports: ['6379:6379'], settings: [] },
+    { id: 'cache', image: 'redis:7-alpine', ports: ['6379:6379'], settings: [], env: { 'a.dotted-name': 'x', EMPTY: '' } },
     { id: '_web-1', image: 'public.ecr.aws/nginx/nginx', ports: ['80'], settings: [] },
   ];
   let template;
@@ -96,8 +98,12 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
   assert.equal(taskDefinition.family, 'ci-runner-job-20261224120000-555');
   assert.equal(taskDefinition.taskRoleArn, undefined);
   assert.equal(taskDefinition.ephemeralStorage.sizeInGiB, 50);
+  const cache = taskDefinition.containerDefinitions.find((c) => c.name === 'cache');
+  assert.deepEqual(cache.secrets.map((s) => [s.name, s.valueFrom]), [['a.dotted-name', `${SECRET_ARN}:cache.a.dotted-name::`], ['EMPTY', `${SECRET_ARN}:cache.EMPTY::`]]);
   const { SecretString } = await aws.secretsmanager('GetSecretValue', { SecretId: 'ci-runner-job-20261224120000-555' });
-  assert.match(SecretString, /^H4sI/);
+  const { runner, ...values } = JSON.parse(SecretString);
+  assert.match(runner, /^H4sI/);
+  assert.deepEqual(values, { 'cache.a.dotted-name': 'x', 'cache.EMPTY': '' });
 });
 
 test('a task that ECS ends before the job\'s first step fails the job with ECS\'s reason', { skip }, async () => {

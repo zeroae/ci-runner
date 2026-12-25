@@ -14,7 +14,7 @@ const { unpack } = require('./unpack.js');
 const RUNNER = 'runner';
 // What the patched runner writes beside its bin/, and the task's needs back.
 const CONFIGURATION = ['.runner', '.credentials', '.credentials_rsaparams'];
-// The most a Secrets Manager secret holds.
+// The most a Secrets Manager secret holds, in bytes.
 const SECRET_LIMIT = 65536;
 
 // How often the patched runner's files, the job stack and GitHub are looked at.
@@ -79,8 +79,8 @@ function portProblem(declared) {
 // Why the job can't run with its services in one Fargate task, or nothing: the
 // message it is failed with, which names services and settings, never a value.
 // What passes here goes into a CloudFormation template, which would resolve a
-// {{resolve:...}} in it with the launcher's rights: so ids, images and ports
-// must be made of the characters such names have.
+// {{resolve:...}} in it with the launcher's rights: so ids, images, ports and the
+// names of variables must be made of the characters such names have.
 function refusal({ container, services, error }, arch) {
   // GitHub's own words, with the job's secrets masked.
   if (error) return `GitHub could not evaluate this job's services: ${error}`;
@@ -88,13 +88,15 @@ function refusal({ container, services, error }, arch) {
     if (arch !== 'x64') return `ci-services is not supported on ${arch} yet`;
     if (container) return 'container: needs Docker';
     const taken = new Map();
-    for (const { id, image, ports, settings, ...others } of services) {
+    for (const { id, image, ports, env = {}, settings, ...others } of services) {
       if (!/^[A-Za-z0-9_-]+$/.test(id) || id === RUNNER) return `a service can't be named ${id}`;
       if (!/^[A-Za-z0-9][\w.:/@-]*$/.test(image)) return `the image of the service ${id} is not a valid name`;
-      // The patched runner names every setting but image and ports in `settings`.
+      // The patched runner names in `settings` what it gives no value of: today
+      // credentials, and in an older one every setting but image and ports.
       // Anything else it says of a service is a setting this launcher doesn't know.
       const unsupported = [...settings, ...Object.keys(others)];
       if (unsupported.length) return `the service ${id} sets ${unsupported.join(', ')}`;
+      if (!Object.keys(env).every((name) => /^[\w.-]+$/.test(name))) return `the service ${id} sets env with a name that is not made of letters, digits, _, . and -`;
       const odd = ports.find((p) => portOf(p) === undefined);
       if (odd !== undefined) return `the service ${id} sets ports ${portProblem(odd)}`;
       for (const port of new Set(ports.map(portOf))) {
@@ -129,14 +131,38 @@ function endOf(task) {
   ].join('; ');
 }
 
+// The entry of the job's secret that the runner's container gets, and those of a
+// service: its env: values, by variable. An id has no dot, so no two are the same.
+// GITHUB_ACTIONS is left out: as in GitHub's runner, a service always gets ours.
+const RUNNER_ENTRY = 'runner';
+const entriesOf = ({ id, env = {} }) => Object.entries(env).filter(([name]) => name !== 'GITHUB_ACTIONS')
+  .map(([name, value]) => ({ name, entry: `${id}.${name}`, value }));
+
+// The job's secret: the runner's entry, and one for each env: value.
+function secretOf(bootstrap, services) {
+  const values = Object.fromEntries(services.flatMap(entriesOf).map(({ entry, value }) => [entry, value]));
+  const secret = JSON.stringify({ [RUNNER_ENTRY]: bootstrap, ...values });
+  const size = Buffer.byteLength(secret);
+  if (size > SECRET_LIMIT) {
+    throw new Error(`This job's secret is too large to hand over: ${size} bytes of at most 65,536. The env: values of its services take ${size - bootstrap.length}, `
+      + `the job itself ${bootstrap.length}, compressed: its steps, env:, inputs and matrix. Shorten them, or use ci-spot or ci-ondemand instead.`);
+  }
+  return secret;
+}
+
 // The job stack: the job's task definition, and the secret, which is empty
 // here. Whoever can read a stack can read its template, so nothing secret goes
-// in it.
+// in it: of an env: value, only the variable's name and the entry that holds it.
 function jobTemplate(name, services, { cpu, memory }, env) {
   const Tags = [{ Key: 'ci-runner:stack', Value: env.STACK_NAME }];
   const LogConfiguration = { LogDriver: 'awslogs', Options: {
     'awslogs-group': env.RUNNER_LOG_GROUP, 'awslogs-region': { Ref: 'AWS::Region' }, 'awslogs-stream-prefix': 'runner',
   } };
+  // ECS gives the container the value of one entry of the secret.
+  const fromSecret = (Name, entry) => ({ Name, ValueFrom: { 'Fn::Sub': `\${Secret}:${entry}::` } });
+  const layout = services.map(({ id, image, ports, env: values = {} }) => ({ id, image, ports, env: Object.keys(values) }));
+  // As GitHub's runner does on EC2 (DockerCommandManager.DockerCreate).
+  const always = (names) => [{ Name: 'GITHUB_ACTIONS', Value: 'true' }, ...(names.includes('CI') ? [] : [{ Name: 'CI', Value: 'true' }])];
   return {
     Description: 'One service job of ci-runner: its task definition and its secret.',
     Resources: {
@@ -152,10 +178,14 @@ function jobTemplate(name, services, { cpu, memory }, env) {
         ContainerDefinitions: [
           { Name: RUNNER, Image: env.RUNNER_IMAGE, Essential: true, LogConfiguration,
             EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', START],
-            Environment: [{ Name: 'SERVICE_LAYOUT', Value: JSON.stringify(services.map(({ id, image, ports }) => ({ id, image, ports }))) }],
-            Secrets: [{ Name: 'WORKER_BOOTSTRAP', ValueFrom: { Ref: 'Secret' } }],
+            Environment: [{ Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) }],
+            Secrets: [fromSecret('WORKER_BOOTSTRAP', RUNNER_ENTRY)],
             DependsOn: services.map(({ id }) => ({ ContainerName: id, Condition: 'START' })) },
-          ...services.map(({ id, image }) => ({ Name: id, Image: image, Essential: false, LogConfiguration })),
+          ...services.map((service) => {
+            const entries = entriesOf(service);
+            return { Name: service.id, Image: service.image, Essential: false, LogConfiguration,
+              Environment: always(entries.map((e) => e.name)), Secrets: entries.map((e) => fromSecret(e.name, e.entry)) };
+          }),
         ],
       } },
     },
@@ -224,7 +254,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         return has('ready');
       },
       services: () => JSON.parse(fs.readFileSync(path.join(files, 'services'), 'utf8')),
-      // The job's secret, as start.py reads it, with the task's archive.
+      // The runner's entry of the job's secret, as start.py reads it, with the task's archive.
       bootstrap: (archive) => gzipSync(JSON.stringify({
         job: fs.readFileSync(path.join(files, 'job'), 'utf8'), archive,
         ...Object.fromEntries(CONFIGURATION.map((f) => [f, fs.readFileSync(path.join(root, f), 'base64')])),
@@ -400,8 +430,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       const report = held.services();
       const refused = refusal(report, arch);
       if (refused) throw new Error(refused);
-      const secret = held.bootstrap(await s3.link(`versions/${version}/task.tar.gz`, LINK_SECONDS));
-      if (secret.length > SECRET_LIMIT) throw new Error(`This job's secret is too large to hand over: ${secret.length} bytes, compressed, of at most 65,536. ${ELSEWHERE}`);
+      const secret = secretOf(held.bootstrap(await s3.link(`versions/${version}/task.tar.gz`, LINK_SECONDS)), report.services);
 
       // <stack>-job-<stamp>-<job id>, from the runner's <stack>-<stamp>-<job id>.
       const stackName = `${env.STACK_NAME}-job${name.slice(env.STACK_NAME.length)}`;

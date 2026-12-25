@@ -2,9 +2,9 @@
 """Resume a service job in its own task: the task's start script.
 
 It sits in handoff/ of an unpacked version, beside the runner's bin/. The job
-comes in WORKER_BOOTSTRAP, the job's secret: base64 of gzip of a JSON object
-with `job` (the assignment, as text) and the runner's three configuration
-files, each base64. Other keys are ignored.
+comes in WORKER_BOOTSTRAP, the runner's entry of the job's secret: base64 of
+gzip of a JSON object with `job` (the assignment, as text) and the runner's
+three configuration files, each base64. Other keys are ignored.
 """
 import base64
 import gzip

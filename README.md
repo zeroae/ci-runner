@@ -181,6 +181,15 @@ jobs:
   images at `public.ecr.aws/docker/library/`: Docker Hub limits how many images
   an address may pull without an account. Image and ports take expressions, and a
   service whose image is empty is left out.
+- **`env:`** takes the same expressions as on EC2, `${{ secrets.X }}` included,
+  and each value arrives exactly as written, to that service only. Its values
+  are kept in a secret that is deleted soon after the job, and appear in no other
+  AWS setting and no log of ours. Every service also gets `CI=true`, unless its `env:` sets `CI`, and
+  `GITHUB_ACTIONS=true`. Two things differ from EC2: an empty value arrives as an
+  empty value, where GitHub's runner normally leaves the variable unset, and a
+  variable's name can hold only letters, digits, `_`, `.` and `-`. All the values
+  of a job, with the job itself compressed, must fit in 65,536 bytes; a job over
+  that fails before its first step.
 - **The size label is shared**: the job and its services run on its vCPUs and
   memory.
 - **A service that stops doesn't stop the job.** GitHub doesn't wait for a
@@ -189,7 +198,7 @@ jobs:
 - **It starts later** than a Fargate job without services: about a minute from
   queued to the first step.
 
-Not supported: `env`, `options` (health checks included), `volumes`,
+Not supported: `options` (health checks included), `volumes`,
 `command`, `entrypoint` and `credentials` of a service, UDP, a service named
 `runner`, `container:` and `arm64`. A job that uses one fails before its first
 step; run it on `ci-spot` or `ci-ondemand`, where services run in Docker and

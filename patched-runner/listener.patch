@@ -1,9 +1,9 @@
 diff --git a/src/Runner.Listener/Handoff.cs b/src/Runner.Listener/Handoff.cs
 new file mode 100644
-index 0000000..5564df4
+index 0000000..d482335
 --- /dev/null
 +++ b/src/Runner.Listener/Handoff.cs
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,234 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -36,6 +36,10 @@ index 0000000..5564df4
 +    // With CI_RESUME_JOB=1, the runner takes the job in .assigned-job as if GitHub had just sent it.
 +    internal sealed class Handoff
 +    {
++        // Where the task's runner sits, and its image's tool cache: `env:` may name them.
++        private const string TaskRoot = "/home/runner";
++        private const string TaskToolCache = "/opt/hostedtoolcache";
++
 +        private readonly string _dir;
 +
 +        private Handoff(string dir) => _dir = dir;
@@ -82,8 +86,8 @@ index 0000000..5564df4
 +        }
 +
 +        // What the launcher needs to know of the job's containers, as the worker will evaluate them.
-+        // Settings other than image and ports go by name only: their values can be secret.
-+        public static string DescribeServices(Pipelines.AgentJobRequestMessage message, ISecretMasker masker)
++        // The values can be secret, so the report never leaves the launcher's private folder.
++        public static string DescribeServices(Pipelines.AgentJobRequestMessage message, ISecretMasker masker, string runnerName)
 +        {
 +            HideSecrets(message, masker);
 +            try
@@ -92,17 +96,11 @@ index 0000000..5564df4
 +                {
 +                    AllowServiceContainerCommand = true,
 +                };
-+                var contexts = Contexts(message, evaluator);
++                var contexts = Contexts(message, evaluator, runnerName);
 +                var container = evaluator.EvaluateJobContainer(message.JobContainer, contexts, null) != null;
 +                var services = evaluator.EvaluateJobServiceContainers(message.JobServiceContainers, contexts, null)
 +                    ?? new List<KeyValuePair<string, Pipelines.JobContainer>>();
-+                return Report(container, services.Where(x => x.Value != null).Select(x => (object)new
-+                {
-+                    id = x.Key,
-+                    image = x.Value.Image,
-+                    ports = (x.Value.Ports ?? new List<string>()).Distinct(),
-+                    settings = OtherSettings(x.Value),
-+                }), null);
++                return Report(container, services.Where(x => x.Value != null).Select(x => Describe(x.Key, x.Value)), null);
 +            }
 +            catch (Exception ex)
 +            {
@@ -140,19 +138,29 @@ index 0000000..5564df4
 +        private static string Report(bool container, IEnumerable<object> services, string error) =>
 +            JsonUtility.ToString(new { container, services, error });
 +
-+        private static IEnumerable<string> OtherSettings(Pipelines.JobContainer service)
++        // A setting the service doesn't set is left out: a launcher refuses each one it doesn't know.
++        // `settings` names what is set but not given here.
++        private static object Describe(string id, Pipelines.JobContainer service)
 +        {
-+            if (!string.IsNullOrEmpty(service.Command)) { yield return "command"; }
-+            if (service.Credentials != null) { yield return "credentials"; }
-+            if (!string.IsNullOrEmpty(service.Entrypoint)) { yield return "entrypoint"; }
-+            if (service.Environment?.Count > 0) { yield return "env"; }
-+            if (!string.IsNullOrEmpty(service.Options)) { yield return "options"; }
-+            if (service.Volumes?.Count > 0) { yield return "volumes"; }
++            var result = new Dictionary<string, object>
++            {
++                ["id"] = id,
++                ["image"] = service.Image,
++                ["ports"] = (service.Ports ?? new List<string>()).Distinct(),
++                ["settings"] = service.Credentials != null ? new[] { "credentials" } : Array.Empty<string>(),
++            };
++            if (service.Environment?.Count > 0) { result["env"] = service.Environment; }
++            if (!string.IsNullOrEmpty(service.Options)) { result["options"] = service.Options; }
++            if (!string.IsNullOrEmpty(service.Entrypoint)) { result["entrypoint"] = service.Entrypoint; }
++            if (!string.IsNullOrEmpty(service.Command)) { result["command"] = service.Command; }
++            if (service.Volumes?.Count > 0) { result["volumes"] = service.Volumes; }
++            return result;
 +        }
 +
-+        // The contexts the worker evaluates containers with (Runner.Worker's ExecutionContext.InitializeJob
-+        // and JobExtension.InitializeJob). Without `secrets`, a service's credentials don't evaluate.
-+        private static DictionaryContextData Contexts(Pipelines.AgentJobRequestMessage message, PipelineTemplateEvaluator evaluator)
++        // The contexts the worker evaluates containers with (Runner.Worker's ExecutionContext.InitializeJob,
++        // JobRunner.RunAsync and JobExtension.InitializeJob). One that is missing evaluates to an empty
++        // string without an error, so all of them are here.
++        private static DictionaryContextData Contexts(Pipelines.AgentJobRequestMessage message, PipelineTemplateEvaluator evaluator, string runnerName)
 +        {
 +            var result = new DictionaryContextData();
 +            foreach (var pair in message.ContextData)
@@ -171,11 +179,37 @@ index 0000000..5564df4
 +            var github = new DictionaryContextData();
 +            message.Variables.TryGetValue("system.github.token", out var token);
 +            github["token"] = new StringContextData(token?.Value);
++            if (message.Variables.TryGetValue("system.github.job", out var job))
++            {
++                github["job"] = new StringContextData(job.Value);
++            }
 +            foreach (var pair in message.ContextData["github"].AssertDictionary("github"))
 +            {
 +                github[pair.Key] = pair.Value;
 +            }
++            var repository = github["repository"].AssertString("repository").Value.Split('/').Last();
++            var work = $"{TaskRoot}/{Constants.Path.WorkDirectory}";
++            github["workspace"] = new StringContextData($"{work}/{repository}/{repository}");
 +            result["github"] = github;
++
++            var runner = new DictionaryContextData
++            {
++                ["os"] = new StringContextData(VarUtil.OS),
++                ["arch"] = new StringContextData(VarUtil.OSArchitecture),
++                ["name"] = new StringContextData(runnerName),
++                ["tool_cache"] = new StringContextData(TaskToolCache),
++                ["temp"] = new StringContextData($"{work}/{Constants.Path.TempDirectory}"),
++                ["workspace"] = new StringContextData($"{work}/{repository}"),
++            };
++            if (message.Variables.TryGetValue(WellKnownDistributedTaskVariables.RunnerEnvironment, out var environment))
++            {
++                runner["environment"] = new StringContextData(environment.Value);
++            }
++            if (StepDebug(message))
++            {
++                runner["debug"] = new StringContextData("1");
++            }
++            result["runner"] = runner;
 +
 +            var env = new CaseSensitiveDictionaryContextData();
 +            result["env"] = env;
@@ -189,10 +223,23 @@ index 0000000..5564df4
 +
 +            return result;
 +        }
++
++        // Set as a secret, or as a variable if there is no such secret.
++        private static bool StepDebug(Pipelines.AgentJobRequestMessage message)
++        {
++            if (message.Variables.TryGetValue(Constants.Variables.Actions.StepDebug, out var secret))
++            {
++                return StringUtil.ConvertToBoolean(secret.Value);
++            }
++
++            return message.ContextData.TryGetValue("vars", out var vars) && vars is DictionaryContextData variables
++                && variables.TryGetValue(Constants.Variables.Actions.StepDebug, out var value) && value is StringContextData text
++                && StringUtil.ConvertToBoolean(text.Value);
++        }
 +    }
 +}
 diff --git a/src/Runner.Listener/JobDispatcher.cs b/src/Runner.Listener/JobDispatcher.cs
-index dcc8966..a9b7e2f 100644
+index dcc8966..2a963f1 100644
 --- a/src/Runner.Listener/JobDispatcher.cs
 +++ b/src/Runner.Listener/JobDispatcher.cs
 @@ -61,6 +61,7 @@ namespace GitHub.Runner.Listener
@@ -248,7 +295,7 @@ index dcc8966..a9b7e2f 100644
 +        // Keeps an accepted job alive, with no worker, until its task takes over or it ends here (see Handoff.cs).
 +        private async Task<TaskResult> HoldJobAsync(Handoff handoff, Pipelines.AgentJobRequestMessage message, ServiceEndpoint systemConnection, Task renewJobRequest, CancellationToken jobRequestCancellationToken)
 +        {
-+            handoff.Write("services", Handoff.DescribeServices(message, HostContext.SecretMasker));
++            handoff.Write("services", Handoff.DescribeServices(message, HostContext.SecretMasker, _runnerSettings.AgentName));
 +            handoff.Write("job", JsonUtility.ToString(message));
 +            handoff.Write("ready", "");
 +            while (!renewJobRequest.IsCompleted && !jobRequestCancellationToken.IsCancellationRequested)
@@ -386,10 +433,10 @@ index a3693f8..9d33314 100644
                                      runOnceJobCompleted = true;
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..3636951
+index 0000000..408a602
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,643 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -400,6 +447,7 @@ index 0000000..3636951
 +using GitHub.DistributedTask.ObjectTemplating.Tokens;
 +using GitHub.DistributedTask.Pipelines.ContextData;
 +using GitHub.DistributedTask.WebApi;
++using GitHub.Runner.Common.Util;
 +using GitHub.Runner.Listener;
 +using GitHub.Runner.Listener.Configuration;
 +using GitHub.Runner.Sdk;
@@ -466,6 +514,8 @@ index 0000000..3636951
 +            Assert.Equal(new[] { "redis:7", "caddy:2", "nginx:stable" }, report["services"].Select(x => (string)x["image"]));
 +            Assert.Equal(new[] { "6379:6379", "8080" }, report["services"][0]["ports"].Values<string>());
 +            Assert.Empty(report["services"][1]["ports"]);
++            // An older launcher refuses a service that has any other field.
++            Assert.All(report["services"], x => Assert.Equal(new[] { "id", "image", "ports", "settings" }, ((JObject)x).Properties().Select(p => p.Name)));
 +            Assert.All(report["services"], x => Assert.Empty(x["settings"]));
 +        }
 +
@@ -485,27 +535,111 @@ index 0000000..3636951
 +        [Fact]
 +        [Trait("Level", "L0")]
 +        [Trait("Category", "Runner")]
-+        public async Task OtherSettingsAreReportedByNameAndNeverByValue()
++        public async Task EnvIsEvaluatedWithSecretsAndEveryOtherContext()
++        {
++            const string awkward = " it's \"quoted\"\n\tand $HOME ${x} `y` \\n é ";
++            var message = JobMessage(Map(("db", Map(
++                ("image", Text("postgres:17")),
++                ("env", Map(
++                    ("POSTGRES_PASSWORD", Expr("secrets.REGISTRY_PASSWORD")),
++                    ("matrix_value", Expr("format('v{0}', matrix.redis)")),
++                    ("FROM_VARS", Expr("vars.WEB_IMAGE")),
++                    ("FROM_NEEDS", Expr("needs.setup.outputs.port")),
++                    ("FROM_ENV", Expr("env.REGISTRY_USER")),
++                    ("TOKEN", Expr("github.token")),
++                    ("discovery.type", Text("single-node")),
++                    ("AWKWARD", Text(awkward)),
++                    ("AWKWARD_SECRET", Expr("secrets.AWKWARD")),
++                    ("EMPTY", Text("")),
++                    ("EMPTY_TOO", Expr("matrix.none"))))))));
++            message.Variables["AWKWARD"] = new VariableValue(awkward, true);
++
++            var report = await ReportAsync(message);
++
++            Assert.Equal(JTokenType.Null, report["error"].Type);
++            Assert.Equal(new Dictionary<string, string>
++            {
++                ["POSTGRES_PASSWORD"] = "hunter2",
++                ["matrix_value"] = "v7",
++                ["FROM_VARS"] = "caddy:2",
++                ["FROM_NEEDS"] = "8080",
++                ["FROM_ENV"] = "registry-user",
++                ["TOKEN"] = "ghs_token",
++                ["discovery.type"] = "single-node",
++                ["AWKWARD"] = awkward,
++                ["AWKWARD_SECRET"] = awkward,
++                ["EMPTY"] = "",
++                ["EMPTY_TOO"] = "",
++            }, report["services"][0]["env"].ToObject<Dictionary<string, string>>());
++            Assert.Empty(report["services"][0]["settings"]);
++        }
++
++        // `env:` may read what the worker adds to the contexts: the task's runner, not this one.
++        [Theory]
++        [InlineData(null, "")]
++        [InlineData("vars", "1")]
++        [InlineData("secrets", "1")]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task EnvSeesTheRunnerThatWillRunTheJob(string debug, string expected)
++        {
++            var names = new[] { "runner.os", "runner.arch", "runner.name", "runner.environment", "runner.debug", "runner.temp", "runner.tool_cache", "runner.workspace", "github.workspace", "github.job", "job.check_run_id" };
++            _configurationStore.Setup(x => x.GetSettings()).Returns(new RunnerSettings { PoolId = 1, AgentName = "ci-runner-1" });
++            var message = JobMessage(Map(("db", Map(("image", Text("postgres:17")), ("env", Map(names.Select(x => (x, Expr(x))).ToArray()))))));
++            message.Variables["system.runnerEnvironment"] = "self-hosted";
++            message.Variables["system.github.job"] = "tests";
++            message.ContextData["job"] = Context(("check_run_id", new NumberContextData(99)));
++            if (debug == "vars")
++            {
++                message.ContextData["vars"].AssertDictionary("vars")["ACTIONS_STEP_DEBUG"] = new StringContextData("true");
++            }
++            if (debug == "secrets")
++            {
++                message.Variables["ACTIONS_STEP_DEBUG"] = new VariableValue("true", true);
++            }
++
++            var report = await ReportAsync(message);
++
++            Assert.Equal(new[]
++            {
++                "Linux", VarUtil.OSArchitecture, "ci-runner-1", "self-hosted", expected, "/home/runner/_work/_temp", "/opt/hostedtoolcache",
++                "/home/runner/_work/example", "/home/runner/_work/example/example", "tests", "99",
++            }, names.Select(x => (string)report["services"][0]["env"][x]));
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task OtherSettingsAreReportedByValueAndCredentialsOnlyByName()
 +        {
 +            var report = await ReportAsync(Map(
 +                ("db", Map(
 +                    ("image", Text("postgres:17")),
-+                    ("env", Map(("POSTGRES_PASSWORD", Expr("runner.temp || 'plain-value'")))),
-+                    ("options", Text("--health-cmd pg_isready")),
-+                    ("volumes", Seq(Text("data:/var/lib/postgresql"))),
-+                    ("entrypoint", Text("/entry-value")),
-+                    ("command", Text("command-value")),
++                    ("options", Expr("format('--health-cmd \"pg_isready -U {0}\"', matrix.redis)")),
++                    ("volumes", Seq(Text("data:/var/lib/postgresql"), Text("/run:/run:ro"))),
++                    ("entrypoint", Text("/entry")),
++                    ("command", Text("postgres -c 'a b'")),
 +                    ("credentials", Map(("username", Expr("env.REGISTRY_USER")), ("password", Expr("secrets.REGISTRY_PASSWORD")))))),
 +                ("ghcr", Map(
 +                    ("image", Text("ghcr.io/example/image:1")),
 +                    ("options", Expr("matrix.none")),
++                    ("command", Text("")),
++                    ("entrypoint", Text("")),
++                    ("env", Map()),
++                    ("volumes", Seq()),
 +                    ("credentials", Map(("username", Expr("github.actor")), ("password", Expr("github.token"))))))));
 +
 +            Assert.Equal(JTokenType.Null, report["error"].Type);
-+            Assert.Equal(new[] { "command", "credentials", "entrypoint", "env", "options", "volumes" },
-+                report["services"][0]["settings"].Values<string>());
-+            Assert.Equal(new[] { "credentials" }, report["services"][1]["settings"].Values<string>());
-+            foreach (var value in new[] { "POSTGRES_PASSWORD", "plain-value", "pg_isready", "/var/lib", "entry-value", "command-value", "registry-user", "hunter2", "ghs_token" })
++            var db = report["services"][0];
++            Assert.Equal("--health-cmd \"pg_isready -U 7\"", (string)db["options"]);
++            Assert.Equal(new[] { "data:/var/lib/postgresql", "/run:/run:ro" }, db["volumes"].Values<string>());
++            Assert.Equal("/entry", (string)db["entrypoint"]);
++            Assert.Equal("postgres -c 'a b'", (string)db["command"]);
++            Assert.Null(db["env"]);
++            // What isn't set isn't reported.
++            Assert.Equal(new[] { "id", "image", "ports", "settings" }, ((JObject)report["services"][1]).Properties().Select(x => x.Name));
++            Assert.All(report["services"], x => Assert.Equal(new[] { "credentials" }, x["settings"].Values<string>()));
++            foreach (var value in new[] { "registry-user", "hunter2", "octocat", "ghs_token" })
 +            {
 +                Assert.DoesNotContain(value, Read("services"));
 +            }
@@ -902,7 +1036,7 @@ index 0000000..3636951
 +                new List<MaskHint>(), resources,
 +                new DictionaryContextData
 +                {
-+                    ["github"] = Context(("actor", new StringContextData("octocat"))),
++                    ["github"] = Context(("actor", new StringContextData("octocat")), ("repository", new StringContextData("octocat/example"))),
 +                    ["matrix"] = Context(("redis", new StringContextData("7"))),
 +                    ["vars"] = Context(("WEB_IMAGE", new StringContextData("caddy:2"))),
 +                    ["needs"] = Context(("setup", Context(("outputs", Context(("port", new StringContextData("8080"))))))),

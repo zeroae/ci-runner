@@ -3,7 +3,8 @@
 // place of Docker, with a request on its input. The task already holds the
 // services, as sidecars, so this only checks that they are the ones the worker
 // evaluated, and tells it their ports. SERVICE_LAYOUT is the `services` the
-// task was built from: [{id, image, ports}].
+// task was built from, with the names of the variables under env:, never their
+// values: [{id, image, ports, env}].
 const fs = require('node:fs');
 
 const NO_DOCKER = 'A Fargate runner has no Docker: it runs services: only. Use ci-spot or ci-ondemand for container: jobs and Docker actions.';
@@ -12,7 +13,7 @@ const NO_DOCKER = 'A Fargate runner has no Docker: it runs services: only. Use c
 // 6379, 6379:6379 or 6379:6379/tcp. GitHub looks a port up by its number.
 const portsOf = (mappings) => Object.fromEntries(mappings.map((m) => m.split(':').pop().split('/')[0]).map((p) => [p, p]));
 
-function check(expected, { image, portMappings }) {
+function check(expected, { image, portMappings, environmentVariables }) {
   const compare = (what, worker, task) => {
     if (JSON.stringify(worker) !== JSON.stringify(task)) {
       throw new Error(`The service ${expected.id} differs from the task's: its ${what} is ${JSON.stringify(worker)}, the task has ${JSON.stringify(task)}.`);
@@ -20,6 +21,8 @@ function check(expected, { image, portMappings }) {
   };
   compare('image', image, expected.image);
   compare('ports', portMappings ?? [], expected.ports);
+  // An older launcher sends no `env`: it refuses a service that has any.
+  compare('env', Object.keys(environmentVariables ?? {}).sort(), (expected.env ?? []).sort());
 }
 
 function main({ command, responseFile, args }) {
