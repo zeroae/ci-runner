@@ -166,6 +166,22 @@ Resources:
       MessageRetentionPeriod: 1209600
       SqsManagedSseEnabled: true
 
+  # The jobs that wait for a vCPU budget, in the order they launch
+  # (docs/stack.md, the launcher). The launcher drops a lapsed place itself; the
+  # expiry only clears it away.
+  WaitingTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-waiting"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: capacity, AttributeType: S }
+        - { AttributeName: place, AttributeType: S }
+      KeySchema:
+        - { AttributeName: capacity, KeyType: HASH }
+        - { AttributeName: place, KeyType: RANGE }
+      TimeToLiveSpecification: { AttributeName: until, Enabled: true }
+
   # --- webhook: verify, label contract, fence 3, enqueue ----------------------
   WebhookLogGroup:
     Type: AWS::Logs::LogGroup
@@ -284,6 +300,10 @@ Resources:
               - Effect: Allow
                 Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility, sqs:SendMessage]
                 Resource: !GetAtt JobQueue.Arn
+              # The line of the jobs that wait for a budget.
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:Query, dynamodb:DeleteItem]
+                Resource: !GetAtt WaitingTable.Arn
               # The budgets count instances' vCPUs; no resource-level permissions.
               - Effect: Allow
                 Action: ec2:DescribeInstances
@@ -437,6 +457,7 @@ Resources:
           ARM64_LAUNCH_TEMPLATE_ID: !Ref Arm64RunnerLaunchTemplate
           SUBNET_IDS: !Join [",", [!Ref Subnet0, !Ref Subnet1, !Ref Subnet2]]
           QUEUE_URL: !Ref JobQueue
+          WAITING_TABLE: !Ref WaitingTable
           SPOT_VCPU_CAP: !Ref SpotVcpuCap
           ONDEMAND_VCPU_CAP: !Ref OnDemandVcpuCap
           FARGATE_SPOT_VCPU_CAP: !Ref FargateSpotVcpuCap

@@ -407,13 +407,29 @@ failures per message), for each job:
    `OnDemandVcpuCap`, default 8), it sends the message to the queue again with
    a 60 s delay and consumes the original, so waiting doesn't count towards
    the dead-letter queue. Nothing is minted. A job that brings the sum exactly
-   to the budget launches. It's a soft budget: messages checked at the same
-   moment can overshoot it. For service jobs that moment lasts minutes: such a
-   job's task, and so its vCPUs, appear only once GitHub has given the job to the
-   launcher (up to 180 s) and its job stack is made (about 10 s), and any job
-   checked in between doesn't count it. A shutting-down instance no longer counts.
+   to the budget launches. A shutting-down instance no longer counts.
    A Fargate job counts the cluster's tasks instead (see "The Fargate
    capacities").
+
+   **The waiting line** ([ADR-0006](adr/0006-waiting-jobs-launch-in-the-order-they-came.md)):
+   a job launches only if the budget also has room for every job of its
+   capacity that has waited longer. Before it counts, it takes a place in the
+   table `${stack}-waiting`: its capacity, its `first_seen` and job id (the
+   order), its vCPUs, and `until`, 240 s on (`PLACE_SECONDS`). The vCPUs of the
+   places before its own are added to the sum, and a deferred job's log line
+   gives them as `ahead`. Each check renews the place, and a launch, or a job
+   GitHub no longer has queued, deletes it. A place whose job is never checked
+   again counts for nothing after its `until`, and DynamoDB's expiry clears it
+   away later. A job that has a machine is counted by the machine only, and a job
+   larger than the whole budget takes no place, or it would close the capacity.
+   A failed launch keeps its place for the retry.
+
+   The place is kept until the launch is done, so later jobs count a job whose
+   machine isn't listed yet, also for the minutes a service job takes. The budget
+   stays soft, by little: a job can miss a machine launched between its listing
+   and its look at the line. If the table fails, the jobs launch as the budget
+   alone allows, with a `no_line` log line, and small ones can then overtake a
+   large one again.
 5. Looks up the `RunnerGroup` parameter's group id by name (cached), and
    mints a JIT config with the job's labels. The runner is named
    `${stack}-<UTC YYYYmmddHHMMSS>-<job id>`, as the sweeper requires.
@@ -477,7 +493,8 @@ overridden, so after lowering a budget for a test, restore it explicitly
 (`--parameter-overrides SpotVcpuCap=128 OnDemandVcpuCap=8`).
 
 The launcher's role allows `GetSecretValue`, the queue's receive, delete and
-send, `ec2:DescribeInstances` (for the budgets),
+send, `PutItem`, `Query` and `DeleteItem` on the waiting table,
+`ec2:DescribeInstances` (for the budgets),
 `Create`/`DeleteLaunchTemplateVersions` on the two launch templates, and
 `CreateFleet`/`RunInstances` pinned to the two launch templates, the three subnets
 and the security group. It also allows `CreateTags` only while creating

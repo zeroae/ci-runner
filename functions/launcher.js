@@ -54,6 +54,11 @@ const QUEUED_BOUND_MS = 25 * 3600e3;
 // hold it for its visibility timeout, which is longer than the launcher can run.
 const RETRY_SECONDS = 120;
 
+// How long a waiting job keeps its place in line after its last check. It
+// outlasts the wait between two checks (60 s deferred, 120 s after a failure) and
+// a service job's launch, and frees the vCPUs of a job that is never checked again.
+const PLACE_SECONDS = 240;
+
 // The most a GitHub call may take. The launcher may run for minutes, for a service
 // job; a call that hangs must not take an ordinary job's launch as long.
 const GITHUB_CALL_MS = 30e3;
@@ -78,7 +83,7 @@ function valid(m, org) {
     && Object.hasOwn(FAMILIES, shapeOf(m).arch);
 }
 
-function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob, now, env, log = console.log }) {
+function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launchServiceJob, now, env, log = console.log }) {
   const org = env.GITHUB_ORG;
   const subnets = env.SUBNET_IDS.split(',');
   const budgets = { spot: env.SPOT_VCPU_CAP, 'on-demand': env.ONDEMAND_VCPU_CAP, 'fargate-spot': env.FARGATE_SPOT_VCPU_CAP, fargate: env.FARGATE_VCPU_CAP };
@@ -271,6 +276,50 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob
     }
   }
 
+  // The line for a capacity's budget, shared by every copy of the launcher: a
+  // place for each job that waits, in the order the launcher first had them.
+  const placeOf = (m) => ({ capacity: { S: CAPACITY[m.label] }, place: { S: `${m.first_seen}#${m.job_id}` } });
+
+  // The line only orders the jobs. Without its table they launch as the budget
+  // alone allows, so a failed call is logged and never holds a job up.
+  async function inLine(m, call) {
+    try {
+      return await call();
+    } catch (e) {
+      log(JSON.stringify({ repo: m.repo, job_id: m.job_id, no_line: e.message }));
+    }
+  }
+
+  // Takes the job's place, or keeps it, and returns the vCPUs of the jobs before
+  // it. The place comes first, so that of two jobs checked at the same moment the
+  // later one counts the earlier. A job that has a machine is counted there.
+  const vcpusAhead = (m, machines) => inLine(m, async () => {
+    const { capacity, place } = placeOf(m);
+    const seconds = Math.floor(now() / 1000);
+    await dynamodb.putItem({
+      TableName: env.WAITING_TABLE,
+      Item: { capacity, place, job: { S: String(m.job_id) }, vcpus: { N: String(shapeOf(m).vcpus) }, until: { N: String(seconds + PLACE_SECONDS) } },
+    });
+    const counted = new Set([String(m.job_id), ...machines.map((x) => x.job)]);
+    let ahead = 0;
+    let ExclusiveStartKey;
+    do {
+      const r = await dynamodb.query({
+        TableName: env.WAITING_TABLE, ConsistentRead: true, ExclusiveStartKey,
+        // Named with a #, since DynamoDB reserves the word capacity.
+        KeyConditionExpression: '#capacity = :capacity AND place < :place',
+        ExpressionAttributeNames: { '#capacity': 'capacity' },
+        ExpressionAttributeValues: { ':capacity': capacity, ':place': place },
+      });
+      for (const i of r.Items || []) if (Number(i.until.N) > seconds && !counted.has(i.job.S)) ahead += Number(i.vcpus.N);
+      ExclusiveStartKey = r.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    return ahead;
+  });
+
+  // The job waits no more: the vCPUs held for it go to the next in line.
+  const leaveLine = (m) => inLine(m, () => dynamodb.deleteItem({ TableName: env.WAITING_TABLE, Key: placeOf(m) }));
+
   // Whether a machine's runner is busy on GitHub. A machine with no runner-id
   // tag, or whose runner GitHub no longer has, is taken as not busy.
   async function runnerBusy(x, token) {
@@ -320,7 +369,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob
       }
       return log(JSON.stringify({ ...job, dropped: 'job not found', never_readable_s: Math.round((now() - from) / 1000) }));
     }
-    if (!queued(first)) return;
+    if (!queued(first)) return leaveLine(m);
     const queuedFor = now() - m.first_seen;
     if (queuedFor >= QUEUED_BOUND_MS) return log(JSON.stringify({ ...job, dropped: 'queued too long', queued_h: Math.round(queuedFor / 3600e3) }));
 
@@ -341,7 +390,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob
       swapped.push(x.id);
     }
     // Every runner of the job is busy: one may have just taken the job itself.
-    if (swapped.length && !queued(await read())) return;
+    if (swapped.length && !queued(await read())) return leaveLine(m);
 
     // Launched before and not served now: wait out the gap before a relaunch.
     // A newly swapped job doesn't wait: its runner took another job, and it
@@ -355,15 +404,19 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob
       return log(JSON.stringify({ ...job, waiting: `relaunch ${launches + 1} from ${new Date(m.launched_at + relaunchGapMs(launches)).toISOString()}` }));
     }
 
-    // A soft budget: launches checked at the same moment may overshoot it. A
-    // job that would go over it goes back on the queue as a new message, so
-    // retries don't pile up towards the dead-letter queue.
+    // A job launches only when the budget has room for it and for every job that
+    // has waited longer, or small jobs would take each vCPU that comes free and a
+    // large one would never launch. Otherwise it goes back on the queue as a new
+    // message, so retries don't pile up towards the dead-letter queue. The budget
+    // is soft: a machine launched since the listing above is not counted. A job
+    // larger than the whole budget can't launch, and takes no place.
     const budget = Number(budgets[type]);
     const held = machines.filter((x) => x.capacity === type).reduce((n, x) => n + x.vcpus, 0);
     const { vcpus } = shapeOf(m);
-    if (held + vcpus > budget) {
+    const ahead = (vcpus <= budget && await vcpusAhead(m, machines)) || 0;
+    if (held + ahead + vcpus > budget) {
       await sqs.sendMessage({ QueueUrl: env.QUEUE_URL, MessageBody: JSON.stringify(onward), DelaySeconds: 60 });
-      return log(JSON.stringify({ ...job, deferred: `${held}+${vcpus} of ${budget} ${type} vCPUs`, ...(swapped.length && { swapped }) }));
+      return log(JSON.stringify({ ...job, deferred: `${held}+${vcpus} of ${budget} ${type} vCPUs`, ...(ahead && { ahead }), ...(swapped.length && { swapped }) }));
     }
 
     // The sweeper reads the UTC mint stamp in the name as the registration's
@@ -378,6 +431,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob
       // On EC2 a job's services run in Docker, so the service label changes nothing.
       const launch = !PROVIDER[m.label] ? launchInstance : m.services === true ? launchServiceTask : launchTask;
       const machine = await launch(m, name, r.runner.id, r.encoded_jit_config, { readJob: read, remaining });
+      await leaveLine(m);
       // GitHub never queues an accepted job again, so there is nothing to check.
       if (!machine) return;
       log(JSON.stringify({ ...job, launched: machine, runner: name, label: m.label, ...shapeOf(m), ...(swapped.length && { swapped }) }));
@@ -390,6 +444,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob
       // A service job GitHub held back (a concurrency group) is tried again at
       // the next check. It had no machine, so no launch is counted, and none of
       // the message's retries is spent.
+      await leaveLine(m);
       log(JSON.stringify({ ...job, unassigned: e.message }));
       return sqs.sendMessage(checkLater(onward));
     }
@@ -462,10 +517,12 @@ module.exports.handler = async (event, context) => {
     const EC2 = require('@aws-sdk/client-ec2');
     const SQS = require('@aws-sdk/client-sqs');
     const ECS = require('@aws-sdk/client-ecs');
+    const DDB = require('@aws-sdk/client-dynamodb');
     const sqsc = new SQS.SQSClient({});
     const ecsc = new ECS.ECSClient({});
     const smc = new sm.SecretsManagerClient({});
     const ec2c = new EC2.EC2Client({});
+    const ddbc = new DDB.DynamoDBClient({});
     // Its tries included; without a time, the SDK waits for as long as it takes.
     const within = (ms) => (ms ? { abortSignal: AbortSignal.timeout(ms) } : {});
     const ecs = {
@@ -484,6 +541,11 @@ module.exports.handler = async (event, context) => {
         describeInstances: (i) => ec2c.send(new EC2.DescribeInstancesCommand(i)),
       },
       ecs,
+      dynamodb: {
+        putItem: (i) => ddbc.send(new DDB.PutItemCommand(i), within(3e3)),
+        query: (i) => ddbc.send(new DDB.QueryCommand(i), within(3e3)),
+        deleteItem: (i) => ddbc.send(new DDB.DeleteItemCommand(i), within(3e3)),
+      },
       sqs: {
         sendMessage: (i) => sqsc.send(new SQS.SendMessageCommand(i)),
         changeMessageVisibility: (i) => sqsc.send(new SQS.ChangeMessageVisibilityCommand(i)),

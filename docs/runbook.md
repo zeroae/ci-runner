@@ -77,13 +77,11 @@ $AWS cloudformation deploy --stack-name ci-runner \
 `FargateVcpuCap` on the Fargate On-Demand one (`L-3032A538`); each covers x64
 and arm64 runners together.
 
-A budget is **soft**: a burst can go over it. The launcher handles queue
-messages in parallel, and each one counts only the runners already running, so
-jobs that queue at the same moment all see the same headroom. Seen live on
-2026-11-13: a consumer repo queued 8 Spot jobs at once, and all 8 launched,
-putting 36 of 24 Spot vCPUs in use, and on 2026-12-25 a busy hour put 118 of 64
-in use. The owner chose to keep it soft. Size the quotas for the burst, not the
-budget. The EC2 Spot quota needs more room still, since AWS goes on counting a
+A budget is **soft**: a burst can go a little over it, when a job misses a machine
+launched at the same moment. Before the waiting line (see the launcher in
+[stack.md](stack.md)), jobs that queued together all saw the same headroom, and a
+busy hour on 2026-12-25 put 118 of 64 Spot vCPUs in use. Size the quotas for the
+burst, not the budget. The EC2 Spot quota needs more room still, since AWS goes on counting a
 machine that is gone (see "What the EC2 Spot quota counts" under "Measured
 numbers").
 
@@ -371,7 +369,8 @@ of:
 | `"launched": "i-..."`, `"runner"`, `"label"` | an instance is up for the job; with `"swapped": [...]`, because the machines launched for it ran other jobs (a swap, see `docs/traps.md`) |
 | `"served": "i-..."` | a machine launched for the job is still up and its runner idle; the job is checked again in 5 minutes |
 | `"waiting": "relaunch <n> from <time>"` | the job's runners never took it; it is relaunched no sooner than that |
-| `"deferred": "20+8 of 24 spot vCPUs"` | the job's 8 vCPUs would take the capacity's 20 over its budget of 24; the job is back on the queue in 60 s |
+| `"deferred": "20+8 of 24 spot vCPUs"` | the job's 8 vCPUs would take the capacity's 20 over its budget of 24; the job is back on the queue in 60 s. With `"ahead": 10`, jobs that have waited longer need 10 vCPUs first, so it can wait although its own would fit |
+| `"no_line": "..."` | the waiting table refused a call, for that reason. The job goes on as the budget alone allows, but while this lasts small jobs can overtake a large one |
 | `"dropped": "completed"` (or another status) | the job no longer waits (cancelled, or taken by another runner); nothing launched |
 | `"retrying": "job not readable yet"`, `"since"` | GitHub answered 404 for a job the launcher never read: it does for a second or two after it sends `queued`. The job is read again in 10 s, for up to 5 minutes from `since` |
 | `"dropped": "job not found"`, `"never_readable_s": 300` | the job still read 404 that long after its first 404; nothing launched. Read the job yourself (`gh api repos/<repo>/actions/jobs/<id>`); if it is queued, cancel and re-run it |
@@ -792,17 +791,19 @@ types.
   up from 64 and 72 on the live stack (the defaults were 24 and 48). They are
   sized for 8 pull requests at once, from a consumer's measured jobs. On EC2
   Spot, each has a 4-vCPU test and four 8-vCPU builds, then six 4-vCPU and seven
-  2-vCPU jobs. On Fargate Spot, it holds at most seven 2-vCPU jobs. A replay of
-  that load through the launcher's budget check gave, for all 8 at the same
+  2-vCPU jobs. On Fargate Spot, it holds at most seven 2-vCPU jobs. A simulation
+  of that load and of the launcher's waiting line gave, for all 8 at the same
   moment:
 
   | EC2 Spot budget | Most vCPUs held (quota 256) | Queued to started: 95% within, longest |
   |---|---|---|
-  | 64 | 160 | 41 min, 48 min |
-  | **128** | 216 | 18 min, 23 min |
-  | 160 | 228 | 11 min, 19 min |
-  | 192 | 256 | 7 min, 14 min |
-  | 256, with a larger quota | 300 | 5 min, 6 min |
+  | 64 | 88 | 28 min, 32 min |
+  | **128** | 152 | 12 min, 14 min |
+  | 160 | 184 | 8 min, 11 min |
+  | 192 | 216 | 6 min, 8 min |
+  | 256, with a larger quota | 280 | 4 min, 6 min |
+
+  Without the line, 128 gave 216 vCPUs held, 18 min and 23 min.
 
   The wait is that of the size that waits longest, and includes about 90 s of
   boot. At 112, every Fargate Spot job started within a minute. To start every

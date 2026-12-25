@@ -12,6 +12,7 @@ const path = require('node:path');
 const { gunzipSync } = require('node:zlib');
 const { archive, jitConfig } = require('./patched-runner.js');
 const launcher = require('../functions/launcher.js');
+const { fakeTable } = require('./waiting-table.js');
 const { createServices } = require('../functions/services.js');
 const sweeper = require('../functions/sweeper.js');
 const notifier = require('../functions/notifier.js');
@@ -167,6 +168,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     }),
   });
   const handler = launcher.createHandler({
+    dynamodb: fakeTable(),
     secret: { get: async () => ({ app_id: 42, private_key: PEM }) },
     fetch, ecs, launchServiceJob, env: ENV, now: () => T0, log: (l) => logs.push(JSON.parse(l)),
     ec2: {
