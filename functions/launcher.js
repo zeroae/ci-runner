@@ -303,8 +303,8 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
   } });
   const leaveLine = (m) => lineCall(m, 'deleteItem', { Key: placeKey(m) });
 
-  // The vCPUs that the line keeps from a job: those of the jobs before it, a job
-  // with two messages once, and of every launch whose machine isn't listed yet,
+  // The vCPUs that the line keeps from a job: each job before it, counted once
+  // however many messages it has, and each launch whose machine isn't listed yet,
   // wherever its place is.
   async function vcpusKept(m, machines) {
     const { capacity, place } = placeKey(m);
@@ -454,9 +454,10 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
         await installationToken(m.installation_id)
           .then((fresh) => gh('DELETE', `/orgs/${org}/actions/runners/${r.runner.id}`, fresh)).catch(() => {});
       }
-      // The job's vCPUs are free for the others until its retry, which after a
-      // failed launch takes the same place again.
-      await leaveLine(m);
+      // A failed launch frees the job's vCPUs for the others until its retry, which
+      // takes the same place again. With no runner nothing was launched, so the job
+      // goes on waiting in its place.
+      await (r ? leaveLine(m) : takePlace(m, 'waiting'));
       if (!e.unassigned) throw e;
       // A service job GitHub held back (a concurrency group) is tried again at
       // the next check. It had no machine, so no launch is counted, and none of
@@ -483,7 +484,8 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       // failed message comes back unchanged, so one without it is dated by when SQS
       // got it, which is the same at every try.
       if (!Number.isFinite(m.first_seen)) m.first_seen = Number(rec.attributes && rec.attributes.SentTimestamp) || now();
-      // After an error the place stays as it is: the retry comes before it lapses.
+      // An error leaves the place as it is: a waiting job still has it at its retry,
+      // unless the check fails twice in a row.
       let stays = true;
       try {
         stays = await handle(m, () => context.getRemainingTimeInMillis());

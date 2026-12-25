@@ -426,18 +426,21 @@ failures per message), for each job:
    | launches | every job | until the launch ends, which for a service job can take most of the launcher's 450 s; 480 s if the launcher is cut off |
    | has launched | every job, until its machine is listed | 30 s |
 
-   The place is deleted when the job is dropped, served or waits for a relaunch, and
-   when its launch fails. The retry then takes the same place again, since
-   `first_seen` is when the job's first message reached the queue. Any other error
-   (GitHub or AWS fails a call) leaves the place as it is. A service job whose
-   runner GitHub gave no job, or another one (`unassigned`), goes to the end of the
-   line instead (`line_from`), or a few such jobs would hold up the rest in turn. A
-   job larger than the whole budget takes no place, or it would close the capacity.
+   The place is deleted when the job is dropped, served or waits for a relaunch,
+   when its launch fails, and when a service job ends before its task takes it over.
+   A failed launch's retry takes the same place again, since `first_seen` is when the
+   job's first message reached the queue. An error before the launch, up to and
+   including a runner that GitHub doesn't register, leaves the job waiting in its
+   place. An `unassigned` service job (GitHub gave its runner no job, or another one)
+   goes to the end of the line (`line_from`); otherwise a few such jobs would hold up
+   the rest in turn. A job larger than the whole budget takes no place, since it
+   would close the capacity.
 
    A deferred job's log line gives the vCPUs that the line keeps from it as
    `kept_vcpus`. If a call to the table fails, the launcher logs `no_line` and goes
    on without its answer. The budget stays soft: two jobs checked within the same few
-   milliseconds can both take the last vCPUs.
+   milliseconds can both take the last vCPUs, and if SQS delivers one message twice,
+   the second check can hide the first one's launch.
 5. Looks up the `RunnerGroup` parameter's group id by name (cached), and
    mints a JIT config with the job's labels. The runner is named
    `${stack}-<UTC YYYYmmddHHMMSS>-<job id>`, as the sweeper requires.

@@ -613,9 +613,9 @@ test('jobs that arrive at the same moment keep to the budget together', async ()
 
 // A service job's launch takes minutes, and for the first of them it has no task to
 // list. `finish` ends the launch under way.
-function slowLaunch(outcome = { handoff: 'taken over', task: 'arn:task' }) {
+function slowLaunch() {
   let finish;
-  const launchServiceJob = () => new Promise((resolve) => { finish = () => resolve(outcome); });
+  const launchServiceJob = () => new Promise((resolve) => { finish = () => resolve({ handoff: 'taken over', task: 'arn:task' }); });
   return { launchServiceJob, finish: () => finish(), started: async () => { while (!finish) await new Promise(setImmediate); } };
 }
 
@@ -692,6 +692,18 @@ test('an error before the launch keeps the place: no later job takes the vCPUs u
   assert.equal(lastLog(s).kept_vcpus, 8);
 });
 
+test('a job whose runner GitHub does not register keeps its place, and no longer counts as launching', async () => {
+  const jit = { status: 502 };
+  const s = line({ gh: fakeGitHub({ jit }), ec2: fakeEc2({ running: [spot(12)] }) });
+  await s.check({ ...SMALL, job_id: 601 }, 0);
+  assert.equal((await s.check(BIG, 5)).batchItemFailures.length, 1);
+  jit.status = 201;
+  await s.check({ ...SMALL, vcpus: 8 }, 40);
+  assert.equal(lastLog(s).kept_vcpus, 10, 'the later job waits for both');
+  await s.check({ ...SMALL, job_id: 600, vcpus: 8, first_seen: T0 - 1000 }, 41);
+  assert.deepEqual(launches(s), [600], 'an earlier job does not');
+});
+
 test('a launched job counts even if its next check could not be queued', async () => {
   const s = line({ ec2: fakeEc2({ running: [spot(14)] }) });
   s.failSend();
@@ -712,12 +724,8 @@ test('two launches of one job, from two deliveries, both count', async () => {
 });
 
 test('a service job that ended before its task took it over frees its vCPUs at once', async () => {
-  const slow = slowLaunch({ handoff: 'cancelled' });
-  const s = line(slow);
-  const first = s.check({ ...FGOD_MSG, job_id: 609, vcpus: 8, services: true }, 0);
-  await slow.started();
-  slow.finish();
-  await first;
+  const s = line({ launchServiceJob: async () => ({ handoff: 'cancelled' }) });
+  await s.check({ ...FGOD_MSG, job_id: 609, vcpus: 8, services: true }, 0);
   await s.check({ ...FGOD_MSG, job_id: 602, vcpus: 8 }, 5);
   assert.equal(s.ecs.calls.filter(([op]) => op === 'runTask').length, 1);
 });
@@ -1209,7 +1217,7 @@ test('a job whose runner is busy, read again after the swap and gone (404), is d
   assert.deepEqual(JSON.parse(logs.at(-1)), { repo: 'zeroae/app', job_id: 555, dropped: 'job not found' });
 });
 
-test('a job GitHub never takes off the queue is given up 25 hours after the launcher first had it, across its messages', async () => {
+test('a job GitHub never takes off the queue is given up 25 hours after its first message, across the later ones', async () => {
   let t = T0;
   const { handler, sqs, logs, ec2 } = setup({ now: () => t, ec2: fakeEc2({ running: [{ capacity: 'ci-spot', vcpus: 24 }] }) });
   await handler(sqsEvent(MSG));

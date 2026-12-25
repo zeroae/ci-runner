@@ -8,7 +8,7 @@ Each capacity now has a **waiting line**. A job launches only when the budget ha
 
 The cost is that small jobs wait longer when a capacity is full. In 100 simulated runs of 8 pull requests at once at 128 EC2 Spot vCPUs, the median wait of a `ci-cpu-2` job rose from 3 to 9 minutes, while the longest wait of any job fell from 23 to 15. A pull request is done when its last job is, so the longest wait is the one that counts.
 
-A job keeps its place while it launches, and it counts for every other job until its machine is listed. The old check missed such launches, for minutes in the case of a service job (#81). At a budget of 128 the old check let up to 272 vCPUs launch in the same runs; the line keeps to the budget. It stays soft all the same, because the table has no lock: two jobs checked within the same few milliseconds can both take the last vCPUs.
+A job keeps its place while it launches, and it counts for every other job until its machine is listed. The old check missed such launches, for minutes in the case of a service job (#81). In the same runs, the runners held up to 272 vCPUs at once under the old check; the line keeps to the budget. The budget stays soft all the same, because the table has no lock: two jobs checked within the same few milliseconds can both take the last vCPUs.
 
 The line is not needed to launch. If the table can't be reached, the launcher goes on as it did before.
 
