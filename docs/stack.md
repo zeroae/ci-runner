@@ -10,6 +10,7 @@ functions/<name>.js         one Lambda each: one CommonJS file, no npm deps. clo
                             services.js and unpack.js are the launcher's, bundled into it
 test/<name>.test.js         node --test tests, run against functions/<name>.js
 scripts/build-template.js   template.yaml -> build/template.yaml (git-ignored)
+fargate/hook.js             the container hook of ordinary Fargate jobs, built into their task definitions
 patched-runner/             GitHub's runner with our patch, for service jobs: the patch, the
                             task's start script and hook, their tests, build and publish
 ```
@@ -515,7 +516,8 @@ Docker daemon** (ADR-0002-001). The template's Fargate resources:
   `CpuArchitecture`: `awsvpc`, 4 vCPU / 16 GB (each launch overrides both),
   50 GB of ephemeral storage, one essential container `runner` from
   `${ImageRepositoryUri}:latest` (ECR, lazy-loaded through its SOCI index),
-  entrypoint `/usr/local/bin/ci-runner-idle-exit`, `InitProcessEnabled`, and
+  a start command that writes the hook (below) and becomes
+  `/usr/local/bin/ci-runner-idle-exit`, `InitProcessEnabled`, and
   `awslogs` to `RunnerTaskLogGroup` with the stream prefix `runner`. They have
   **no task role**, so a job finds no AWS credentials: no
   `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, and the instance metadata service
@@ -588,6 +590,35 @@ its own idle exit, is unchanged; only the task definitions use the wrapper.
 `image/smoke.sh` checks it with fake runners and a 2 s timeout. For a test,
 `IDLE_SECONDS` can be set per task in a container override, as in the
 runbook's "Run a task by hand".
+
+**The hook.** `fargate/hook.js` tells a job that asks for a container what to
+change: add `ci-services` for `services:` on `x64`, and use `ci-spot` or
+`ci-ondemand` for `services:` on `arm64`, `container:` and Docker actions. It is a
+GitHub container hook: with `ACTIONS_RUNNER_CONTAINER_HOOKS` set, the runner
+calls it in place of Docker, and only for a job that asks for a container. What
+the runner sends, read in its source at 2.339.1 (`ContainerHookManager.cs` and its
+callers; 2.339.0 is the same):
+
+| Command | When | The hook |
+|---|---|---|
+| `prepare_job` | before the first step of a job with `services:` or `container:` | refuses |
+| `run_container_step` | a Docker action's own step, and its `pre` and `post` | refuses |
+| `run_script_step` | a step of a `container:` job; one with `if: always()` runs though the job was refused | refuses |
+| `cleanup_job` | at the end of a job that had a `prepare_job` | succeeds, silently |
+
+To refuse, it prints `::error::<message>`, which the runner puts on the job's page as
+it does for a step, and exits 1, which fails the step. The runner adds two errors of
+its own: the exit code, and `Executing the custom container implementation failed`.
+
+The build puts the file into the two task definitions, as the variable
+`CI_RUNNER_HOOK`, and the start command writes it to
+`/home/runner/ci-runner-hook.js`. So a branch's deploy can prove a change to it,
+and EC2, which runs the same image, doesn't get it. The text isn't in the command
+line, where a step's `pkill -f node` would match it and stop the task's first
+process. If the file can't be written, the task's log says so and the runner starts
+without the hook. A `RunTask` that overrides the command, as the launcher's and
+the runbook's do, keeps the hook. A service job's task has its own definition and
+hook (see "Resuming it in the task").
 
 **The budgets.** `FargateSpotVcpuCap` (default 48) and `FargateVcpuCap`
 (default 8) budget the two capacities, both architectures together, as the
@@ -677,8 +708,9 @@ What it does, in order:
    runner. Until then the patched runner keeps renewing the job. It is told to
    release its session at once, or, if a service has a health check, when they are
    all healthy (below). A task that ends first (a wrong image name, no
-   capacity) fails the job with ECS's reason, but for a service that can't be started:
-   there ECS quotes the settings, so the message names those it sets and keeps only the
+   capacity) fails the job with ECS's reason, and names each service that failed ("Why a
+   service job didn't start", below). For a service that can't be started,
+   ECS quotes the settings, so the message names those it sets and keeps only the
    system's error, such as `permission denied`. In any other reason or error that ECS or
    CloudFormation gives, `withoutValues()` puts the setting's name, as
    `[command of cache]`, in place of a declared `command`, `entrypoint`, `options` or
@@ -708,7 +740,7 @@ service that never gets there. The launcher does, from what `DescribeTasks` show
   says which was first. A service that ECS stops may end with any exit code, so an
   error points to none. Only one that was healthy and ended by a signal (137 or 143)
   is ruled out; the message names the service that is left, or says "one of the
-  services" if several are.
+  services" if several are, each with its exit code.
 - One that isn't healthy 60 s before the launcher's time runs out fails the job too.
   In those 60 s each read of GitHub, and each call to ECS, is cut off after 5 s, so the
   job is failed and its task is stopped in time even if they all hang.
@@ -722,6 +754,27 @@ GitHub sends a cancellation only to an open session, and the task's runner opens
 own only after that. ECS shows a service's health up to 10 s late (seen on
 2026-12-25), so a runner's container that is `RUNNING` also counts as all healthy. If
 the task's runner still finds the session taken, it tries again 30 s later.
+
+**Why a service job didn't start.** `failureOf()` tells how one service failed, from its
+container in `DescribeTasks`, and `endOf()` why the task ended. `KINDS` is the one place
+that tells AWS's reasons apart by their words. The message begins with what happened to
+the job. Each service that ran and failed then has a line, which ends with a link to its
+log stream, made of the region, the log group and the stream only.
+
+- A service whose image can't be pulled, or that can't be started, never ran, so it gets
+  no link.
+- One without a health check that exits is left out, since it may be a one-off that
+  prepares files. If ECS gives a reason, such as `OutOfMemoryError`, it is told of, with
+  a word that this by itself doesn't fail the job.
+- If something else ended the task, such as a wrong image, a service with a health check
+  that exited with an error is told of too, "maybe only because the task ended".
+
+`messageOf()` keeps a message within 4,096 characters, where GitHub's worker cuts one off
+because a longer one can't become an annotation (`_maxIssueMessageLength` in
+actions/runner 2.339.1). The patched runner reports through the listener, which cuts
+nothing, and GitHub documents 64 KB for an annotation, so this is the strictest limit
+known. AWS's reasons lose their middle first. If names are so long that even then the
+links don't fit, the message says instead where the logs are.
 
 **Command and entry point.** `wordsOf()` splits `command:` too. `entrypoint:` stays one
 word, because GitHub's runner passes it as `--entrypoint "<value>"`. ECS then

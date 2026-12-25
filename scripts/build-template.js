@@ -1,8 +1,8 @@
 'use strict';
 // Builds build/template.yaml from template.yaml. Each pair of lines
-//   <indent>ZipFile: |
+//   <indent><key>: |
 //   <indent+2>//@inline <file>
-// becomes one line, `<indent>ZipFile: "<file as a JSON string>"`, which YAML
+// becomes one line, `<indent><key>: "<file as a JSON string>"`, which YAML
 // reads as the same text: a double-quoted scalar is a superset of a JSON
 // string. It saves the block's indentation on every line of code. Paths are
 // relative to the template. A local `require('./x.js')` in an inlined file is
@@ -39,7 +39,8 @@ function bundle(file) {
   }).join('\n');
 }
 
-const ZIPFILE = /^( *)ZipFile: \|\n *\/\/@inline (\S+)[ \t]*$/gm;
+// The key is ZipFile for a Lambda, or Value for an environment variable.
+const INLINE = /^( *\w+): \|\n *\/\/@inline (\S+)[ \t]*$/gm;
 
 // Whole-line `#` comments in the template go too (they stay in the source),
 // except inside a block scalar (`key: |` or `key: >-`), where `#` is content.
@@ -58,7 +59,7 @@ function dropYamlComments(text) {
 function build(templatePath) {
   const dir = path.dirname(templatePath);
   return dropYamlComments(fs.readFileSync(templatePath, 'utf8'))
-    .replace(ZIPFILE, (_, indent, file) => `${indent}ZipFile: ${JSON.stringify(bundle(path.join(dir, file)))}`);
+    .replace(INLINE, (_, key, file) => `${key}: ${JSON.stringify(bundle(path.join(dir, file)))}`);
 }
 
 if (require.main === module) {
