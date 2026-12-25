@@ -807,20 +807,24 @@ types.
   The wait is that of the size that waits longest, and includes about 90 s of
   boot. The simulation has no quota: AWS refuses a launch over 256, and the job is
   tried again 120 s later. At 112, every Fargate Spot job started within a
-  minute. The EC2 Spot quota of 256 (`L-34B43A08`) is too small for every job of
-  that load to start within 5 minutes: that takes a budget of about 300, and so a
-  quota of about 460 (300, the 110 of the next item, and some room for other
-  projects). For 95% of the jobs, it takes a budget of 256 and a quota of about 420.
+  minute. The EC2 Spot quota of 256
+  (`L-34B43A08`) is too small for every job of that load to start within 5 minutes.
+  That takes a budget of about 300, at which AWS would count up to 436 vCPUs in the
+  same runs (see the next item), and so a quota of about 500 with some room for
+  other projects. For 95% of the jobs, it takes a budget of 256 and a quota of about
+  450.
 - **What the EC2 Spot quota counts** (2026-12-25): the vCPUs of open Spot
   requests, and a request stays open for a while after its machine has
-  terminated. At one moment the runners held 128 vCPUs and the open requests 198;
+  terminated: until 81 s after its job ended in the median, and 137 s at most, over
+  184 requests. At one moment the runners held 128 vCPUs and the open requests 198;
   66 of the 70 between them belonged to terminated machines. Over 4 busy hours at
   a budget of 64, the requests reached 174: 110 over the budget, its overshoot
   included. A budget of 160 lasted 5 minutes: a backlog of waiting jobs launched
   at once, the requests reached 256, and five launches failed with
-  `MaxSpotInstanceCountExceeded` (all five jobs launched 4 minutes later). At 128
-  the same excess gives 238, which leaves 18 vCPUs for a larger burst and for other
-  projects. To add up the open requests' vCPUs:
+  `MaxSpotInstanceCountExceeded` (all five jobs launched 4 minutes later). At 128,
+  the simulated burst of 8 pull requests brings the count to 222 in the median run,
+  and over 256 in a few of the 100, where AWS would refuse some launches at first.
+  To add up the open requests' vCPUs:
 
   ```bash
   $AWS ec2 describe-spot-instance-requests --filters Name=state,Values=open,active \
@@ -871,7 +875,7 @@ types.
   the default budgets, a job then fails to launch instead of waiting (see
   [traps.md](traps.md)).
 
-- **Template size:** 118,230 bytes, 11% of the S3 deploy's 1 MB limit. It's
+- **Template size:** 135,942 bytes (2026-12-25), 13% of the S3 deploy's 1 MB limit. It's
   already over the 51,200 bytes a template can be sent inline, so it deploys
   only through the deploy bucket.
 
