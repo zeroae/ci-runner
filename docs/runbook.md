@@ -873,7 +873,7 @@ types.
   the default budgets, a job then fails to launch instead of waiting (see
   [traps.md](traps.md)).
 
-- **Template size:** 139,272 bytes (2026-12-25), 13% of the S3 deploy's 1 MB limit. It's
+- **Template size:** about 139,000 bytes (2026-12-25), 13% of the S3 deploy's 1 MB limit. It's
   already over the 51,200 bytes a template can be sent inline, so it deploys
   only through the deploy bucket.
 
