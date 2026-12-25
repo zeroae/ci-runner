@@ -349,6 +349,15 @@ test('a job that puts its GitHub token anywhere but in a value under env: is fai
   }
 });
 
+test('a job with too many services is told of its GitHub token first, then of a setting, then of the limit', async () => {
+  const ten = Array.from({ length: 10 }, (_, i) => ({ ...redis, id: `s${i}`, ports: [] }));
+  for (const [last, why] of [[{ command: TOKEN, options: '--init' }, /: the service s9 sets command with the job's GitHub token,/], [{ options: '--init' }, /: the service s9 sets --init\./], [{}, /: it has 10 services,/]]) {
+    const t = setup({ plan: { job: assignment, report: { services: [...ten.slice(0, 9), { ...ten[9], ...last }] } } });
+    await t.deliver();
+    assert.match(t.failed(), why);
+  }
+});
+
 test('the job\'s GitHub token reaches a service through env:, and a secret as short as a port refuses no job', async () => {
   const services = [{ ...redis, ports: ['5432'], command: 'serve --port 5432', env: { GH_TOKEN: TOKEN } }];
   const t = setup({ plan: { job: assignment, report: { services } } });
@@ -699,10 +708,10 @@ const REFUSED = [
   ['UDP', { report: { services: [{ ...redis, id: 'dns', ports: ['53:53/udp'] }] } }, cant('the service dns sets ports with UDP')],
   ['a port out of range', { report: { services: [{ ...redis, ports: ['70000'] }] } }, cant('the service cache sets ports that are not like 6379 or 6379:6379')],
   ['two services on one port', { report: { services: [redis, { ...redis, id: 'other', ports: ['6379:6379'] }] } }, cant('the services cache and other use the same port')],
-  // GitHub's ids start with a letter or _.
   // ECS takes 10 containers in a task.
   ['more services than a task holds', { report: { services: Array.from({ length: 10 }, (_, i) => ({ ...redis, id: `s${i}`, ports: [] })) } }, cant('it has 10 services, and a task holds at most 9')],
   ['more services than a task with volumes holds', { report: { services: Array.from({ length: 9 }, (_, i) => ({ ...redis, id: `s${i}`, ports: [], ...(i === 5 && { volumes: ['a:/a'] }) })) } }, cant('it has 9 services, and a task holds at most 8 if one has volumes')],
+  // GitHub's ids start with a letter or _.
   ['a service named as the container that opens the volumes', { report: { services: [{ ...redis, id: '0-volumes' }] } }, cant('a service can\'t be named 0-volumes')],
   ['a service named as our own container', { report: { services: [{ ...redis, id: 'runner' }] } }, cant('a service can\'t be named runner')],
   // CloudFormation would resolve it, with the launcher's rights.
@@ -866,6 +875,45 @@ for (const [what, task, why] of [
     assert.equal(t.logs[0].handoff, 'failed');
   });
 }
+
+test('a reason why the volumes can\'t be opened names volumes: rather than quote one', async () => {
+  const report = { services: [{ ...redis, volumes: ['s3cret:/a', 'my-s3cret:/b'] }] };
+  const t = setup({ plan: { report }, watch: Infinity, task: opening({ reason: 'CannotCreateContainerError: mount my-s3cret at /mnt/services/s3cret' }) });
+  await t.deliver();
+  assert.equal(t.failed(), `${NOT_OPENED}: CannotCreateContainerError: mount [volumes of cache] at [volumes of cache]`);
+  const plain = setup({ plan: { report: { services: [{ ...redis, volumes: ['data:/a'] }] } }, watch: Infinity, task: opening({ reason: 'CannotCreateContainerError: no /mnt/services/data for data' }) });
+  await plain.deliver();
+  assert.equal(plain.failed(), `${NOT_OPENED}: CannotCreateContainerError: no [volumes of cache] for data`);
+});
+
+test('a job whose volumes can\'t be opened is failed and its task stopped in time, though GitHub hangs from the launch on', async () => {
+  // Without a health check, nothing else tells that its task will never take it over.
+  for (const options of ['', '--health-cmd true']) for (const ecs of [false, true]) for (const deaf of [false, true]) {
+    const hangs = { from: 0 };
+    const t = setup({ plan: { deaf, report: { services: [{ ...redis, volumes: ['a:/a'], options }] } }, watch: Infinity, timed: true, hangs, task: () => {
+      Object.assign(hangs, { from: 450e3, ecs });
+      return opening({ exitCode: 1 });
+    } });
+    assert.equal(await t.deliver(), 0);
+    assert.ok(t.left() >= 5e3, `${t.left()} ms left`);
+    assert.deepEqual(t.of('stopTask').map((s) => s.task), [TASK]);
+    assert.deepEqual(t.logs.map((l) => [l.handoff, l.why]), [['failed', `${NOT_OPENED}: 0-volumes ended with code 1`]]);
+  }
+});
+
+test('the container for the volumes is never named as a service that stopped or could not be started', async () => {
+  const ends = (services, stoppedReason = 'Task failed to start') => ({ desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason,
+    containers: [{ name: 'runner' }, { name: OPENER, exitCode: 0, healthStatus: 'UNKNOWN' }, ...services] });
+  const reason = cannotStart('exec: "/entry.sh": permission denied');
+  for (const [task, why] of [
+    [ends([{ name: 'cache', exitCode: 143, healthStatus: 'UNKNOWN' }, { name: 'db', exitCode: 1, healthStatus: 'UNKNOWN' }]), 'Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+    [ends([{ name: 'cache', reason }, { name: 'db', exitCode: 143, healthStatus: 'HEALTHY' }], reason), 'the service cache could not be started (permission denied): check its volumes'],
+  ]) {
+    const t = setup({ plan: withVolume, watch: Infinity, task });
+    await t.deliver();
+    assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
+  }
+});
 
 test('the container for the volumes, done, is no service that the job waits for', async () => {
   const t = setup({ plan: withVolume, task: opening({ exitCode: 0 }) });

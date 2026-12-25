@@ -302,11 +302,11 @@ function stoppedBefore(task, checked) {
 
 // Why the volumes could not be opened, or nothing. If the task is ending, one that was
 // stopped with it, or has no image, as the runner then, leaves the reason to the task.
-function notOpened(task) {
+function notOpened(task, services) {
   const { reason, exitCode } = ((task && task.containers) || []).find((c) => c.name === OPENER) || {};
   const ending = task && (task.desiredStatus === 'STOPPED' || task.stopCode);
   const failed = ending ? (reason ? !reason.startsWith('CannotPull') : exitCode && !BY_SIGNAL.includes(exitCode)) : reason || exitCode;
-  return failed ? `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason || `${OPENER} ended with code ${exitCode}`}` : undefined;
+  return failed ? `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? withoutValues(reason, services) : `${OPENER} ended with code ${exitCode}`}` : undefined;
 }
 
 // What a service that ECS can't start is told with, in place of ECS's reason, which
@@ -350,7 +350,7 @@ function withoutValues(reason, services) {
     return Object.entries({
       command: [service.command, words.join(' '), ...words], entrypoint: [entrypoint],
       options: [service.options, check && check.Command[1]],
-      volumes: volumes.flatMap((v) => { const { name, target } = volumeOf(v); return [v, name, target, path.posix.resolve(target)]; }),
+      volumes: volumes.flatMap((v) => { const { name, target } = volumeOf(v); return [v, name, target, path.posix.resolve(target), inRunner(name)]; }),
     }).flatMap(([setting, texts]) => texts.filter(Boolean).flatMap((t) => [t, JSON.stringify(t).slice(1, -1)]).map((text) => ({ text, label: `[${setting} of ${id}]` })));
   });
   let shown = '';
@@ -622,6 +622,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     let released = false;
     // Those that ECS has not shown as healthy, by its last word.
     let waiting = checked;
+    // Once seen it stays so, and the task's runner never starts.
+    let unopened;
     const release = () => {
       if (released || waiting.length) return;
       held.release();
@@ -638,7 +640,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // runner, for which all of them were healthy.
       if (shown && (shown.containers || []).some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING')) waiting = [];
       release();
-      const unopened = notOpened(shown);
+      unopened ||= notOpened(shown, services);
       const unhealthy = health.filter((c) => c.healthStatus === 'UNHEALTHY').map((c) => c.name);
       const job = await readJob().catch(() => null);
       if (cancelled(job)) return { handoff: 'cancelled' };
@@ -652,6 +654,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (unhealthy.length && job !== null) throw new Error(`The ${plural(unhealthy, 'is unhealthy: its', 'are unhealthy: their')} --health-cmd kept failing.`);
       await sleep(GITHUB_MS);
     }
+    // GitHub could not be read since.
+    if (unopened) throw new Error(unopened);
     if (!released) throw new Error(`The ${plural(waiting, 'was', 'were')} still not healthy ${Math.round((now() - began) / 1000)} s after the job's task was started, and a CI runner can't wait longer.`);
     // Its task may still take it over, as long as the assignment lasts.
     return { handoff: 'not seen', why: 'no step had started when the launcher\'s time ran out' };

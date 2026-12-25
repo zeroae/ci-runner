@@ -748,7 +748,8 @@ have 9 services, or 8 if one has volumes.
 
 If it fails, the launcher fails the job as soon as `DescribeTasks` shows it: ECS never
 starts the services that wait for it, but was seen on 2026-12-25 to keep the task
-for a minute, until another service that ran on had ended.
+for a minute, until another service that ran on had ended. If GitHub can't be read then,
+the job is failed when the launcher's time to watch ends, not left as `not seen`.
 
 **A cancelled job** is reported to GitHub by whichever runner has the session: the
 patched runner until it releases the session in step 7, the task's own after. If the patched runner reported
