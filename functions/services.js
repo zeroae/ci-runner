@@ -274,10 +274,11 @@ function refusal({ container, services, error }, arch, token) {
   return reason && `${CANT}: ${reason}. ${ELSEWHERE}`;
 }
 
-// The ARN of the task that RunTask started, or its reasons for none, thrown.
-function startedTask({ tasks, failures }) {
+// The ARN of the task that RunTask started, or its reasons for none, thrown,
+// without the values of the task's services, if it has any.
+function startedTask({ tasks, failures }, services = []) {
   if (tasks && tasks[0]) return tasks[0].taskArn;
-  const why = new Set((failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`));
+  const why = new Set((failures || []).map((f) => withoutValues(`${f.reason}${f.detail ? `: ${f.detail}` : ''}`, services)));
   throw new Error(`no task launched: ${[...why].join('; ') || 'no failure given'}`);
 }
 
@@ -340,7 +341,8 @@ function quotedAt(reason, at, value) {
 }
 
 // AWS's reason with the name of the setting in place of each value of a service that
-// it quotes, as written, split into words, or escaped as in JSON.
+// it quotes, as written, split into words, or escaped as in JSON. For AWS's text only:
+// a value may also be a word of the launcher's own, such as ci-spot.
 function withoutValues(reason, services) {
   // It quotes the image only, which may be the same word.
   if (reason.includes('CannotPullContainerError')) return reason;
@@ -366,6 +368,9 @@ function withoutValues(reason, services) {
   }
   return shown;
 }
+
+// What a call to AWS answers, or its error, without the values that it quotes.
+const quotingNone = (call, services) => call.catch((e) => { throw new Error(withoutValues(String(e.message || e), services)); });
 
 // Why a task that has ended did, in ECS's words, or nothing for one that may
 // still run the job. One told to stop may: its runner has not ended yet.
@@ -569,27 +574,27 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
   // Creates the job stack and answers its outputs. A stack that fails is left
   // as it is: only the sweeper deletes job stacks.
-  async function createJobStack(name, template, tags, remaining) {
-    const body = JSON.stringify(template);
+  async function createJobStack(name, services, { overrides, tags }, remaining) {
+    const body = JSON.stringify(jobTemplate(name, services, overrides, env));
     if (Buffer.byteLength(body) > TEMPLATE_LIMIT) {
       throw tooLarge(`${Buffer.byteLength(body)} bytes of at most 51,200 in its CloudFormation template`);
     }
-    await cloudformation.createStack({
+    await quotingNone(cloudformation.createStack({
       // With the token, a call sent twice makes one stack and no error.
       StackName: name, ClientRequestToken: name, TemplateBody: body, OnFailure: 'DO_NOTHING',
       Tags: tags.filter((t) => STACK_TAGS.includes(t.key)).map((t) => ({ Key: t.key, Value: t.value })),
-    });
+    }), services);
     for (;;) {
-      const [stack] = (await cloudformation.describeStacks({ StackName: name })).Stacks;
+      const [stack] = (await quotingNone(cloudformation.describeStacks({ StackName: name }), services)).Stacks;
       if (stack.StackStatus === 'CREATE_COMPLETE') return Object.fromEntries(stack.Outputs.map((o) => [o.OutputKey, o.OutputValue]));
       if (stack.StackStatus !== 'CREATE_IN_PROGRESS') {
         // The first resource that failed; the others were cancelled for it.
-        const failed = (await cloudformation.describeStackEvents({ StackName: name })).StackEvents
+        const failed = (await quotingNone(cloudformation.describeStackEvents({ StackName: name }), services)).StackEvents
           .filter((e) => e.ResourceStatus === 'CREATE_FAILED' && e.LogicalResourceId !== name).pop();
         const reason = (failed && failed.ResourceStatusReason) || stack.StackStatusReason || stack.StackStatus;
         // Only ECS knows how it counts a task definition, so its word is taken.
         const [, size] = /Actual length: '(\d+)'\. Max allowed length is '65536'/.exec(reason) || [];
-        throw size ? tooLarge(`${size} bytes of at most 65,536 in its task definition`) : new Error(`the job stack ${name} failed: ${reason}`);
+        throw size ? tooLarge(`${size} bytes of at most 65,536 in its task definition`) : new Error(`the job stack ${name} failed: ${withoutValues(reason, services)}`);
       }
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error(`the job stack ${name} took too long`);
       await sleep(STACK_MS);
@@ -778,8 +783,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
       // <stack>-job-<stamp>-<job id>, from the runner's <stack>-<stamp>-<job id>.
       const stackName = `${env.STACK_NAME}-job${name.slice(env.STACK_NAME.length)}`;
-      const quoting = (e) => { throw new Error(withoutValues(String(e.message || e), report.services)); };
-      const stack = await createJobStack(stackName, jobTemplate(stackName, report.services, request.overrides, env), request.tags, remaining).catch(quoting);
+      const stack = await createJobStack(stackName, report.services, request, remaining);
       await jobSecret.put({ SecretId: stack.Secret, SecretString: secret });
 
       // A job cancelled or lost meanwhile gets no task.
@@ -787,7 +791,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!held.running()) throw died(held);
       if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
-      task = startedTask(await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }).catch(quoting));
+      task = startedTask(await quotingNone(ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }), report.services), report.services);
       return await ended(await takeover(held, task, report.services, launch));
     } catch (e) {
       const why = String(e.message || e);

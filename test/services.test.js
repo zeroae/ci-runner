@@ -823,6 +823,7 @@ test('a reason of ECS or CloudFormation that quotes a service\'s settings names 
       'the job stack\'s reason': [{ stack: ['CREATE_FAILED'], stackError: reason }, `the job stack ${STACK} failed: ${shown}`],
       'an error of CloudFormation': [{ stack: [new Error(reason)] }, shown],
       'an error of ECS': [{ run: new Error(reason) }, shown],
+      'a failure of RunTask': [{ run: { tasks: [], failures: [{ reason: 'INVALID', detail: reason }] } }, `no task launched: INVALID: ${shown}`],
     }).map(([where, [given, why]]) => all.test(`${where}: ${shown.slice(0, 80)}, for ${JSON.stringify(settings).slice(0, 40)}`, async () => {
       const t = setup({ plan, ...given });
       await t.deliver();
@@ -831,6 +832,22 @@ test('a reason of ECS or CloudFormation that quotes a service\'s settings names 
     }));
   }),
 ));
+
+test('the launcher\'s own words stay whole, though a service sets a value that is among them', async () => {
+  const many = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`MY_SERVICE_SETTING_${i}`, 'x']));
+  const hint = /in its (CloudFormation template|task definition)\. Declare less for them: .* Or use ci-spot or ci-ondemand instead\.$/;
+  for (const [settings, given, why] of [
+    [{ command: 'ci-spot', env: many }, {}, hint],
+    [{ command: 'ci-spot' }, { stack: ['CREATE_FAILED'], stackError: 'Actual length: \'66179\'. Max allowed length is \'65536\' bytes.' }, hint],
+    [{ command: 'ci-runner' }, { stack: ['CREATE_FAILED'], stackError: 'bad ci-runner' }, new RegExp(`^the job stack ${STACK} failed: bad \\[command of cache\\]$`)],
+    [{ command: 'task launched' }, { run: { tasks: [], failures: [{ reason: 'no task launched' }] } }, /^no task launched: no \[command of cache\]$/],
+  ]) {
+    const t = setup({ plan: { report: { services: [{ ...redis, ...settings }] } }, ...given });
+    await t.deliver();
+    assert.match(t.failed(), why);
+    assert.equal(t.logs[0].why, t.failed());
+  }
+});
 
 test('when two services can\'t be started, both are named, whichever of them ECS gives the task\'s reason for', async () => {
   const [of, other] = [cannotStart('exec: "s3cret": permission denied'), cannotStart('exec: "/entry.sh": exec format error')];
