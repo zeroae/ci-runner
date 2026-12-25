@@ -574,10 +574,12 @@ gh run list --workflow patched-runner.yml --branch main --limit 3
 ```
 
 Only `main` can run it. An update that starts while another runs waits for it. To
-try a failed one again, start a new update: "Re-run failed jobs" proves a version
-that is no longer the candidate, and fails. A version that was published but not
-proved is proved again without a new build. After an update to an older release, the
-next weekly one goes back to the newest.
+try a failed one again, start a new update. "Re-run failed jobs" goes on with the
+version of the old run. If its proof failed, it fails again, since that version is no
+longer the candidate. If only going live failed, the version goes live with the proof
+it has, unless a newer GitHub release is live by then (below). A version that was
+published but not proved is proved again without a new build. After an update to an
+older release, the next weekly one goes back to the newest.
 
 **A run whose patch is not `main`'s any more stops by itself**, for example an old run
 that is started again. It looks when it starts and again just before it puts a version
@@ -585,6 +587,10 @@ live, and compares only the files that decide a version (`listener.patch`, `star
 `hook.js` and `build.sh`), so any other merge doesn't stop it. Its log says `main has
 newer files`, nothing goes live, and the issue stays as it is: the change to those
 files started a run of its own.
+
+**So does a run that would go back to an older GitHub release**, just before it puts
+its version live. Its log says `is live, of a newer release`, and the issue stays as it
+is. A release that you named may be older.
 
 **Hold the updates** while someone proves a branch on the live stack: an update
 takes over the candidate, and its proof would run through that branch's launcher.
@@ -818,11 +824,14 @@ make runner-live VERSION=<version>
 Going back marks the version you leave as **refused**: the weekly update never makes
 it live again. The mark is on that exact version, so a new GitHub release or a change
 to our patch, which makes a new version, is not refused. Any other move refuses
-nothing. It is going back when the version you name is
+nothing. It is going back when the version you name is:
 
 - of an older GitHub release than the live one, whichever was published first;
 - of the same release, and was published earlier;
-- of the same release, and was live before, unless it is refused itself.
+- of the same release, and was live before.
+
+Going forward again after a rollback refuses nothing: back to the version you left, or
+on to one of the same release that was published later.
 
 The command prints `refused: <version>` when it marks one, and `make runner-versions`
 shows the marks. If the version you left is not marked and must not come back, the next

@@ -77,9 +77,9 @@ describe('rolling back', { skip, concurrency: 4 }, () => {
     ok(await b.publish('live', second));
     ok(await b.publish('live', '--update', first));
     assert.deepEqual(await refusedAfter(b, second), [first]);
-    // Now a refused one is accepted again, by going forward to it.
-    assert.deepEqual(await refusedAfter(b, first), [second]);
-    assert.deepEqual(await refusedAfter(b, second), []);
+    // That rollback is undone, and then done again.
+    assert.deepEqual(await refusedAfter(b, first), []);
+    assert.deepEqual(await refusedAfter(b, second), [first]);
 
     // Only the first entry's `replaced` says that this one was live.
     const old = await runnerBucket(aws);
@@ -87,6 +87,35 @@ describe('rolling back', { skip, concurrency: 4 }, () => {
     await old.put('live', `${second}\n`);
     ok(await old.publish('live', '--update', first));
     assert.deepEqual(await refusedAfter(old, second), [first]);
+  });
+
+  test('undoing a rollback refuses nothing, also when the version it left was published earlier', async () => {
+    const b = await runnerBucket(aws);
+    const [first, second] = ['2.340.0-aaaaaaaaaaaa', MID];
+    await b.published(first, second);
+    ok(await b.publish('live', '--update', second));
+    ok(await b.publish('live', '--update', first));
+    assert.deepEqual(await refusedAfter(b, second), [first]);
+    assert.deepEqual(await refusedAfter(b, first), []);
+    assert.equal(await b.read('live'), `${first}\n`);
+  });
+
+  test('after a rollback past a good version, going forward to that one refuses nothing', async () => {
+    const [first, second, third] = ['2.340.0-aaaaaaaaaaaa', MID, '2.340.0-cccccccccccc'];
+    const b = await runnerBucket(aws);
+    await b.published(first, second, third);
+    assert.deepEqual(await refusedAfter(b, first, second, third), []);
+    assert.deepEqual(await refusedAfter(b, first), [third]);
+    assert.deepEqual(await refusedAfter(b, second), [third]);
+    // From there, the one published earlier is a rollback as ever.
+    assert.deepEqual(await refusedAfter(b, first), [second, third]);
+
+    // The same when the record missed the rollback, and is mended on the way.
+    const mended = await runnerBucket(aws);
+    await mended.published(first, second, third);
+    assert.deepEqual(await refusedAfter(mended, first, second, third), []);
+    ok(await mended.publishRefusing('*put-object*record/*', ['live', first]));
+    assert.deepEqual(await refusedAfter(mended, second), [third]);
   });
 
   test('the mark is on that exact version: the same release with another patch, or another release with the same one, is not refused', async () => {

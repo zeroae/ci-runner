@@ -925,7 +925,7 @@ is GitHub's own build, but for our `Runner.Listener.dll` and `handoff/`:
 | `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256}`, the last of the x64 archive. `build.sh` takes this JSON in place of a release, and then builds from exactly that. The versions made before the weekly update have none |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab`. Its metadata holds what the record says of it (below) |
 | `candidate` | the same for the version under test. There is no such object when nothing is |
-| `refused/<version>` | nothing: the mark itself says that someone rolled back from this version. `publish.sh live` writes it when a person goes to an older GitHub release or, of the same release, to a version published earlier or live before |
+| `refused/<version>` | nothing: the mark itself says that someone rolled back from this version. `publish.sh live` writes it when a person goes to an older GitHub release or, of the same release, to a version published earlier or live before. Going forward again after a rollback writes none |
 | `record/<number>` | one entry per time a version went live, from `000001`. JSON: `{version, replaced, at, by}`, where `by` is `person` or `update`, and `replaced` is `none` for a first version. An entry that can't be written is a warning, since the version is live by then. The next change of version adds it from the pointer's metadata, and until then no old version is removed |
 
 **Its name** is `<release>-<hash>`. The hash covers our own files that decide what
@@ -984,7 +984,7 @@ credential hold it:
 | `build` | builds the version | none |
 | `publish` | uploads it, unless an earlier run did, and makes it the candidate | publishing role |
 | `prove` | runs `prove.js`, and `prove.js cancel` unless that passed | the proof's App |
-| `live` | puts it live, only after a passed proof, and only if `main` still has the same files of ours | publishing role |
+| `live` | puts it live, only after a passed proof, and only if `main` still has the same files of ours and no newer GitHub release is live, unless a person named this one | publishing role |
 | `tidy` | clears the candidate, whatever became of the update, and removes old versions if a new one went live. If it fails, the update stands | publishing role |
 | `current` | unless all is well, and after a named release went live: reads which version is live now | publishing role |
 | `deadline` | asks GitHub when that version stops getting jobs | the proof's App |
@@ -1002,6 +1002,11 @@ another merge changes no version. If they differ, the run stops without a failur
 nothing goes live, `tidy` clears its candidate, and the issue stays as it is. The change
 to those files has a run of its own. What the run published before `main` moved stays,
 and nobody uses it.
+
+**An old run puts no older GitHub release live.** "Re-run failed jobs" can run only the
+`live` of an old run, with its old proof, after a later run put a newer release live. So
+`live` compares the two releases first, and stops the run in the same way. A release that
+a person named may be older.
 
 The publishing role is `ImagePushRole` (see "The runner image in ECR"). On the
 runner bucket it may list, read the pointers and the record, write versions,
@@ -1021,8 +1026,8 @@ up to date:
 - An update to a release that someone named, and that is older than GitHub's newest,
   says nothing of the newest when it finds that version live or refused. The issue then
   stays as it is, as it does after a proof by hand and after a run that stopped because
-  `main` has newer files. When that older version goes live, an open issue stays open
-  and gives the new live version and its date; none is opened.
+  `main` has newer files or a newer release is live. When that older version goes live,
+  an open issue stays open and gives the new live version and its date; none is opened.
 - When GitHub's list of releases can't be read, nobody knows whether a named release is
   the newest. A refused version is still reported then, and no issue is closed.
 - A `tidy` that fails after a version went live opens nothing and doesn't keep the

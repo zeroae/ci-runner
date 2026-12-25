@@ -12,7 +12,8 @@
 #   publish.sh clear-candidate     have them use the live version again
 #   publish.sh live <version>      make a published version live. Going back refuses the one
 #                                  it leaves: to an older GitHub release or, of the same
-#                                  release, to a version published earlier or live before
+#                                  release, to a version published earlier or live before.
+#                                  Going forward again after that refuses nothing
 #   publish.sh live --update <version>
 #                                  the same, but as the weekly update and not a person:
 #                                  never a refused version
@@ -154,19 +155,24 @@ mend_record() {
     entry=("$now" "$last_version" "$live_at" person)
   fi
   record "${entry[@]}" || { echo "the record misses $now, which is live, and could not be mended: nothing else was changed" >&2; exit 1; }
+  last_version=${entry[0]} last_replaced=${entry[1]}
 }
 
 # Whether going from the live version to this one is going back, as `back`. The
 # dates of publication can't say it alone: a version whose proof failed can go live
-# after one that was published later.
+# after one that was published later. Nor can having been live before: after a
+# rollback, the way forward leads to such versions too.
 read_back() { # <version>
   back=''
   is_name "$now" || return 0
-  local from=${now%-*} to=${1%-*} were_live
+  local from=${now%-*} to=${1%-*} left='' were_live
+  # The version that the last move left, if that move was a rollback.
+  if has "refused/$last_replaced"; then left=$last_replaced; fi
+  if [[ $1 == "$left" ]]; then return 0; fi
   if [[ $from != "$to" ]]; then
     if printf '%s\n' "$to" "$from" | sort -VC; then back=yes; fi
   elif [[ $(since "versions/$1/launcher.tar.gz") < $(since "versions/$now/launcher.tar.gz") ]]; then back=yes
-  elif [[ -n $last ]] && ! has "refused/$1"; then
+  elif [[ -n $last && -z $left ]] && ! has "refused/$1"; then
     "${aws[@]}" s3 cp --only-show-errors --recursive "s3://$bucket/record/" "$tmp/record"
     # The version live before there was a record is only named as replaced.
     were_live=$(jq -r '.version, .replaced' "$tmp"/record/*)
