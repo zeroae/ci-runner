@@ -100,6 +100,18 @@ describe('rolling back', { skip, concurrency: 4 }, () => {
     assert.equal(await b.read('live'), `${first}\n`);
   });
 
+  test('an older release is a rollback also when it is still refused from a rollback that failed halfway', async () => {
+    const b = await runnerBucket(aws);
+    await b.published(OLD, MID, NEW);
+    ok(await b.publish('live', MID));
+    // The mark comes first, so it is there although the pointer never moved.
+    assert.notEqual((await b.publishRefusing('*put-object*--key live *', ['live', OLD])).status, 0);
+    ok(await b.publish('live', '--update', NEW));
+    assert.deepEqual(await refusedAfter(b, MID), [NEW]);
+    assert.equal((await b.publish('live', '--update', NEW)).status, NO);
+    assert.equal(await b.read('live'), `${MID}\n`);
+  });
+
   test('after a rollback past a good version, going forward to that one refuses nothing', async () => {
     const [first, second, third] = ['2.340.0-aaaaaaaaaaaa', MID, '2.340.0-cccccccccccc'];
     const b = await runnerBucket(aws);

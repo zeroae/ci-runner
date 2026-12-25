@@ -168,9 +168,10 @@ read_back() { # <version>
   local from=${now%-*} to=${1%-*} left='' were_live
   # The version that the last move left, if that move was a rollback.
   if has "refused/$last_replaced"; then left=$last_replaced; fi
-  if [[ $1 == "$left" ]]; then return 0; fi
   if [[ $from != "$to" ]]; then
     if printf '%s\n' "$to" "$from" | sort -VC; then back=yes; fi
+  # Undoing that rollback.
+  elif [[ $1 == "$left" ]]; then return 0
   elif [[ $(since "versions/$1/launcher.tar.gz") < $(since "versions/$now/launcher.tar.gz") ]]; then back=yes
   elif [[ -n $last && -z $left ]] && ! has "refused/$1"; then
     "${aws[@]}" s3 cp --only-show-errors --recursive "s3://$bucket/record/" "$tmp/record"
