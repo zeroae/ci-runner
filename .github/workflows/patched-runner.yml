@@ -1,7 +1,9 @@
 name: patched-runner
 
-# The patched runner (patched-runner/): build it and run its tests, on the pull
-# requests that touch it. Nothing here publishes: `make runner-publish` does.
+# The patched runner (patched-runner/). On a pull request: its tests, and a
+# build if the pull request touches it. On main: the update, which takes
+# GitHub's newest release to live, or stops and leaves the live version alone
+# (docs/stack.md, "The weekly update"). Or, by hand, only a proof.
 on:
   pull_request:
     paths:
@@ -10,23 +12,338 @@ on:
       - "scripts/install-aws-emulator.sh"
       - "test/aws-emulator.js"
       - ".github/workflows/patched-runner.yml"
+  push:
+    branches: [main]
+    paths:
+      - "patched-runner/**"
+  schedule:
+    - cron: "43 7 * * 1" # weekly, Monday 07:43 UTC
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Update to this GitHub release, such as 2.339.1. Empty is the newest
+        required: false
+      version:
+        description: Only prove this published version, and update nothing. Make it the candidate first (docs/runbook.md)
+        required: false
 
 permissions:
   contents: read
 
+# There is one candidate and one live version, so main's runs take turns, and
+# none that waits is dropped for a later one. A pull request waits for nobody.
+concurrency:
+  group: patched-runner-${{ github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  queue: max
+
 jobs:
-  build:
+  pull-request:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # the merge commit and its parents: the first is the base
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       # For publish.sh's tests.
       - name: Install aws-emulator
         run: scripts/install-aws-emulator.sh
+      - name: Test the scripts
+        run: node --test patched-runner/test/*.test.js
+        env:
+          REQUIRE_AWS_EMULATOR: "1"
+      # The rest needs GitHub's newest release, which may not take our patch. That
+      # is no fault of a pull request that leaves the patched runner alone.
+      - name: Find the release, if the patched runner is touched
+        id: find
+        run: |
+          if ! git diff --quiet HEAD^1 HEAD -- patched-runner .github/workflows/patched-runner.yml; then
+            patched-runner/update.js find >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      # GitHub's own suite on the patched source, with ours in it.
+      - name: Test the patched source
+        if: steps.find.outputs.release != ''
+        run: patched-runner/build.sh test "$RELEASE"
+        env:
+          RELEASE: ${{ steps.find.outputs.release }}
+      - name: Build
+        if: steps.find.outputs.release != ''
+        run: patched-runner/build.sh build "$RELEASE"
+        env:
+          RELEASE: ${{ steps.find.outputs.release }}
+
+  # The update, one job per step, so that each step's result is a job's result,
+  # and only the jobs that need a credential have it: find, patch, test and build
+  # have none. The role trusts main only, and the environment admits only main,
+  # so the condition here is not what keeps a branch out.
+  find:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      release: ${{ steps.find.outputs.release }}
+      version: ${{ steps.find.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: find
+        run: patched-runner/update.js find "$NAMED" >> "$GITHUB_OUTPUT"
+        env:
+          NAMED: ${{ inputs.release }}
+          GITHUB_TOKEN: ${{ github.token }} # a shared address runs out of anonymous questions
+
+  decide:
+    needs: find
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the OIDC token for the publishing role
+    outputs:
+      next: ${{ steps.decide.outputs.next }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_IMAGE_PUSH_ROLE_ARN }}
+          aws-region: us-east-1
+      - id: decide
+        run: patched-runner/update.js decide "$VERSION" >> "$GITHUB_OUTPUT"
+        env:
+          VERSION: ${{ needs.find.outputs.version }}
+          RUNNER_BUCKET: ${{ vars.RUNNER_BUCKET }}
+          PROFILE: ""
+
+  patch:
+    needs: [find, decide]
+    if: needs.decide.outputs.next == 'build'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: patched-runner/build.sh source "$RELEASE"
+        env:
+          RELEASE: ${{ needs.find.outputs.release }}
+
+  test:
+    needs: [find, patch]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install aws-emulator
+        run: scripts/install-aws-emulator.sh
       # The scripts' tests, then GitHub's own suite on the patched source, with ours in it.
       - run: make runner-test
         env:
+          RELEASE: ${{ needs.find.outputs.release }}
           REQUIRE_AWS_EMULATOR: "1"
-      - run: make runner-build
+
+  build:
+    needs: [find, patch]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: patched-runner/build.sh build "$RELEASE"
+        env:
+          RELEASE: ${{ needs.find.outputs.release }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patched-runner
+          path: build/patched-runner/${{ needs.find.outputs.version }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # Publishes what was built, or takes a version that an earlier run published
+  # and couldn't prove, and makes it the candidate.
+  publish:
+    needs: [find, decide, test, build]
+    if: >-
+      !cancelled() && (needs.decide.outputs.next == 'prove'
+      || (needs.test.result == 'success' && needs.build.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # the OIDC token for the publishing role
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: needs.decide.outputs.next == 'build'
+        with:
+          name: patched-runner
+          path: build/patched-runner/${{ needs.find.outputs.version }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_IMAGE_PUSH_ROLE_ARN }}
+          aws-region: us-east-1
+      - run: patched-runner/update.js publish "$VERSION" ${BUILT:+"$BUILT"}
+        env:
+          VERSION: ${{ needs.find.outputs.version }}
+          BUILT: ${{ needs.decide.outputs.next == 'build' && format('build/patched-runner/{0}', needs.find.outputs.version) || '' }}
+          RUNNER_BUCKET: ${{ vars.RUNNER_BUCKET }}
+          PROFILE: ""
+
+  # The environment holds the credential for the canary repo, and admits only
+  # main. A job in an environment can't assume the role: its OIDC token has
+  # another subject. This log is public: prove.js prints neither that repo's
+  # name nor a link.
+  prove:
+    needs: [find, publish]
+    if: "!cancelled() && (inputs.version || needs.publish.result == 'success')"
+    runs-on: ubuntu-latest
+    environment: runner-proof
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The proof gives up after 20 minutes, and then cancels its job. `exec`, since
+      # GitHub signals only the step's own process: a shell would leave prove.js
+      # running, and it could still start a job.
+      - id: prove
+        run: exec patched-runner/prove.js "$VERSION"
+        timeout-minutes: 26
+        env:
+          VERSION: ${{ inputs.version || needs.find.outputs.version }}
+          PROOF_APP_ID: ${{ vars.PROOF_APP_ID }}
+          PROOF_APP_PRIVATE_KEY: ${{ secrets.PROOF_APP_PRIVATE_KEY }}
+          PROOF_CANARY_REPO: ${{ secrets.PROOF_CANARY_REPO }}
+      # The job that a proof left when this run was cancelled, or when GitHub's answer
+      # to its start got lost. GitHub gives a cancelled job 5 minutes for this.
+      - name: Cancel the proof job, if one is left
+        if: always() && steps.prove.outcome != 'success'
+        run: exec patched-runner/prove.js cancel
+        timeout-minutes: 4
+        env:
+          PROOF_APP_ID: ${{ vars.PROOF_APP_ID }}
+          PROOF_APP_PRIVATE_KEY: ${{ secrets.PROOF_APP_PRIVATE_KEY }}
+          PROOF_CANARY_REPO: ${{ secrets.PROOF_CANARY_REPO }}
+
+  # Not after a proof by hand, which published nothing.
+  live:
+    needs: [find, publish, prove]
+    if: "!cancelled() && needs.publish.result == 'success' && needs.prove.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the OIDC token for the publishing role
+    outputs:
+      went: ${{ steps.live.outputs.went }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_IMAGE_PUSH_ROLE_ARN }}
+          aws-region: us-east-1
+      - id: live
+        run: patched-runner/update.js live "$VERSION" "$PROOF" "$NAMED" >> "$GITHUB_OUTPUT"
+        env:
+          VERSION: ${{ needs.find.outputs.version }}
+          PROOF: ${{ needs.prove.result }}
+          NAMED: ${{ inputs.release }}
+          RUNNER_BUCKET: ${{ vars.RUNNER_BUCKET }}
+          PROFILE: ""
+
+  # Whatever became of the update, also when it is cancelled: no candidate is
+  # left. The old versions are removed only once a new one is live. If this job
+  # fails, the update stands.
+  tidy:
+    needs: [decide, publish, prove, live]
+    if: always() && (needs.decide.outputs.next == 'build' || needs.decide.outputs.next == 'prove')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the OIDC token for the publishing role
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_IMAGE_PUSH_ROLE_ARN }}
+          aws-region: us-east-1
+      - run: patched-runner/update.js tidy "$WENT"
+        env:
+          WENT: ${{ needs.live.outputs.went }}
+          RUNNER_BUCKET: ${{ vars.RUNNER_BUCKET }}
+          PROFILE: ""
+
+  # The report: one issue, open while the patched runner is not up to date. Three
+  # jobs, since each fact needs a credential that the others must not hold. They
+  # run whatever became of the update, and the issue is made without the first two
+  # if they fail. Which version is live is read last, as `live` can lose its machine
+  # after it moved the pointer. It is also read when a named release went live, which
+  # can be an older one: an open issue then gets that version's date.
+  current:
+    needs: [find, decide, live]
+    if: >-
+      always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.version
+      && needs.decide.outputs.next != 'nothing' && needs.decide.outputs.next != 'outdated'
+      && needs.live.outputs.went != 'outdated' && (needs.live.outputs.went != 'live' || inputs.release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the OIDC token for the publishing role
+    outputs:
+      live: ${{ steps.current.outputs.live }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_IMAGE_PUSH_ROLE_ARN }}
+          aws-region: us-east-1
+      - id: current
+        run: patched-runner/update.js current >> "$GITHUB_OUTPUT"
+        env:
+          RUNNER_BUCKET: ${{ vars.RUNNER_BUCKET }}
+          PROFILE: ""
+
+  # In the environment for the App, which alone may read GitHub's date.
+  deadline:
+    needs: current
+    if: always() && needs.current.outputs.live
+    runs-on: ubuntu-latest
+    environment: runner-proof
+    timeout-minutes: 10
+    outputs:
+      stops: ${{ steps.deadline.outputs.stops }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: deadline
+        run: patched-runner/update.js deadline "$LIVE" >> "$GITHUB_OUTPUT"
+        env:
+          LIVE: ${{ needs.current.outputs.live }}
+          PROOF_APP_ID: ${{ vars.PROOF_APP_ID }}
+          PROOF_APP_PRIVATE_KEY: ${{ secrets.PROOF_APP_PRIVATE_KEY }}
+
+  # The only job that may write issues. It has the jobs' results and outputs, and
+  # none of their logs. It leaves the issue alone after a proof by hand, in a run that
+  # is run again, and when main has newer files of ours, which it fetches with the
+  # checkout's own token.
+  report:
+    needs: [find, decide, patch, test, build, publish, prove, live, tidy, current, deadline]
+    if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: patched-runner/update.js report
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          NAMED: ${{ inputs.release }}
+          PROVED: ${{ inputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}

@@ -48,6 +48,11 @@ Parameters:
     Type: String
     Default: ""
     Description: Leave empty to create GitHub's OIDC provider. An account holds one provider per URL, so if `aws iam list-open-id-connect-providers` already shows token.actions.githubusercontent.com, give its ARN here.
+  CanaryRepo:
+    Type: String
+    Default: ""
+    AllowedPattern: "[A-Za-z0-9._-]*"
+    Description: The repo of GitHubOrg whose service jobs try the candidate version of the patched runner, by its name alone, as GitHub writes it. Empty means no repo does.
 
 Conditions:
   CreateProvider: !Equals [!Ref ExistingOidcProviderArn, ""]
@@ -353,7 +358,12 @@ Resources:
               # AWS can scope every action here.
               - Effect: Allow
                 Action: s3:GetObject
-                Resource: [!Sub "${RunnerBucket.Arn}/live", !Sub "${RunnerBucket.Arn}/versions/*"]
+                Resource: [!Sub "${RunnerBucket.Arn}/live", !Sub "${RunnerBucket.Arn}/candidate", !Sub "${RunnerBucket.Arn}/versions/*"]
+              # Without it S3 answers "access denied" for a candidate that isn't
+              # there, as it does for one that can't be read.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt RunnerBucket.Arn
               - Effect: Allow
                 Action: [cloudformation:CreateStack, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents]
                 Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-job-*/*"
@@ -423,7 +433,8 @@ Resources:
       # Unpacking the patched runner takes a new copy 410 MB, and less time with
       # more CPU, which comes with the memory.
       MemorySize: 1536
-      # It is 75 MB unpacked, and each job runs it in a second copy.
+      # It is 75 MB unpacked. A copy keeps two versions at most (the live one and
+      # the candidate), and each job runs in one more copy of its version.
       EphemeralStorage: { Size: 512 }
       LoggingConfig:
         LogGroup: !Ref LauncherLogGroup
@@ -449,6 +460,7 @@ Resources:
           SUBNET_AZ_IDS: !Join [",", [!GetAtt Subnet0.AvailabilityZoneId, !GetAtt Subnet1.AvailabilityZoneId, !GetAtt Subnet2.AvailabilityZoneId]]
           # For a service job: the patched runner, and what its task definition names.
           RUNNER_BUCKET: !Ref RunnerBucket
+          CANARY_REPO: !Ref CanaryRepo
           RUNNER_IMAGE: !Sub "${ImageRepository.RepositoryUri}:latest"
           RUNNER_LOG_GROUP: !Ref RunnerTaskLogGroup
           EXECUTION_ROLE_ARN: !GetAtt RunnerExecutionRole.Arn
@@ -972,9 +984,9 @@ Resources:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
-          # Only image.yml on this repo's main (a push, the schedule or a
-          # dispatch there). Any other branch, a pull request, a tag or
-          # another repo has a different sub.
+          # Only image.yml and patched-runner.yml on this repo's main (a push,
+          # the schedule or a dispatch there). Any other branch, a pull request,
+          # a tag, another repo or a job in an environment has a different sub.
           - Effect: Allow
             Principal:
               Federated: !If [CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]
@@ -1008,6 +1020,22 @@ Resources:
                   - ecr:BatchGetImage
                   - ecr:GetDownloadUrlForLayer
                 Resource: !GetAtt ImageRepository.Arn
+              # The weekly update of the patched runner (patched-runner/publish.sh).
+              # It sees the refused marks in the bucket's listing, and never writes
+              # or removes one: that is a person's to do.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt RunnerBucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: [!Sub "${RunnerBucket.Arn}/live", !Sub "${RunnerBucket.Arn}/candidate", !Sub "${RunnerBucket.Arn}/record/*"]
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: [!Sub "${RunnerBucket.Arn}/versions/*", !Sub "${RunnerBucket.Arn}/live", !Sub "${RunnerBucket.Arn}/candidate", !Sub "${RunnerBucket.Arn}/record/*"]
+              # Old versions and the candidate, but never the live pointer.
+              - Effect: Allow
+                Action: s3:DeleteObject
+                Resource: [!Sub "${RunnerBucket.Arn}/versions/*", !Sub "${RunnerBucket.Arn}/candidate"]
 
   # Each build tags one image index (:latest and :<date>-<sha>), and the
   # rule keeps the last 4 of those. It counts only tagged images: the index's
@@ -1173,7 +1201,7 @@ Resources:
                 Action: lambda:InvokeFunction
                 Resource: !GetAtt ArtifactBrokerFunction.Arn
 
-  # The patched runner's published versions, and the pointer to the live one
+  # The patched runner's published versions, and the pointers to two of them
   # (patched-runner/publish.sh). Not the artifact bucket: that one forgets its
   # objects after 7 days, and is read only from inside the VPC.
   RunnerBucket:
@@ -1241,7 +1269,7 @@ Outputs:
     Description: The repo variable ECR_IMAGE, which image.yml pushes to on main.
     Value: !GetAtt ImageRepository.RepositoryUri
   ImagePushRoleArn:
-    Description: The repo variable AWS_IMAGE_PUSH_ROLE_ARN, which image.yml assumes on main.
+    Description: The repo variable AWS_IMAGE_PUSH_ROLE_ARN, which image.yml and patched-runner.yml assume on main.
     Value: !GetAtt ImagePushRole.Arn
   ClusterName:
     Value: !Ref RunnerCluster
@@ -1256,7 +1284,7 @@ Outputs:
     Description: The artifact broker, which a job invokes for a presigned URL.
     Value: !Ref ArtifactBrokerFunction
   RunnerBucketName:
-    Description: The patched runner's published versions and the pointer to the live one (docs/runbook.md).
+    Description: The repo variable RUNNER_BUCKET, the patched runner's published versions and the pointers to the live one and the candidate (docs/runbook.md).
     Value: !Ref RunnerBucket
   ArtifactBucketName:
     Description: The artifact store's bucket, reachable only through the stack's VPC.

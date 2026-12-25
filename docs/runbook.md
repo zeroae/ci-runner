@@ -55,7 +55,7 @@ with no changes does nothing. `make deploy` never passes parameters, so a new
 stack takes the defaults (`SpotVcpuCap` 24, `OnDemandVcpuCap` 8,
 `FargateSpotVcpuCap` 48, `FargateVcpuCap` 8, `AppName`
 `zeroae-ci-runner`, `RunnerGroup` `ci-runner`, `LogRetentionDays` 30,
-`ExistingOidcProviderArn` empty), and an existing stack keeps whatever values
+`ExistingOidcProviderArn` empty, `CanaryRepo` empty), and an existing stack keeps whatever values
 it already has. In `zeroae-code` GitHub's OIDC provider already exists, so
 the first deploy that adds the image push must pass its ARN (see "Push the
 image to ECR"); an empty value would try to create a second provider for the
@@ -92,6 +92,20 @@ $AWS cloudformation describe-stacks --stack-name ci-runner \
   --query 'Stacks[0].Parameters' --output table
 ```
 
+`CanaryRepo` names the repo whose service jobs try a candidate of the patched
+runner (see "Publish, prove or roll back the patched runner"). Give its name
+without the org, spelled as on GitHub. Empty, no repo gets a candidate, and no
+proof can pass. The name must not be written in this repo, so take it from the
+wizard's `.env`, and leave the parameter's value out of anything you post:
+
+```bash
+. ./.env
+$AWS cloudformation deploy --stack-name ci-runner \
+  --template-file build/template.yaml --s3-bucket "$B" --s3-prefix ci-runner \
+  --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
+  --parameter-overrides CanaryRepo="$CI_RUNNER_CANARY_REPO"
+```
+
 Before raising a budget, check its quota still covers it (see "Measured
 numbers").
 
@@ -103,7 +117,8 @@ prints its size and fails at the limit).
 The live stack runs whatever branch was deployed last, for every consumer
 repo. Whoever deploys a branch owns the stack until they report back.
 
-- **One prover at a time.** Agree who holds the stack before deploying.
+- **One prover at a time.** Agree who holds the stack before deploying, and hold
+  the patched runner's updates (see "Keep the patched runner up to date").
 - **Deploy on top of the latest work.** Merge the integration branch's tip
   (or `main`) into your branch first, so your deploy carries everyone's
   changes, not an older stack.
@@ -519,29 +534,215 @@ The bucket isn't versioned, so that empties it. A stack created again with
 the same name and account would try to create the same bucket name and fail
 while the old one remains.
 
-## Publish or roll back the patched runner
+## Publish, prove or roll back the patched runner
 
 The **patched runner** is GitHub's runner with our patch, for service jobs
 (see "The patched runner" in [stack.md](stack.md)). Its versions sit in the
-stack's bucket `RunnerBucketName`, and the object `live` names the one in use.
-Publishing and rolling back never deploy the stack. Both need Docker, for the
-.NET SDK, and work from an x64 or an arm64 machine.
+stack's bucket `RunnerBucketName`. The object `live` names the one in use, and
+`candidate` the one under test, which only the canary repo's service jobs use.
+None of this deploys the stack. Publishing needs Docker, for the .NET SDK, and
+works from an x64 or an arm64 machine.
 
 **GitHub sets a deadline.** It stops giving jobs to a runner 63 days after a
-newer version is available, or sooner for a critical security fix. Publish an
-update before then: nothing does it for you yet.
+newer version is available, or sooner for a critical security fix. The weekly
+update keeps ahead of it, so the commands from "Publish" on are for when you want
+to do a step yourself.
 
-**Publish:**
+### Keep the patched runner up to date
 
-1. To move to a newer GitHub release, put its version, commit and x64 SHA-256
-   in `patched-runner/release.env` (the file says where each comes from;
-   `gh release list -R actions/runner -L 3` shows the newest).
-2. Build, test, publish and make it live, in about 6 minutes:
+Every Monday the workflow `patched-runner.yml` takes GitHub's newest release,
+applies our patch, tests, publishes, proves it with the canary repo's service job,
+and puts it live. A change under `patched-runner/` that reaches `main` starts the
+same. If any step fails, the live version stays, the run is red, and an issue opens
+(see "When the update opens an issue"). If the newest version is already live,
+nothing happens. If it is refused, the update skips it, and the issue opens too.
 
-   ```bash
-   make runner-publish
-   make runner-versions     # every published version, oldest first; one says "live"
-   ```
+**Set it up once.** After a deploy that has the role's rights on the runner bucket,
+set the repo variable it reads (`out` is in "Push the image to ECR"):
+
+```bash
+gh variable set RUNNER_BUCKET --repo zeroae/ci-runner --body "$(out RunnerBucketName)"
+```
+
+It also needs what a proof needs, listed below.
+
+**Start an update by hand**, for example the same day as a critical security fix:
+
+```bash
+make runner-update                     # to GitHub's newest release
+make runner-update RELEASE=2.339.1     # to that release, an older one too
+gh run list --workflow patched-runner.yml --branch main --limit 3
+```
+
+Only `main` can run it. An update that starts while another runs waits for it. To
+try a failed one again, start a new update. "Re-run failed jobs" goes on with the
+version of the old run. If its proof failed, it fails again, since that version is no
+longer the candidate. If only going live failed, the version goes live with the proof
+it has, unless a newer GitHub release is live by then (below). A version that was
+published but not proved is proved again without a new build. After an update to an older
+release, the next weekly one goes back to the newest.
+
+**Running a run's jobs again never touches the issue**, however it ends, since the jobs
+that aren't run again keep their old results. Its log says `this run was run again`. To
+bring the issue up to date, start a new update: `make runner-update`. Do the same if only
+the `report` job failed.
+
+**A run whose patch is not `main`'s any more stops by itself**, for example an old run
+that is started again. It looks when it starts and again just before it puts a version
+live, and compares only the files that decide a version (`listener.patch`, `start.py`,
+`hook.js` and `build.sh`), so any other merge doesn't stop it. Its log says `main has
+newer files`, nothing goes live, and the issue stays as it is: the change to those
+files started a run of its own. It looks once more before it reports, so the issue also
+stays as it is if the run failed, or if its version went live before `main` changed.
+
+**So does a run that would go back to an older GitHub release**, just before it puts
+its version live. Its log says `is live, of a newer release`, and the issue stays as it
+is, also if the run fails before that. A release that you named may be older.
+
+**Hold the updates** while someone proves a branch on the live stack: an update
+takes over the candidate, and its proof would run through that branch's launcher.
+
+```bash
+gh run list --workflow patched-runner.yml --branch main --limit 3     # none in progress or queued
+gh workflow disable patched-runner.yml
+# ... the proof ...
+gh workflow enable patched-runner.yml
+make runner-update                     # what was missed meanwhile
+```
+
+While it is disabled, nothing starts it: not the schedule, a change on `main` or
+`make runner-prove`. Pull requests that touch the patched runner aren't built.
+
+**A patch change that needs a newer launcher goes live only once that launcher is
+deployed.** Merging it starts an update, whose proof runs through the live launcher
+and fails. Deploy, then start an update: `make runner-update`.
+
+**GitHub turns the schedule off after 60 days without activity in a public repo.**
+`gh workflow list --all` then shows `disabled_inactivity`. Turn it on again, and
+catch up:
+
+```bash
+gh workflow enable patched-runner.yml
+make runner-update
+```
+
+`image.yml` has a schedule too, and is turned off the same way.
+
+### When the update opens an issue
+
+"The patched runner is not updated" is open for as long as that is true. Service
+jobs go on with the live version until the date in the issue. Each failed update
+rewrites its text, so keep notes in comments. It closes by itself: don't close it by
+hand, or the next failure opens another. If a good run leaves it open, its log says why,
+such as that the run was run again: the next update that finds all well closes it. After
+an update to an older release that you named, an open issue stays open, with the new live
+version and its date.
+
+The issue names the step. Its link leads to the run, whose log says why:
+
+| Step | What to do |
+|---|---|
+| finding the release | GitHub didn't answer, or its release has no checksum or commit yet. Start again: `make runner-update`. If a release was named, check its number: `gh release list --repo actions/runner` |
+| reading the published versions | the workflow can't read the bucket. Check the repo variables `RUNNER_BUCKET` and `AWS_IMAGE_PUSH_ROLE_ARN` (`gh variable list`), and that the stack with the role's rights is deployed (`make deploy`). If the log says that the run's files could not be compared with `main`'s, GitHub didn't answer. Then `make runner-update` |
+| applying the patch | GitHub changed the code that we patch. Mend the patch (below) |
+| testing | see which test fails: `make runner-test RELEASE=<release>`. If GitHub changed what we patch, mend the patch (below) |
+| building | `make runner-build RELEASE=<release>` shows the same error. If the patch no longer compiles, mend it (below) |
+| publishing | an upload or the candidate pointer failed. `make runner-update` goes on from there, and replaces half an upload |
+| proving | the canary repo's service job failed, or didn't finish in 20 minutes: `make canary-runs` lists it. See "A failed proof" below. If the log says that the job could not be cancelled, it may still run: cancel it in the canary repo |
+| going live | `make runner-versions` shows which version is live. If the new one isn't, someone refused it meanwhile, or changed the live version, or GitHub didn't answer: `make runner-update`. If it is, the job was lost just after it: `make runner-live VERSION=<version>` adds its line to the record if that is missing, and `make runner-update` closes the issue |
+
+A step that was cancelled or ran out of time has nothing to mend:
+`make runner-update`. If the issue says that the candidate was not cleared, end the
+test: `make runner-candidate-clear`.
+
+**A red run that opened no issue.** Its `report` log says why. A run that was run again,
+that has older files of ours than `main`, or that is for an older release than the live
+one says nothing of how things are now: `make runner-update` does. If the run's version
+is live, only what comes after failed, and the log says what is left to do:
+
+- the `live` job is red, but `make runner-versions` shows its version as live: the job
+  was lost just after it moved the pointer. `make runner-live VERSION=<version>` adds its
+  line to the record if that is missing.
+- `the candidate was not cleared`: `make runner-candidate-clear`. The next update
+  clears it too, if it still names a version that is live or refused by then.
+- `the old versions were not removed`: `make runner-clean`. If it says that the record
+  does not end with the live version, add the missing line first:
+  `make runner-live VERSION=<the live version>`. A version is live as soon as the
+  pointer names it, so a record that couldn't be written is a warning, not a failure.
+
+**Mend the patch.** Get the patched source of that release, edit it, and write the
+patch back:
+
+```bash
+patched-runner/build.sh source <release>     # leaves build/patched-runner/src, also if the patch doesn't apply
+# If it doesn't apply, apply what fits. Each .rej file holds what didn't: put that in by hand, then delete the file
+git -C build/patched-runner/src apply --reject "$PWD/patched-runner/listener.patch"
+# ... edit build/patched-runner/src ...
+git -C build/patched-runner/src add -N .
+git -C build/patched-runner/src diff -- src/Runner.Listener src/Test > patched-runner/listener.patch
+make runner-test RELEASE=<release>
+```
+
+Open a pull request with it. Its merge starts an update.
+
+**A failed proof.** The version is published, so the next update only proves it
+again. Find out which of these it is:
+
+- **The patch needs a newer launcher** than the deployed one. Deploy it (see "Deploy
+  and update the stack"), then `make runner-update`.
+- **The proof itself couldn't run**: its log says `PROOF_APP_ID is not set`, or that
+  GitHub answered 401, 403, 404 or 422 (the canary repo's copy of the proof workflow
+  is an old one). Check what the proof needs, at the end of "Publish by hand".
+  Meanwhile, prove the version by hand as described there, and
+  make it live.
+- **The job ran, and failed.** Read its log in the canary repo, and the launcher's
+  (see "Read the logs"). If it says that the repo has no secret `POSTGRES_PASSWORD`,
+  set it, as at the end of "Publish by hand". If the fault is in the patch, mend it.
+  If it passes when tried again, start an update.
+
+**A refused version.** Someone rolled back from the version that GitHub's newest
+release makes, so the update skips it, and the live one grows old. Fix what was
+wrong with it: a change to the patch makes a new version, which is not refused. A
+newer GitHub release does too. If nothing was wrong after all, accept it:
+
+```bash
+make runner-live VERSION=<version>           # removes the mark; "removed" in make runner-versions: publish it first
+make runner-update                           # finds it live, and closes the issue
+```
+
+**The date.** If the issue calls it an estimate, GitHub had given none. Ask again,
+for the GitHub release of the live version (`gh` needs `admin:org`):
+
+```bash
+make runner-versions                                                         # which is live
+gh api /orgs/zeroae/actions/runners/deprecations/2.339.1 --jq .runtime_deprecates_at    # empty: no date yet
+gh release list --repo actions/runner --exclude-pre-releases                 # else 63 days from the first newer one
+```
+
+**When the date is near** and the newest release still can't go live, win time, in
+this order:
+
+1. If the version is published and only its proof can't run, prove it by hand and
+   make it live ("Publish by hand").
+2. Update to a release between the live one and the newest, if our patch still
+   applies to it: `make runner-update RELEASE=<release>`. It lasts longer than the
+   live one. The issue stays open and gives the new date, and the next weekly update
+   tries the newest again.
+3. If the newest is refused for a fault that is smaller than having no service jobs,
+   accept it.
+4. Once the date has passed, service jobs no longer start. A job with `services:`
+   also runs on `ci-spot` or `ci-ondemand`, which don't use the patched runner:
+   change its capacity label until the update is through.
+
+### Publish by hand
+
+Build, test and publish a version, in about 6 minutes. Nobody uses it yet:
+
+```bash
+make runner-publish                    # GitHub's newest release; ends with "published: <version>"
+make runner-publish RELEASE=2.339.1    # that release
+make runner-versions                   # every published version, oldest first; one says "live"
+```
 
 A version is named `<release>-<hash>`, for example `2.339.1-0123456789ab`: the
 hash covers the patch and every other file in `patched-runner/` that decides
@@ -549,35 +750,163 @@ what the version holds, so any change to them makes a new name. A published
 version is never overwritten: publishing it again is refused, by the script
 and by the bucket's policy.
 
-If the patch no longer applies, or a test fails, nothing is published and the
-live version stays. To mend the patch, run `patched-runner/build.sh source`,
-which leaves the patched source in `build/patched-runner/src` (apply it by
-hand there if it doesn't apply), edit it, then write it back:
+**Trace a version, or build it again.** Each one keeps the GitHub release it was
+built from, with its commit and the archive's checksum. `build.sh` takes that record
+and builds from exactly the same. Check out the commit of this repo that made the
+hash first; `build.sh version` shows it:
 
 ```bash
-git -C build/patched-runner/src add -N .
-git -C build/patched-runner/src diff -- src/Runner.Listener src/Test > patched-runner/listener.patch
+RUNNERS=$($AWS cloudformation describe-stacks --stack-name ci-runner \
+  --query "Stacks[0].Outputs[?OutputKey=='RunnerBucketName'].OutputValue" --output text)
+RECORD=$($AWS s3 cp "s3://$RUNNERS/versions/<version>/release.json" -)
+patched-runner/build.sh version "$RECORD"
+patched-runner/build.sh build "$RECORD"
 ```
 
-**Roll back** to any published version, at once:
+If the patch no longer applies, or a test fails, nothing is published and the
+live version stays. "Mend the patch" above says how to go on.
+
+**Prove it**, with a real service job in the canary repo, which queries a Postgres.
+This uses the live stack, so agree who holds it first (see "Proving a change live").
+An update that starts between steps 1 and 2 takes the candidate over, and this proof
+then fails; do both again:
+
+1. Make it the candidate. From then on every service job of the canary repo runs
+   on it, and no other repo's:
+
+   ```bash
+   make runner-candidate VERSION=<version>
+   ```
+
+2. Start the proof, which waits up to 20 minutes for the job:
+
+   ```bash
+   make runner-prove VERSION=<version>
+   gh run list --workflow patched-runner.yml --event workflow_dispatch --limit 1
+   gh run watch <run id> --exit-status
+   ```
+
+   Its log ends with `proof passed`, or with the reason and `proof failed`. It
+   doesn't link to the job, since this repo's logs are public: `make canary-runs`
+   lists the canary repo's runs. If you cancel the run here, it cancels the job in the
+   canary repo too. Until the GitHub App for the proof exists
+   ([#87](https://github.com/zeroae/ci-runner/issues/87) has the owner's steps),
+   the proof fails with `PROOF_APP_ID is not set`. Start the job by hand
+   instead, and look at how it ends:
+
+   ```bash
+   . ./.env
+   gh workflow run patched-runner-proof.yml --repo "zeroae/$CI_RUNNER_CANARY_REPO" -f version=<version>
+   make canary-runs
+   ```
+
+3. If it passed, make it live. The next service job of every repo uses it; a job
+   that has started keeps its version to its end:
+
+   ```bash
+   make runner-live VERSION=<version>
+   ```
+
+4. Passed or not, end the test:
+
+   ```bash
+   make runner-candidate-clear
+   ```
+
+**The proof needs, once:**
+
+- the stack's parameter `CanaryRepo` (see "Deploy and update the stack"). Without
+  it the job runs on the live version, and fails for that.
+- the workflow [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml)
+  in the canary repo, in `.github/workflows/` on `main`. Copy it again when it
+  changes here, before the next proof; a merge that also changes the patch starts one. An
+  old copy can pass and prove less than this one, and nothing says so. GitHub refuses only
+  a copy that lacks an input the proof sends.
+- the canary repo's secret `POSTGRES_PASSWORD`, for the job's database. It is a throwaway:
+  each job has a new database, which is gone with the job, and nothing else uses the
+  password. Any one line will do, and it can be changed at any time. This sets a random one
+  and doesn't show it:
+
+  ```bash
+  . ./.env
+  openssl rand -hex 24 | gh secret set POSTGRES_PASSWORD --repo "zeroae/$CI_RUNNER_CANARY_REPO"
+  ```
+
+- the GitHub App for the proof, and the environment `runner-proof` that holds its key
+  ([#87](https://github.com/zeroae/ci-runner/issues/87)). The App's optional right to
+  read the org's self-hosted runners gives the issue GitHub's own date.
+
+**A patch that needs a newer launcher fails its proof until that launcher is
+deployed**, because the job goes through the live one. The version stays off
+meanwhile. Deploy, then prove it again: it needs no new build.
+
+**Roll back** to any published version, at once. The next service job uses it,
+with no launcher restart:
 
 ```bash
 make runner-versions
 make runner-live VERSION=<version>
 ```
 
-A running copy of the launcher keeps the version it fetched at its first
-service job; new copies take the live one. To make every service job use it from
-now on, replace the running copies. Any configuration change does that, and the
-next deploy that changes the function brings its description back:
+On a version made from `main` as it was before [#92](https://github.com/zeroae/ci-runner/pull/92)
+(merged on 2026-12-25), a job whose
+services set `env:`, `options:`, `command:`, `entrypoint:` or `volumes:` fails before its
+first step, and so does the proof.
+
+Going back marks the version you leave as **refused**: the weekly update never makes
+it live again. The mark is on that exact version, so a new GitHub release or a change
+to our patch, which makes a new version, is not refused. Any other move refuses
+nothing. It is going back when the version you name is:
+
+- of an older GitHub release than the live one, whichever was published first;
+- of the same release, and was published earlier;
+- of the same release, and was live before.
+
+The first move forward after a rollback refuses nothing: back to the version you left, or
+on to one of the same release that was published later. A second one is judged as above:
+if it goes to a version of the same release that was live before and isn't refused
+itself, it refuses the one it leaves.
+
+The command prints `refused: <version>` when it marks one, and `make runner-versions`
+shows the marks. If the version you left is not marked and must not come back, the next
+update can still put it live: hold the updates (above) until it is fixed.
+
+**Accept a refused version again** by making it live by hand, with the same
+`make runner-live`: that removes its mark. If `make runner-versions` says
+`removed`, its files are gone, so publish it again first.
+
+**Read the record** of what went live, oldest first:
 
 ```bash
-$AWS lambda update-function-configuration --function-name ci-runner-launcher \
-  --description "restarted $(date -u +%FT%TZ) for another patched runner" >/dev/null
+make runner-record
+# 2026-12-24T10:11:12Z 2.340.0-0123456789ab replaced=2.339.1-ba9876543210 by=person helped=yes
 ```
 
+`by` says whether a person or the weekly update made it live. `helped=no`
+means that the update did it and that our own files hadn't changed since the
+version it replaced: a GitHub release that went through untouched. The version that was live
+before the record began has no line of its own; the first line names it under
+`replaced`.
+
+**Remove old versions**, those published more than 90 days ago, and uploads
+that stopped halfway that long ago. The update does this each time it puts a version
+live. By hand:
+
+```bash
+make runner-clean
+```
+
+It never removes the live version, the one that was live before it, or the
+candidate. If it can't tell which those are, it removes nothing and says so.
+When it says that the record does not end with the live version, that version went
+live and its entry couldn't be written. The next change of version adds it, and so does
+`make runner-live VERSION=<the live version>`. Before
+the first change of version there is no record yet, so there is nothing to
+clean by. A refused mark stays when its version is removed. Don't make a
+version older than 90 days live, or the candidate, while a clean-up runs.
+
 If an upload stops halfway, the next `make runner-publish` refuses and prints
-the command that removes the half. The bucket has `DeletionPolicy: Retain`, so
+the command that removes the half; the update removes it itself. The bucket has `DeletionPolicy: Retain`, so
 deleting the stack leaves it; empty and delete it as under "Find an artifact".
 
 ## Delete a job stack that won't go

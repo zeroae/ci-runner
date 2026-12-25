@@ -204,7 +204,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, launchServiceJob
   // One Fargate task holding the job and its services (./services.js), or
   // nothing for a job that ended on GitHub before its task took it over.
   async function launchServiceTask(m, name, runnerId, jitConfig, { readJob, remaining }) {
-    const { failure, unassigned, ...outcome } = await launchServiceJob({ name, runnerId, jitConfig, arch: shapeOf(m).arch, request: taskRequest(m, name, runnerId), readJob, remaining });
+    const { failure, unassigned, ...outcome } = await launchServiceJob({ repo: m.repo, name, runnerId, jitConfig, arch: shapeOf(m).arch, request: taskRequest(m, name, runnerId), readJob, remaining });
     if (failure) throw Object.assign(new Error(failure), { unassigned });
     log(JSON.stringify({ repo: m.repo, job_id: m.job_id, ...outcome }));
     return ['failed', 'cancelled'].includes(outcome.handoff) ? undefined : outcome.task;

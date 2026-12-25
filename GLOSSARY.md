@@ -53,6 +53,22 @@ The `runs-on` label `ci-services`, which says a job declares **service container
 Passing a **service job** that GitHub has already assigned from the launcher to the job's own task, without GitHub seeing a change of **CI runner**.
 _Avoid_: reassignment, takeover
 
+**Patched runner**:
+GitHub's runner with our patch, which can accept a **service job** in the launcher and run it in the job's own task. Each build of it is a version, and a published version never changes.
+_Avoid_: custom runner, fork
+
+**Live version**:
+The version of the **patched runner** that service jobs use.
+_Avoid_: current version, latest (the newest version need not be live)
+
+**Candidate**:
+The one published version of the **patched runner** under test, when there is one. Only the canary repo's service jobs use it. A version that passes its proof can go live.
+_Avoid_: release candidate, beta
+
+**Refused version**:
+A published version of the **patched runner** that someone rolled back from. The weekly update never makes it live again; making it live by hand accepts it again. The mark is on that exact version, and outlasts its files.
+_Avoid_: bad version, blocked version
+
 **vCPU budget**:
 The most vCPUs that the CI runners of one capacity may hold at once. A job that would go over it waits.
 _Avoid_: "cap" in prose (that was the old runner count). The parameters that set the budgets are still named `*VcpuCap` (`SpotVcpuCap`, `OnDemandVcpuCap`, `FargateSpotVcpuCap`, `FargateVcpuCap`).

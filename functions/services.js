@@ -419,7 +419,7 @@ const tooLarge = (what) => new Error(`This job's services are too large for one 
 // The job stack: the job's task definition, and the secret, which is empty
 // here. Whoever can read a stack can read its template, so nothing secret goes
 // in it: of an env: value, only the variable's name and the entry that holds it.
-function jobTemplate(name, services, { cpu, memory }, env) {
+function jobTemplate(name, version, services, { cpu, memory }, env) {
   const Tags = [{ Key: 'ci-runner:stack', Value: env.STACK_NAME }];
   const LogConfiguration = { LogDriver: 'awslogs', Options: {
     'awslogs-group': env.RUNNER_LOG_GROUP, 'awslogs-region': { Ref: 'AWS::Region' }, 'awslogs-stream-prefix': 'runner',
@@ -450,7 +450,11 @@ function jobTemplate(name, services, { cpu, memory }, env) {
           { Name: RUNNER, Image: env.RUNNER_IMAGE, Essential: true, LogConfiguration,
             EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', START],
             ...(volumes.length && { MountPoints: mountPoints }),
-            Environment: [{ Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) }],
+            Environment: [
+              { Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) },
+              // For the job's steps: the proof of a candidate checks it.
+              { Name: 'CI_RUNNER_VERSION', Value: version },
+            ],
             Secrets: [fromSecret('WORKER_BOOTSTRAP', RUNNER_ENTRY)],
             // ECS doesn't start it if one of them ends first.
             DependsOn: services.map((service) => ({ ContainerName: service.id, Condition: healthOf(service).check ? 'HEALTHY' : 'START' })) },
@@ -482,22 +486,51 @@ function jobTemplate(name, services, { cpu, memory }, env) {
 
 function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp }) {
   const work = path.join(tmp, 'ci-runner-services');
-  let fetched;
+  // The version each pointer named when this copy of the launcher last read it,
+  // and the versions unpacked in the copy.
+  const pointed = {};
+  const unpacked = new Set();
 
-  // The version that was live when this copy of the launcher had its first
-  // service job; every job of this copy, and its task, uses that one. Fetched
-  // then rather than when the copy starts, so ordinary jobs never wait for it.
-  function patchedRunner() {
-    fetched ??= (async () => {
-      const version = (await s3.get('live')).toString().trim();
-      const archive = await s3.get(`versions/${version}/launcher.tar.gz`);
-      // What a copy that was cut off left in this same place.
-      fs.rmSync(work, { recursive: true, force: true });
-      const dir = path.join(work, version);
-      unpack(archive, dir);
-      return { version, dir };
-    })().catch((e) => { fetched = undefined; throw e; });
-    return fetched;
+  async function read(pointer) {
+    pointed[pointer] = (await s3.get(pointer)).toString().trim();
+    return pointed[pointer];
+  }
+
+  // The canary repo's jobs try the candidate, when there is one; every other job
+  // gets the live version. A candidate that can't be read is an error, never "no
+  // candidate": the job would pass on the live version, and prove nothing.
+  async function versionFor(repo) {
+    if (env.CANARY_REPO && repo === `${env.GITHUB_ORG}/${env.CANARY_REPO}`) {
+      try {
+        return await read('candidate');
+      } catch (e) {
+        if (e.name !== 'NoSuchKey') throw new Error(`the candidate can't be read: ${e.message}`);
+        delete pointed.candidate;
+      }
+    }
+    return read('live');
+  }
+
+  // The patched runner for one job, which uses this version to its end, its task
+  // included. The pointers are read for each job, so a version goes live, or is
+  // rolled back, without a restart. Only what they name stays unpacked, two
+  // versions at most: the copy's temporary space holds no more than a few. A copy
+  // handles one job at a time, so nothing removed here is in use.
+  async function patchedRunner(repo) {
+    const version = await versionFor(repo);
+    const dir = path.join(work, version);
+    fs.mkdirSync(work, { recursive: true });
+    for (const name of fs.readdirSync(work)) {
+      if (unpacked.has(name) && Object.values(pointed).includes(name)) continue;
+      // An old version, or what a copy that was cut off left in this same place.
+      unpacked.delete(name);
+      fs.rmSync(path.join(work, name), { recursive: true, force: true });
+    }
+    if (!unpacked.has(version)) {
+      unpack(await s3.get(`versions/${version}/launcher.tar.gz`), dir);
+      unpacked.add(version);
+    }
+    return { version, dir };
   }
 
   async function until(check, ms) {
@@ -575,8 +608,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
   // Creates the job stack and answers its outputs. A stack that fails is left
   // as it is: only the sweeper deletes job stacks.
-  async function createJobStack(name, services, { overrides, tags }, remaining) {
-    const body = JSON.stringify(jobTemplate(name, services, overrides, env));
+  async function createJobStack(name, version, services, { overrides, tags }, remaining) {
+    const body = JSON.stringify(jobTemplate(name, version, services, overrides, env));
     if (Buffer.byteLength(body) > TEMPLATE_LIMIT) {
       throw tooLarge(`${Buffer.byteLength(body)} bytes of at most 51,200 in its CloudFormation template`);
     }
@@ -743,7 +776,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     }
   }
 
-  // Launches one service job: { name, runnerId, jitConfig } is its registration,
+  // Launches one service job of `repo`: { name, runnerId, jitConfig } is its registration,
   // `arch` its architecture, `request` the RunTask of its task but for the task
   // definition, `readJob(ms)` reads the job from GitHub within that time and
   // `remaining` tells the milliseconds the launcher has left. Answers { handoff, why, task, version }
@@ -751,7 +784,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // already reported on GitHub, unless it is `unreported`. Otherwise answers
   // { failure }, with `unassigned` for a job that wasn't given to this runner.
   return async function launchServiceJob(launch) {
-    const { name, runnerId, jitConfig, arch, request, remaining } = launch;
+    const { repo, name, runnerId, jitConfig, arch, request, remaining } = launch;
     const callMs = () => Math.max(LAST_CALL_MS, Math.min(CALL_MS, remaining() - WATCH_MARGIN_MS));
     const readJob = () => launch.readJob(callMs());
     // The launch, whose calls to GitHub and ECS end in time.
@@ -764,7 +797,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       ...outcome, ...(task && !['taken over', 'not seen'].includes(outcome.handoff) && await stop(task, timed)), task, version,
     });
     try {
-      const runner = await patchedRunner();
+      const runner = await patchedRunner(repo);
       version = runner.version;
       held = start(runner.dir, jitConfig);
       const ours = (j) => Boolean(j && j.status === 'in_progress' && j.runner_id === runnerId);
@@ -785,7 +818,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
       // <stack>-job-<stamp>-<job id>, from the runner's <stack>-<stamp>-<job id>.
       const stackName = `${env.STACK_NAME}-job${name.slice(env.STACK_NAME.length)}`;
-      const stack = await createJobStack(stackName, report.services, request, remaining);
+      const stack = await createJobStack(stackName, version, report.services, request, remaining);
       await jobSecret.put({ SecretId: stack.Secret, SecretString: secret });
 
       // A job cancelled or lost meanwhile gets no task.

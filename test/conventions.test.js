@@ -69,7 +69,7 @@ test('every env var a function reads is set on that function in the template', (
   }
 });
 
-test('the launcher, notifier and sweeper carry identical copies of the GitHub helpers', () => {
+test('the launcher, notifier, sweeper and github.js carry identical copies of the GitHub helpers', () => {
   const pick = (src, re) => (src.match(re) || [])[0];
   const helpers = {
     API: /^const API = .*$/m,
@@ -77,9 +77,11 @@ test('the launcher, notifier and sweeper carry identical copies of the GitHub he
     appJwt: /^function appJwt\([^]*?\n\}$/m,
     gh: /^ {2}async function gh\([^]*?\n {2}\}$/m,
   };
+  // The patched runner's scripts sign as an App too, but print none of GitHub's answers.
+  const proof = 'patched-runner/github.js';
   const files = ['launcher', 'notifier', 'sweeper'].map((f) => `functions/${f}.js`);
   for (const [name, re] of Object.entries(helpers)) {
-    const [first, ...rest] = files.map((f) => ({ f, code: pick(read(f), re) }));
+    const [first, ...rest] = [...files, ...(name === 'gh' ? [] : [proof])].map((f) => ({ f, code: pick(read(f), re) }));
     assert.ok(first.code, `${first.f} has no ${name}`);
     for (const o of rest) assert.equal(o.code, first.code, `${o.f}'s ${name} differs from ${first.f}'s`);
   }

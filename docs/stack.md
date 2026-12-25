@@ -11,7 +11,8 @@ functions/<name>.js         one Lambda each: one CommonJS file, no npm deps. clo
 test/<name>.test.js         node --test tests, run against functions/<name>.js
 scripts/build-template.js   template.yaml -> build/template.yaml (git-ignored)
 patched-runner/             GitHub's runner with our patch, for service jobs: the patch, the
-                            task's start script and hook, their tests, build and publish
+                            task's start script and hook, their tests, build, publish, proof and
+                            weekly update
 ```
 
 ## Adding a Lambda
@@ -622,7 +623,7 @@ runner's registration:
 
 ```js
 createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
-  -> launchServiceJob({ name, runnerId, jitConfig, arch, request, readJob, remaining })
+  -> launchServiceJob({ repo, name, runnerId, jitConfig, arch, request, readJob, remaining })
   -> { handoff, why, unreported, unstopped, task, version } | { failure, unassigned }
 ```
 
@@ -650,9 +651,14 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
 
 What it does, in order:
 
-1. Reads `live` and fetches that version's `launcher.tar.gz`, once per copy of
-   the launcher, at that copy's first service job, so ordinary jobs never wait for
-   it. The task gets the same version, whatever `live` says by then.
+1. Reads which version the job gets, for each service job: the one `live` names,
+   or for a job of the canary repo (the parameter `CanaryRepo`) the one
+   `candidate` names, if there is one. The job and its task keep that version,
+   whatever the pointers say by then. A candidate that can't be read fails the
+   launch, which is retried: on the live version its proof would prove nothing.
+   Then it fetches the version's `launcher.tar.gz`, unless this copy of the
+   launcher has it unpacked already, and removes the versions that the pointers,
+   as this copy last read them, no longer name.
 2. Starts the patched runner in a private folder under `/tmp`, removed when the
    call ends, with an environment of `PATH`, `HOME`, `TMPDIR`, `CI_HANDOFF_DIR` and
    one .NET setting: no AWS credentials.
@@ -783,7 +789,8 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
   `runner` is essential and the services are not: a
   service that stops doesn't stop the job, and the task ends with the runner.
   Everything logs to the Fargate runners' log group, a service in the stream
-  `runner/<service id>/<task id>`. A service also gets `GITHUB_ACTIONS=true`, and
+  `runner/<service id>/<task id>`. Only `runner` has `CI_RUNNER_VERSION`, the patched
+  runner's version, which every step inherits. A service gets `GITHUB_ACTIONS=true`, and
   `CI=true` unless its `env:` sets `CI`, as GitHub's runner does on EC2.
 - A stack that fails is left as it is (`OnFailure: DO_NOTHING`): only the sweeper
   deletes job stacks.
@@ -802,11 +809,12 @@ queued to the first step in 4 service jobs, against 24 to 30 s in 3 ordinary one
 In those service jobs a step found neither the secret nor the signed link in any
 process's environment or command line.
 
-**Permissions.** The launcher may read the runner bucket; create and read stacks
-named `${stack}-job-*`; have CloudFormation, and only it (`aws:CalledViaLast`),
-create the secret and register the task definition of that name; write that secret,
-but not read it; run that task definition in the stack's cluster; and stop the
-cluster's tasks (`ecs:StopTask`), by the same grant as the sweeper's. It may delete
+**Permissions.** The launcher may read the runner bucket, and list it: without that
+S3 answers *access denied*, not *not found*, for a candidate that isn't there. It may
+create and read stacks named `${stack}-job-*`; have CloudFormation, and only it
+(`aws:CalledViaLast`), create the secret and register the task definition of that name;
+write that secret, but not read it; run that task definition in the stack's cluster; and
+stop the cluster's tasks (`ecs:StopTask`), by the same grant as the sweeper's. It may delete
 none of them. Only the execution role reads the secrets.
 
 **Its log** has one line per accepted job, `{repo, job_id, handoff, why,
@@ -942,6 +950,9 @@ an instance has no instance profile, so it can't pull from private ECR.
 
 The outputs `ImageRepositoryUri` and `ImagePushRoleArn` are the repo
 variables `ECR_IMAGE` and `AWS_IMAGE_PUSH_ROLE_ARN` that `image.yml` reads.
+`patched-runner.yml` assumes the same role, for the runner bucket (see "The weekly
+update" under "The patched runner"), and reads the output `RunnerBucketName` as the
+variable `RUNNER_BUCKET`.
 There is nothing to rotate: the push uses a short-lived OIDC token, and no
 AWS key or GitHub token is stored anywhere.
 
@@ -977,32 +988,181 @@ a merge commit: a rebase would re-resolve every one of those conflicts.
 `patched-runner/` builds GitHub's runner with a patch of ours, so that a job
 can be accepted in one place and run in a task that starts later
 ([ADR-0002-002](adr/0002-002-patched-runner-accepts-service-jobs.md)). The
-launcher uses it for service jobs (see "A service job"). The runbook's "Publish or roll back the patched runner"
-has the commands.
+launcher uses it for service jobs (see "A service job"). The runbook's "Publish,
+prove or roll back the patched runner" has the commands.
 
-- **`release.env`** names the GitHub release: version, commit and the x64
-  archive's SHA-256. The build checks all three.
 - **`listener.patch`** touches only the listener. Its logic is in the new file
   `Handoff.cs`, called from `Runner.cs` and `JobDispatcher.cs`; its tests are
   `HandoffL0.cs`, inside GitHub's own suite.
 - **`start.py`** and **`hook.js`** run in the task (below).
-- **`build.sh`** makes a version, **`publish.sh`** publishes it.
-  `.github/workflows/patched-runner.yml` tests and builds it on the pull
-  requests that touch it.
+- **`build.sh`** makes a version, of GitHub's newest full release or of one it is
+  given. It asks GitHub for the release's commit and its x64 archive's SHA-256,
+  and checks both. It also says whether `main` has newer ones of the files that decide
+  a version. **`publish.sh`** publishes a version, which moves no pointer,
+  and moves the pointers.
+- **`prove.js`** proves a version, **`update.js`** decides what the weekly
+  update does, and **`report.js`** what the issue about a failed one says (all
+  below). **`github.js`** holds their calls to GitHub.
+- **`.github/workflows/patched-runner.yml`** runs the update on `main`. On a pull
+  request that touches `patched-runner/` or the workflow, it runs the scripts'
+  tests and GitHub's suite, and builds. For the other files it watches (the
+  Makefile, the S3 emulator's), it runs only the scripts' tests, so a GitHub
+  release that our patch doesn't fit can't fail them.
 
-**A version** is two files, because the listener runs without the worker and
-is a quarter of the size. Everything in them is GitHub's own build, but for
-our `Runner.Listener.dll` and `handoff/`:
+**A version** is two archives, because the listener runs without the worker and
+is a quarter of the size, and a record of the release. Everything in the archives
+is GitHub's own build, but for our `Runner.Listener.dll` and `handoff/`:
 
 | Object in `RunnerBucketName` | Holds |
 |---|---|
 | `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
 | `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
-| `live` | the live version's name and a newline, such as `2.339.1-0123456789ab` |
+| `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256}`, the last of the x64 archive. `build.sh` takes this JSON in place of a release, and then builds from exactly that. The versions made before the weekly update have none |
+| `live` | the live version's name and a newline, such as `2.339.1-0123456789ab`. Its metadata holds what the record says of it (below) |
+| `candidate` | the same for the version under test. There is no such object when nothing is |
+| `refused/<version>` | nothing: the mark itself says that someone rolled back from this version. `publish.sh live` writes it when a person goes to an older GitHub release or, of the same release, to a version published earlier or live before. The first move forward after a rollback writes none; a second one, to a version of the same release that was live before and isn't refused itself, marks the version it leaves |
+| `record/<number>` | one entry per time a version went live, from `000001`. JSON: `{version, replaced, at, by}`, where `by` is `person` or `update`, and `replaced` is `none` for a first version. An entry that can't be written is a warning, since the version is live by then. The next change of version adds it from the pointer's metadata, and until then no old version is removed |
+
+**Its name** is `<release>-<hash>`. The hash covers our own files that decide what
+it holds (`listener.patch`, `start.py`, `hook.js` and `build.sh`) and nothing of
+GitHub's, so two versions with the same hash differ only by the GitHub release.
 
 `functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
 `tar` or `gzip`. Downloading and unpacking it takes a new copy at 1,536 MiB
 about 1.5 s (ten copies, 2026-12-24: 1.5 to 1.9 s) and 410 MB of memory.
+
+**Proving a version.** `patched-runner/prove.js <version>` starts the canary
+repo's proof job, waits for the run it started, and ends with status 0 and the
+line `proof passed`, or with status 1 and the line `proof failed`; the reason goes
+to the error output. It moves no pointer: make the version the candidate first. A job that
+hasn't finished 20 minutes after its start, its wait for a runner included, is
+cancelled and has failed.
+
+`prove.js cancel` is the second step of the workflow's `prove` job, and runs unless the
+proof passed. It cancels a job that the proof left: this run was cancelled, or GitHub's
+answer to the start got lost. GitHub signals only a step's own process, and gives it 10
+seconds, so the proof can't do this itself. The proof saves its run's id under
+`RUNNER_TEMP`, and sends along this run's id and attempt, which the proof workflow shows
+in its run's name. `cancel` finds the run by either, waits 60 s for the ordinary
+cancellation, and then cancels by force. It takes less than 4 of the 5 minutes that
+GitHub gives a cancelled job, and leaves the jobs of other runs alone.
+
+Since this repo's logs are public, `prove.js` prints no link, no
+name of the canary repo, and nothing that GitHub answers but the status.
+
+The proof job is the workflow
+[`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml), which the
+canary repo holds a copy of on its `main`. It is a service job on `ci-fargate`, so
+that a Spot reclaim can't fail it. It passes only if:
+
+- `CI_RUNNER_VERSION` is the version under test;
+- its service, a Postgres with a health check, takes a connection as soon as the steps
+  start. Nothing tries again, so a job that didn't wait for its services can fail;
+- the password from the canary repo's secret `POSTGRES_PASSWORD`, which the service got
+  through `env:`, is taken for a query, and a wrong one is refused. The step connects to
+  the task's own address, because the image asks for no password on `localhost`.
+
+Without the secret, Postgres would stop before any step ran, and the job would only say
+that a service stopped. So the service then gets a stand-in for the password, and a step
+says that the secret is missing. The proof runs through the live launcher, on purpose: a
+patch that needs a newer launcher fails until that launcher is deployed.
+
+The workflow `patched-runner.yml` runs it, in an update or by hand, from the GitHub
+environment `runner-proof`, which admits only `main`. The environment holds a
+GitHub App's id and key (`PROOF_APP_ID`, `PROOF_APP_PRIVATE_KEY`) and the canary
+repo's name (`PROOF_CANARY_REPO`). The App may only read and write Actions, in the
+canary repo alone, and, if the owner granted it, read the org's self-hosted
+runners, for the date below. This repo's own token can't start a job in another repo, and the
+`ci-runner` App would need that right in every repo it serves.
+
+**The weekly update.** `patched-runner.yml` runs it on `main`: each Monday, when a
+change under `patched-runner/` reaches `main`, and by hand. Each step is a job of
+its own, so a job's result says which step failed, and only the jobs that need a
+credential hold it:
+
+| Job | Does | Credential |
+|---|---|---|
+| `find` | finds the release, and names the version it makes with our files | none |
+| `decide` | stops the run if `main` has newer files of ours. Else looks at the bucket: the version is live or refused (nothing more happens, but a candidate that still names it is cleared), published but not live (it is proved again), or new | publishing role |
+| `patch` | applies the patch | none |
+| `test` | the scripts' tests, and GitHub's suite with ours in it | none |
+| `build` | builds the version | none |
+| `publish` | uploads it, unless an earlier run did, and makes it the candidate | publishing role |
+| `prove` | runs `prove.js`, and `prove.js cancel` unless that passed | the proof's App |
+| `live` | puts it live, only after a passed proof, and only if `main` still has the same files of ours and no newer GitHub release is live, unless a person named this one | publishing role |
+| `tidy` | clears the candidate, whatever became of the update, and removes old versions if a new one went live. If it fails, the update stands | publishing role |
+| `current` | unless all is well, and after a named release went live: reads which version is live now | publishing role |
+| `deadline` | asks GitHub when that version stops getting jobs | the proof's App |
+| `report` | opens, changes or closes the issue (below) | this workflow's token, which may write issues |
+
+`update.js` makes the decisions, one command per job, and its header lists them.
+Its tests run the jobs in order on fakes, and on the real `publish.sh` with
+aws-emulator. The runs on `main` take turns, in one concurrency group: there is one
+candidate. `image.yml` is a workflow of its own, so neither can stop the other.
+
+**An older commit's run puts no older patch live.** A run can be started again, or two
+changes can take their turns in the wrong order. So `decide` and `live` compare the
+files that decide a version's hash with those at `main`'s head, and nothing else, since
+another merge changes no version. If they differ, the run stops without a failure:
+nothing goes live, `tidy` clears its candidate, and the issue stays as it is. The change
+to those files has a run of its own. `report` compares them too (below). What the run
+published before `main` moved stays, and nobody uses it.
+
+**An old run puts no older GitHub release live.** "Re-run failed jobs" can run only the
+`live` of an old run, with its old proof, after a later run put a newer release live. So
+`live` compares the two releases first, and stops the run in the same way. A release that
+a person named may be older.
+
+The publishing role is `ImagePushRole` (see "The runner image in ECR"). On the
+runner bucket it may list, read the pointers and the record, write versions,
+pointers and record entries, and delete versions and the candidate. It can't delete
+the live pointer, and can't write or remove a refused mark. It doesn't trust a job
+in an environment, whose OIDC token has another `sub`, so `prove` and `deadline` can't
+publish and the other jobs can't reach the App's key.
+
+**The issue.** `report` runs whatever became of the other jobs, and reads only
+their results and outputs, whether the run is run again, and whether `main` has newer
+files of ours. There is one issue, open while the patched runner is not up to date:
+
+- It opens, with `needs-triage`, when a step fails, crashes, runs out of time or is
+  cancelled, and when GitHub's newest release makes a refused version. A later
+  failure rewrites it. It closes when a run puts a version of GitHub's newest release
+  live, or finds it live.
+- From a run's second attempt on (`GITHUB_RUN_ATTEMPT`), the issue stays as it is however
+  the run ended. GitHub lets a run's failed jobs be run again for 30 days, and the other
+  jobs keep their first results, which may no longer hold: someone may have rolled back
+  since, or a later run may have opened the issue. The first attempt reported, and an
+  update started afresh says how things are now.
+- When `main` has newer files of ours by then, the issue stays as it is however the run
+  ended, also if a person named its release: the change to those files has a run of its
+  own, which reports. If that can't be told, the run is reported as any other.
+- An update to a release that someone named, and that is older than GitHub's newest,
+  says nothing of the newest when it finds that version live or refused. The issue then
+  stays as it is, as it does after a proof by hand and after a run that stopped because
+  a newer release is live. When that older version goes live,
+  an open issue stays open and gives the new live version and its date; none is opened.
+- A run that fails, or finds its version refused, leaves the issue as it is when its own
+  version or a newer release is live, unless a person named its release. So a run that
+  loses its `live` after the pointer moved opens nothing: it is red, and its version is
+  live. A newer release can be live when someone put it there during the run, or when
+  GitHub withdrew it since.
+- When GitHub's list of releases can't be read, nobody knows whether a release that
+  someone named is the newest. A refused version is still reported then, and no issue is
+  closed. The next weekly run that finds all well closes it.
+- A `tidy` that fails after a version went live opens nothing and doesn't keep the
+  issue open: the patched runner is up to date, the run is red, and the next update
+  that puts a version live cleans up again. So does a record entry that couldn't be
+  written, since the clean-up then refuses to run. After a failed update, the issue says
+  that the candidate was left.
+- The update finds its issue by a mark in the text and by the author,
+  `github-actions[bot]`, since anyone can open an issue here.
+- The date is GitHub's own (`runtime_deprecates_at` of
+  `GET /orgs/{org}/actions/runners/deprecations/{version}`). GitHub gives it late,
+  and only the App may ask, so without it the date is an estimate: 63 days from the
+  first newer release. On 2026-12-24, GitHub's date for 2.335.1 was 66 days after
+  2.336.0.
+- GitHub hides a secret in a log but not in an issue. So the text is made only from
+  the words in `report.js` and from versions and dates that match a pattern.
 
 **Holding a job.** Run `<root>/bin/Runner.Listener run --jitconfig <config>`
 with `CI_HANDOFF_DIR` naming an empty folder, and with
@@ -1087,6 +1247,29 @@ It doesn't wait for a port to answer.
 public access blocked, no expiry, `DeletionPolicy: Retain`. Its policy refuses
 a write under `versions/` that carries no `If-None-Match`, so nobody can
 overwrite a published file.
+
+**Refused versions and the record.** `publish.sh` alone writes both; the
+runbook says what they mean to the owner.
+
+- Its exit status is for scripts: 0 is done or yes, 3 is no, and anything else
+  is a failure that answers nothing. So `publish.sh refused <version>` ends
+  with 3 only when it has looked and found no mark, and
+  `publish.sh live --update <version>` ends with 3 only when the version is
+  refused. Call the script itself, not `make`, which turns every failure into 2.
+- The update needs no right to write under `refused/`: only a person's
+  rollback writes a mark, and only a person's `live` removes one.
+- `live` replaces only the pointer it read (`If-Match`), so two changes at once
+  can't undo each other unseen. It writes the pointer first and the entry
+  second. The pointer's metadata holds the entry, so if the second write fails,
+  the command only warns, and the next `live` adds the missing entry.
+- A version needed help (`helped=yes`) if a person made it live, or if its hash
+  isn't the hash of the version it replaced: our own files changed.
+- `publish --update <folder>` is for the update: it replaces an upload that stopped
+  halfway, where a person is told to look first.
+- `clean` works from one listing of the bucket, so a candidate that isn't there
+  is told apart from one that can't be read. It takes the version live before
+  from the record's last entry, and removes nothing unless that entry is for
+  the live version.
 
 ## The artifact store
 

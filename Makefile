@@ -6,11 +6,11 @@ AWS      = aws --profile $(PROFILE) --region $(REGION)
 # The deploy bucket, made outside the stack (docs/runbook.md). Looked up only when used.
 BUCKET  ?= $(STACK)-deploy-$(shell $(AWS) sts get-caller-identity --query Account --output text)
 
-.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-live runner-versions
+.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-update runner-candidate runner-candidate-clear runner-prove runner-live runner-versions runner-record runner-clean
 .DEFAULT_GOAL := help
 
 help: ## List the targets
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-15s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-22s %s\n", $$1, $$2}'
 	@echo "  Layout and conventions: docs/stack.md; procedures: docs/runbook.md; traps: docs/traps.md"
 
 test: ## Run the unit tests (node --test, no npm deps)
@@ -55,18 +55,46 @@ consumers: ## List every job, in the runner group's repos, whose runs-on names a
 
 RUNNER = STACK=$(STACK) PROFILE=$(PROFILE) REGION=$(REGION) patched-runner/publish.sh
 
-runner-test: ## Run the patched runner's tests, and GitHub's own suite with ours in it (needs Docker, about 4 minutes)
+# The GitHub release to build, such as 2.339.1; empty is the newest. The recipes
+# read it from the environment, as it can also be the JSON of `build.sh release`.
+export RELEASE ?=
+
+runner-test: ## Run the patched runner's tests, and GitHub's own suite with ours in it (needs Docker, about 4 minutes); RELEASE=2.339.1 for that release
 	node --test patched-runner/test/*.test.js
-	patched-runner/build.sh test
+	patched-runner/build.sh test "$$RELEASE"
 
-runner-build: ## Build the patched runner into build/patched-runner/<version> (needs Docker)
-	patched-runner/build.sh
+runner-build: ## Build the patched runner into build/patched-runner/<version> (needs Docker); RELEASE=2.339.1 for that release
+	patched-runner/build.sh build "$$RELEASE"
 
-runner-publish: runner-test ## Build and publish the patched runner, and make it live, without a stack deploy
-	$(RUNNER) publish
+# The release is looked up once, so that what was tested is what is published.
+# No $(MAKE) here: `make -n` runs a line that has it, and would publish.
+runner-publish: ## Test, build and publish the patched runner, which nobody uses until it is the candidate or live; RELEASE=2.339.1 for that release
+	node --test patched-runner/test/*.test.js
+	RELEASE=$$(patched-runner/build.sh release "$$RELEASE") && export RELEASE \
+	  && patched-runner/build.sh test "$$RELEASE" && $(RUNNER) publish
 
-runner-live: ## Make a published patched runner live again, e.g. VERSION=2.339.1-0123456789ab
+runner-update: ## Start the weekly update now, on main: to GitHub's newest release, or RELEASE=2.339.1 for that one
+	gh workflow run patched-runner.yml --ref main -f release="$$RELEASE"
+
+runner-candidate: ## Have the canary repo's service jobs try a published patched runner, e.g. VERSION=2.339.1-0123456789ab
+	$(RUNNER) candidate $(VERSION)
+
+runner-candidate-clear: ## Have the canary repo's service jobs use the live patched runner again
+	$(RUNNER) clear-candidate
+
+# Without a version, the workflow would run a whole update.
+runner-prove: ## Start the workflow that proves the candidate, VERSION, with the canary repo's service job
+	@test -n "$(VERSION)" || { echo "give the version to prove: make runner-prove VERSION=<version>" >&2; exit 1; }
+	gh workflow run patched-runner.yml --ref main -f version=$(VERSION)
+
+runner-live: ## Make a published patched runner live, a newer or an earlier one, e.g. VERSION=2.339.1-0123456789ab. Going back refuses the one it leaves
 	$(RUNNER) live $(VERSION)
 
-runner-versions: ## List the published patched runners, and which is live
+runner-versions: ## List the published patched runners, and which is live, the candidate or refused
 	@$(RUNNER) list
+
+runner-record: ## List each time a patched runner went live, and whether it needed help
+	@$(RUNNER) record
+
+runner-clean: ## Remove the patched runners older than 90 days, but never the live one, the one before it or the candidate
+	$(RUNNER) clean
