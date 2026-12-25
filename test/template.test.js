@@ -153,9 +153,14 @@ test('the launcher\'s role runs only the two task definitions in the cluster, an
   assert.match(pass[0], /iam:PassedToService: ecs-tasks\.amazonaws\.com/);
   const tag = st.find((s) => /Action: ecs:TagResource\n/.test(s));
   assert.match(tag, /ecs:CreateAction: RunTask/);
-  // The budget reads the cluster's tasks; nothing else on ECS.
+  // The budget reads the cluster's tasks, and a service job's may be stopped, by
+  // the sweeper's own grant; nothing else on ECS.
+  const stop = (role) => statements(resource(role)).filter((s) => /StopTask/.test(s)).map((s) => s.match(/^Allow\n *Action: (.*)\n *Resource: (.*)\n?/).slice(1));
+  assert.equal(stop('LauncherRole').length, 1);
+  assert.deepEqual(stop('LauncherRole'), stop('SweeperRole'));
+  assert.deepEqual(stop('LauncherRole')[0], ['[ecs:DescribeTasks, ecs:StopTask]', '!Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"']);
   for (const s of st.filter((x) => /ecs:/.test(x))) {
-    assert.doesNotMatch(s, /Action: .*(ecs:\*|StopTask|ecs:(Create|Delete|Update|Register))/, s);
+    assert.doesNotMatch(s, /Action: .*(ecs:\*|ecs:(Create|Delete|Update|Register))/, s);
     assert.match(s, /RunnerCluster|RunnerTaskDefinition/, `${s}: not limited to the cluster`);
   }
 });

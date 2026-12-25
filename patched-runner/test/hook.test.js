@@ -9,15 +9,15 @@ const os = require('node:os');
 const path = require('node:path');
 
 const inTask = [
-  { id: 'redis', image: 'redis:7', ports: ['6379:6379'], env: ['PASSWORD', 'EMPTY'] },
+  { id: 'redis', image: 'redis:7', ports: ['6379:6379'], env: ['PASSWORD', 'EMPTY'], options: '--health-cmd "redis-cli ping"' },
   { id: 'web', image: 'nginx:stable', ports: ['80', '443/tcp'], env: [] },
 ];
 // A service as the worker sends it (HookInput.cs), with the settings it always sends.
-const service = (image, portMappings, environmentVariables = {}) => ({
+const service = (image, portMappings, environmentVariables = {}, createOptions = null) => ({
   image, portMappings, dockerfile: null, entryPointArgs: [], entryPoint: null, workingDirectory: null,
-  createOptions: null, registry: null, environmentVariables, systemMountVolumes: [], userMountVolumes: [],
+  createOptions, registry: null, environmentVariables, systemMountVolumes: [], userMountVolumes: [],
 });
-const asDeclared = () => [service('redis:7', ['6379:6379'], { EMPTY: '', PASSWORD: 's3cret' }), service('nginx:stable', ['80', '443/tcp'])];
+const asDeclared = () => [service('redis:7', ['6379:6379'], { EMPTY: '', PASSWORD: 's3cret' }, '--health-cmd "redis-cli ping"'), service('nginx:stable', ['80', '443/tcp'])];
 
 function hook(command, args, layout = inTask) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-'));
@@ -51,6 +51,10 @@ test('services that differ from the task\'s stop the job, and the message names 
     [[web, redis], /redis.*image/],
     [[{ ...redis, environmentVariables: { PASSWORD: 's3cret' } }, web], /redis.*env.*\["PASSWORD"\].*\["EMPTY","PASSWORD"\]/],
     [[redis, { ...web, environmentVariables: { TOKEN: 's3cret' } }], /web.*env.*\["TOKEN"\].*\[\]/],
+    // Options may hold anything, so they aren't shown.
+    [[{ ...redis, createOptions: '--health-cmd s3cret' }, web], /^The service redis differs from the task's: its options are not the same\.$/m],
+    [[{ ...redis, createOptions: null }, web], /redis.*options/],
+    [[redis, { ...web, createOptions: '--health-cmd s3cret' }], /web.*options/],
   ]) {
     const r = hook('prepare_job', { container: null, services });
     assert.equal(r.status, 1);
@@ -65,9 +69,9 @@ test('env: values are not compared: the task has no way to know them', () => {
   assert.equal(hook('prepare_job', { container: null, services: [{ ...redis, environmentVariables: { PASSWORD: 'other', EMPTY: 'x' } }, web] }).status, 0);
 });
 
-test('a task that an older launcher built, which refuses env:, says nothing of it', () => {
-  const layout = inTask.map(({ env, ...service }) => service);
-  const services = asDeclared().map((s) => ({ ...s, environmentVariables: {} }));
+test('a task that an older launcher built, which refuses env: and options:, says nothing of them', () => {
+  const layout = inTask.map(({ env, options, ...service }) => service);
+  const services = asDeclared().map((s) => ({ ...s, environmentVariables: {}, createOptions: '' }));
   assert.equal(hook('prepare_job', { container: null, services }, layout).status, 0);
 });
 

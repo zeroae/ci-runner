@@ -195,17 +195,53 @@ jobs:
     first step.
   - What a service prints goes to the stack's own log group, not to the job's log,
     and nothing masks secrets there. Don't use an image that prints its password.
+- **`options:`** takes a health check: `--health-cmd`, `--health-interval`,
+  `--health-timeout`, `--health-retries` and `--health-start-period`, written as on
+  EC2. The steps start once every service with a `--health-cmd` is healthy.
+  **Give a database one**, as in the example below: a service without one only has to
+  have started, so your first step may find a database that takes no connections yet.
+  - A health check built into an image doesn't count: Fargate runs only a
+    `--health-cmd`.
+  - A setting you leave out has Docker's default: an interval and a timeout of 30 s,
+    3 retries, no start period.
+  - Fargate allows an interval of 5 to 300 s, a timeout of 2 to 60 s, 1 to 10
+    retries and a start period of 0 to 300 s, in whole seconds.
+  - A service has about 5 minutes from its start to become healthy, whatever its
+    settings allow. One that takes longer, becomes unhealthy or stops first fails
+    the job before its first step, with a message that names it.
+  - As on EC2, double quotes group the words of a command, and single quotes don't.
 - **The size label is shared**: the job and its services run on its vCPUs and
   memory.
-- **A service that stops doesn't stop the job.** GitHub doesn't wait for a
-  service to be ready, only started, so a step that needs it at once should try
-  again for a few seconds.
+- **A service that stops doesn't stop the job** once its steps have started.
 - **It starts later** than a Fargate job without services: about a minute from
   queued to the first step.
 
-Not supported: `options` (health checks included), `volumes`,
-`command`, `entrypoint` and `credentials` of a service, UDP, a service named
-`runner`, `container:` and `arm64`. A job that uses one fails before its first
+A Postgres with its password in a secret, ready before the first step:
+
+```yaml
+    services:
+      postgres:
+        image: public.ecr.aws/docker/library/postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        ports: ['5432:5432']
+        # With -h: the image first runs a server without a port, for its own setup.
+        options: >-
+          --health-cmd "pg_isready -h localhost -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          psql -h localhost -U postgres -c 'select version()'
+        env:
+          PGPASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+```
+
+Not supported: any other option under `options`, `volumes`, `command`,
+`entrypoint` and `credentials` of a service, UDP, a service named `runner`,
+`container:` and `arm64`. A job that uses one fails before its first
 step; run it on `ci-spot` or `ci-ondemand`, where services run in Docker and
 `ci-services` changes nothing. Without the label, a Fargate job that declares
 `services:` fails on the missing Docker daemon.

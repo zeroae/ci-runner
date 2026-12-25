@@ -78,11 +78,99 @@ function portProblem(declared) {
   return first !== second ? 'with two different numbers' : 'that are not like 6379 or 6379:6379';
 }
 
+// A string split into words as on EC2, where GitHub's runner hands it to .NET
+// (Process.Unix.cs, ParseArgumentsIntoList): spaces and tabs end a word, unless
+// they are in double quotes. In those, "" is a quote. A backslash means itself but
+// before a double quote, where two are one and an odd one makes the quote literal.
+// Single quotes, newlines and $ mean nothing.
+function wordsOf(text) {
+  const words = [];
+  let word;
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    if (!quoted && (text[i] === ' ' || text[i] === '\t')) {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+      continue;
+    }
+    word ??= '';
+    if (text[i] === '\\') {
+      let end = i;
+      while (text[end] === '\\') end++;
+      const slashes = end - i;
+      const literal = text[end] === '"' && slashes % 2 === 1;
+      word += '\\'.repeat(text[end] === '"' ? Math.floor(slashes / 2) : slashes) + (literal ? '"' : '');
+      i = literal ? end : end - 1;
+    } else if (text[i] !== '"') {
+      word += text[i];
+    } else if (quoted && text[i + 1] === '"') {
+      word += '"';
+      i++;
+    } else {
+      quoted = !quoted;
+    }
+  }
+  return word === undefined ? words : [...words, word];
+}
+
+// A duration as Docker writes it, such as 1m30s, in seconds; NaN for any other.
+const NANOSECONDS = { ns: 1, us: 1e3, '\u00b5s': 1e3, '\u03bcs': 1e3, ms: 1e6, s: 1e9, m: 60e9, h: 3600e9 };
+function secondsOf(text) {
+  if (text === '0') return 0;
+  if (!/^\+?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:ns|us|\u00b5s|\u03bcs|ms|s|m|h))+$/.test(text)) return NaN;
+  const parts = [...text.matchAll(/([\d.]+)([a-z\u00b5\u03bc]+)/g)];
+  return Math.round(parts.reduce((sum, [, n, unit]) => sum + Number(n) * NANOSECONDS[unit], 0)) / 1e9;
+}
+const countOf = (text) => (/^[1-9]\d*$/.test(text) ? Number(text) : NaN);
+
+// The health options with a number: ECS's name and range for each, and Docker's
+// default, which is not ECS's.
+const HEALTH = {
+  '--health-interval': { key: 'Interval', of: secondsOf, least: 5, most: 300, value: 30 },
+  '--health-timeout': { key: 'Timeout', of: secondsOf, least: 2, most: 60, value: 30 },
+  '--health-retries': { key: 'Retries', of: countOf, least: 1, most: 10, value: 3 },
+  '--health-start-period': { key: 'StartPeriod', of: secondsOf, least: 0, most: 300, value: 0 },
+};
+const HEALTH_CMD = '--health-cmd';
+const NO_IMAGE_CHECK = 'since Fargate never runs a check built into an image';
+
+// What a service's options: ask for: { check }, ECS's health check, or nothing for
+// a service without one; or { problem }, what can't be done, which names an option
+// and never a value. As in Docker, an option's last value wins.
+function healthOf({ options = '' }) {
+  const words = wordsOf(options);
+  const given = {};
+  while (words.length) {
+    const [, name, rest] = /^(--[^\s=]*|-[^-])(.*)$/su.exec(words.shift()) || [];
+    const known = name === HEALTH_CMD || HEALTH[name];
+    if (name && !known) return { problem: `sets ${name}` };
+    if (!name || (rest && rest[0] !== '=')) return { problem: 'sets options with a word that is no option: double quotes group words, single quotes don\'t' };
+    given[name] = rest ? rest.slice(1) : words.shift();
+    if (given[name] === undefined) return { problem: `sets ${name} without a value` };
+  }
+  const [first] = Object.keys(given);
+  if (!first) return {};
+  const cmd = given[HEALTH_CMD];
+  if (cmd === undefined) return { problem: `sets ${first} without ${HEALTH_CMD}: add one, ${NO_IMAGE_CHECK}` };
+  if (cmd === '') return { problem: `sets ${HEALTH_CMD} to nothing: give it a command, ${NO_IMAGE_CHECK}` };
+  // Both go into the template: the command, and the options as they are, for the hook.
+  if ([options, cmd].some((text) => /\{\{\s*resolve/i.test(text))) return { problem: 'sets options with {{resolve:...}}, which AWS would replace' };
+  const check = { Command: ['CMD-SHELL', cmd] };
+  for (const [name, { key, of, least, most, value }] of Object.entries(HEALTH)) {
+    check[key] = given[name] === undefined ? value : of(given[name]);
+    if (!Number.isInteger(check[key]) || check[key] < least || check[key] > most) {
+      return { problem: `sets ${name} to something other than ${of === countOf ? `a whole number from ${least} to ${most}` : `${least} to ${most} whole seconds, written like 10s or 1m`}` };
+    }
+  }
+  return { check };
+}
+
 // Why the job can't run with its services in one Fargate task, or nothing: the
 // message it is failed with, which names services and settings, never a value.
 // What passes here goes into a CloudFormation template, which would resolve a
 // {{resolve:...}} in it with the launcher's rights: so ids, images, ports and the
-// names of variables must be made of the characters such names have.
+// names of variables must be made of the characters such names have, and a health
+// command, which can be anything else, must not have one.
 function refusal({ container, services, error }, arch) {
   // GitHub's own words, with the job's secrets masked.
   if (error) return `GitHub could not evaluate this job's services: ${error}`;
@@ -90,7 +178,7 @@ function refusal({ container, services, error }, arch) {
     if (arch !== 'x64') return `ci-services is not supported on ${arch} yet`;
     if (container) return 'container: needs Docker';
     const taken = new Map();
-    for (const { id, image, ports, env = {}, settings, ...others } of services) {
+    for (const { id, image, ports, env = {}, options, settings, ...others } of services) {
       if (!/^[A-Za-z0-9_-]+$/.test(id) || id === RUNNER) return `a service can't be named ${id}`;
       if (!/^[A-Za-z0-9][\w.:/@-]*$/.test(image)) return `the image of the service ${id} is not a valid name`;
       // The patched runner names in `settings` what it gives no value of: today
@@ -99,6 +187,8 @@ function refusal({ container, services, error }, arch) {
       const unsupported = [...settings, ...Object.keys(others)];
       if (unsupported.length) return `the service ${id} sets ${unsupported.join(', ')}`;
       if (!Object.keys(env).every((name) => /^[\w.-]+$/.test(name))) return `the service ${id} sets env with a name that is not made of letters, digits, _, . and -`;
+      const { problem } = healthOf({ options });
+      if (problem) return `the service ${id} ${problem}`;
       const odd = ports.find((p) => portOf(p) === undefined);
       if (odd !== undefined) return `the service ${id} sets ports ${portProblem(odd)}`;
       for (const port of new Set(ports.map(portOf))) {
@@ -119,15 +209,35 @@ function startedTask({ tasks, failures }) {
   throw new Error(`no task launched: ${[...why].join('; ') || 'no failure given'}`);
 }
 
+const plural = (ids, one, more) => (ids.length > 1 ? `services ${ids.join(', ')} ${more}` : `service ${ids[0]} ${one}`);
+// A task's containers that the runner waits for: `checked` names the services with
+// a health check.
+const checkedIn = (task, checked) => ((task && task.containers) || []).filter((c) => checked.includes(c.name));
+
+// Who ended a task that ECS could not start the runner in, for a service it waited
+// for stopped. ECS says neither that nor which, and by then it has stopped them all:
+// so the one that ended on its own is told by its exit code, which isn't that of a
+// process that was asked to end, or else by not being healthy yet.
+const ASKED_TO_END = [0, 137, 143];
+function stoppedBefore(task, checked) {
+  if (task.stopCode !== 'TaskFailedToStart' || task.containers.some((c) => c.reason)) return [];
+  const ended = checkedIn(task, checked).filter((c) => Number.isInteger(c.exitCode));
+  const [ids] = [
+    ended.filter((c) => !ASKED_TO_END.includes(c.exitCode)), ended.filter((c) => c.healthStatus !== 'HEALTHY'), ended,
+  ].filter((some) => some.length).map((some) => some.map((c) => c.name));
+  return ids ? [`${ids.length > 1 ? 'one of the ' : 'the '}${plural(ids, 'stopped', 'stopped')} while the job waited for its services to be healthy`] : [];
+}
+
 // Why a task that has ended did, in ECS's words, or nothing for one that may
 // still run the job. One told to stop may: its runner has not ended yet.
-function endOf(task) {
+function endOf(task, checked) {
   if (!task || !(task.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(task.lastStatus))) return undefined;
   const containers = task.containers || [];
   const runner = containers.find((c) => c.name === RUNNER);
   return [
     task.stoppedReason || task.stopCode || 'no reason given',
     // The container a task fails for has the task's own reason.
+    ...stoppedBefore({ ...task, containers }, checked),
     ...containers.filter((c) => c.reason && !(task.stoppedReason || '').includes(c.reason)).map((c) => `${c.name}: ${c.reason}`),
     ...(runner && Number.isInteger(runner.exitCode) ? [`the runner exited with code ${runner.exitCode}`] : []),
   ].join('; ');
@@ -166,7 +276,7 @@ function jobTemplate(name, services, { cpu, memory }, env) {
   } };
   // ECS gives the container the value of one entry of the secret.
   const fromSecret = (Name, entry) => ({ Name, ValueFrom: { 'Fn::Sub': `\${Secret}:${entry}::` } });
-  const layout = services.map(({ id, image, ports, env: values = {} }) => ({ id, image, ports, env: Object.keys(values) }));
+  const layout = services.map(({ id, image, ports, env: values = {}, options }) => ({ id, image, ports, env: Object.keys(values), options }));
   // As GitHub's runner does on EC2 (DockerCommandManager.DockerCreate).
   const always = (names) => [{ Name: 'GITHUB_ACTIONS', Value: 'true' }, ...(names.includes('CI') ? [] : [{ Name: 'CI', Value: 'true' }])];
   return {
@@ -186,11 +296,14 @@ function jobTemplate(name, services, { cpu, memory }, env) {
             EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', START],
             Environment: [{ Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) }],
             Secrets: [fromSecret('WORKER_BOOTSTRAP', RUNNER_ENTRY)],
-            DependsOn: services.map(({ id }) => ({ ContainerName: id, Condition: 'START' })) },
+            // ECS doesn't start it if one of them ends first.
+            DependsOn: services.map((service) => ({ ContainerName: service.id, Condition: healthOf(service).check ? 'HEALTHY' : 'START' })) },
           ...services.map((service) => {
             const entries = entriesOf(service);
+            const { check } = healthOf(service);
             return { Name: service.id, Image: service.image, Essential: false, LogConfiguration,
-              Environment: always(entries.map((e) => e.name)), Secrets: entries.map((e) => fromSecret(e.name, e.entry)) };
+              Environment: always(entries.map((e) => e.name)), Secrets: entries.map((e) => fromSecret(e.name, e.entry)),
+              ...(check && { HealthCheck: check }) };
           }),
         ],
       } },
@@ -327,25 +440,60 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     }
   }
 
-  // Lets the task's runner connect, and watches until the job's first step starts
-  // there: that runner renews the job before it starts a worker, so until then
-  // this one must. If this one dies, the assignment still lasts for minutes, so
-  // only GitHub and the task tell how it went. Answers how the handoff ended, or
-  // throws the reason if the job is still to be failed.
-  async function takeover(held, task, { request, runnerId, readJob, remaining }) {
-    held.release();
+  // Watches until the job's first step starts in the task. Its runner renews the
+  // job before it starts a worker, so until then this one must. If this one dies,
+  // the assignment still lasts for minutes, so only GitHub and the task tell how it
+  // went. Answers how the handoff ended, or throws the reason if the job is still to
+  // be failed.
+  // ECS starts the task's runner once the `checked` services are healthy, for which
+  // nothing in the task can fail the job. Until then this runner keeps its session
+  // too, so that GitHub tells it of a cancellation. A runner that connects before
+  // the session is released tries again 30 s later.
+  async function takeover(held, task, checked, { request, runnerId, readJob, remaining }) {
+    const began = now();
+    let released = false;
+    // Those that ECS has not shown as healthy, by its last word.
+    let waiting = checked;
+    const release = () => {
+      if (released || waiting.length) return;
+      held.release();
+      released = true;
+    };
+    release();
     while (remaining() > WATCH_MARGIN_MS) {
       // The task is read first: a job with no step after its task's end gets none.
-      const end = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }).then((r) => endOf(r.tasks && r.tasks[0]), () => undefined);
+      const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
+      const end = endOf(shown, checked);
+      const health = checkedIn(shown, checked);
+      if (health.length) waiting = health.filter((c) => c.healthStatus !== 'HEALTHY').map((c) => c.name);
+      // ECS shows a service's health up to 10 s late, but not that it started the
+      // runner, for which all of them were healthy.
+      if (shown && (shown.containers || []).some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING')) waiting = [];
+      release();
+      const unhealthy = health.filter((c) => c.healthStatus === 'UNHEALTHY').map((c) => c.name);
       const job = await readJob().catch(() => null);
       if (cancelled(job)) return { handoff: 'cancelled' };
       if (started(job) && job.runner_id === runnerId) return { handoff: 'taken over' };
       if (completed(job)) throw new Error(`GitHub ended the job before its first step, as ${job.conclusion}`);
       if (end && job !== null) throw new Error(`The job's task ended before its first step: ${end}`);
+      if (unhealthy.length && job !== null) throw new Error(`The ${plural(unhealthy, 'is unhealthy: its', 'are unhealthy: their')} --health-cmd kept failing.`);
       await sleep(GITHUB_MS);
     }
+    if (!released) throw new Error(`The ${plural(waiting, 'was', 'were')} still not healthy ${Math.round((now() - began) / 1000)} s after the job's task was started, and a CI runner can't wait longer.`);
     // Its task may still take it over, as long as the assignment lasts.
     return { handoff: 'not seen', why: 'no step had started when the launcher\'s time ran out' };
+  }
+
+  // Stops the task of a job that ended before it took the job over: its services, or
+  // its wait for them, would go on. Answers why, if it can't: the sweeper stops the
+  // task then, 2 hours after its start.
+  async function stop(task, { request }) {
+    try {
+      await ecs.stopTask({ cluster: request.cluster, task, reason: 'ci-runner launcher: the job ended before its first step' });
+      return {};
+    } catch (e) {
+      return { unstopped: String(e.message || e) };
+    }
   }
 
   // The job as GitHub has it once `state` holds, or as last read after 3 looks:
@@ -425,6 +573,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     let given = false;
     let version;
     let task;
+    const ended = async (outcome) => ({
+      ...outcome, ...(task && !['taken over', 'not seen'].includes(outcome.handoff) && await stop(task, launch)), task, version,
+    });
     try {
       const runner = await patchedRunner();
       version = runner.version;
@@ -456,10 +607,11 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
       task = startedTask(await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }));
-      return { ...await takeover(held, task, launch), task, version };
+      const checked = report.services.filter((s) => healthOf(s).check).map((s) => s.id);
+      return await ended(await takeover(held, task, checked, launch));
     } catch (e) {
       const why = String(e.message || e);
-      return given ? { ...await giveUp(held, why, launch), task, version } : { failure: why };
+      return given ? await ended(await giveUp(held, why, launch)) : { failure: why };
     } finally {
       if (held) await held.close().catch(() => {});
     }

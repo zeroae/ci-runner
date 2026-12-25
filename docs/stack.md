@@ -623,7 +623,7 @@ runner's registration:
 ```js
 createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   -> launchServiceJob({ name, runnerId, jitConfig, arch, request, readJob, remaining })
-  -> { handoff, why, unreported, task, version } | { failure, unassigned }
+  -> { handoff, why, unreported, unstopped, task, version } | { failure, unassigned }
 ```
 
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
@@ -661,21 +661,53 @@ What it does, in order:
    with, which names the service and the setting, never a value. A setting it
    doesn't know is refused too. It also keeps CloudFormation's `{{resolve:...}}` out of the template,
    which would be resolved with the launcher's rights, so nothing a job declares
-   may reach the template without passing it: ids, images, ports and the names of
-   the variables under `env:`.
+   may reach the template without passing it: ids, images, ports, the names of
+   the variables under `env:`, and `options:`.
 4. Creates the **job stack** and waits for it, about 10 s.
 5. Writes the job's secret (below). The runner's entry holds the assignment, the
    runner's configuration, and a link to `task.tar.gz`, signed for 15 minutes.
 6. Checks that GitHub still has the job in progress on this runner, then calls
    `RunTask`. A job cancelled by then gets no task.
-7. Tells the patched runner to release its session, and looks at the task and the
-   job every 3 s until a step has started on this runner. Until then the patched
-   runner keeps renewing the job. A task that ends first (a wrong image name, no
+7. Looks at the task and the job every 3 s until a step has started on this
+   runner. Until then the patched runner keeps renewing the job. It is told to
+   release its session at once, or, if a service has a health check, when they are
+   all healthy (below). A task that ends first (a wrong image name, no
    capacity) fails the job with ECS's reason. One told to stop but still running,
    as in a Spot reclaim's 2-minute warning, has not ended.
+8. Stops the task (`StopTask`) of a job that failed or was cancelled before its
+   first step: its services, or its wait for them, would go on. If it can't, the
+   job's log line says why in `unstopped`, and the sweeper stops the task 2 hours
+   after its start.
+
+**Health checks.** `healthOf()` reads a service's `options:`, and `refusal()` passes on
+what it can't do. `wordsOf()` splits the string as EC2 does, where GitHub's runner
+hands it to .NET in one string of arguments: checked on 2026-12-25 against .NET
+8.0.428 on Linux, with the same words for 4,017 strings, most of them random. A
+service with a `--health-cmd` gets an ECS `HealthCheck`, with Docker's defaults
+written out because ECS's differ, and the runner's container `DependsOn` it being
+`HEALTHY`. Until then the runner doesn't start, so nothing in the task can report a
+service that never gets there. The launcher does, from what `DescribeTasks` shows:
+
+- A service that is `UNHEALTHY` before the job's first step fails the job. ECS does
+  nothing about one, and starts the runner if it recovers.
+- A service that stops while the runner waits makes ECS end the task, with only
+  `Task failed to start`. By then every container is shown as stopped, and nothing
+  says which was first. The message names the one whose exit code isn't that of a
+  process asked to end (0, 137 or 143), or else the one that wasn't healthy yet. It
+  says "one of" if that leaves several.
+- One that isn't healthy 60 s before the launcher's time runs out fails the job too.
+  ECS sets no limit here, because `startTimeout` is left unset: the most AWS documents
+  for it, 120 s, would cut a start period of 300 s short. So a service has what is
+  left of the launcher's 450 s, about 5 minutes from its start.
+
+While the services become healthy the patched runner keeps its session open, because
+GitHub sends a cancellation only to an open session, and the task's runner opens its
+own only after that. ECS shows a service's health up to 10 s late (seen on
+2026-12-25), so a runner's container that is `RUNNING` also counts as all healthy. If
+the task's runner still finds the session taken, it tries again 30 s later.
 
 **A cancelled job** is reported to GitHub by whichever runner has the session: the
-patched runner until step 7, the task's own after. If the patched runner reported
+patched runner until it releases the session in step 7, the task's own after. If the patched runner reported
 it just as the task started, the task's runner finds the job gone and exits.
 
 **The job stack** is `${stack}-job-<stamp>-<job id>`: the runner's name with
@@ -725,11 +757,12 @@ process's environment or command line.
 **Permissions.** The launcher may read the runner bucket; create and read stacks
 named `${stack}-job-*`; have CloudFormation, and only it (`aws:CalledViaLast`),
 create the secret and register the task definition of that name; write that secret,
-but not read it; and run that task definition in the stack's cluster. It may delete
+but not read it; run that task definition in the stack's cluster; and stop the
+cluster's tasks (`ecs:StopTask`), by the same grant as the sweeper's. It may delete
 none of them. Only the execution role reads the secrets.
 
 **Its log** has one line per accepted job, `{repo, job_id, handoff, why,
-unreported, task, version}`:
+unreported, unstopped, task, version}`:
 
 | `handoff` | Meaning |
 |---|---|
@@ -936,7 +969,7 @@ root. It never starts a worker. The two sides talk through files in the folder:
 | `services` | runner | JSON: `{container, services: [{id, image, ports, settings, env, options, entrypoint, command, volumes}], error}`. The values can be secret |
 | `job` | runner | the assignment, for the task. It holds the job's secrets |
 | `renewed` | runner | the time the assignment now lasts until, ISO 8601 in UTC; rewritten every minute |
-| `release` | launcher | the task was accepted by ECS: close the GitHub session, keep renewing |
+| `release` | launcher | the task's runner is about to start: close the GitHub session, keep renewing |
 | `failed` | launcher | give up: report the job failed with this file's text |
 | `done` | launcher | the task has taken over: stop renewing and exit |
 | `stopped` | runner | the job is no longer held here |
@@ -974,14 +1007,15 @@ with two variables:
   script removes it from the environment, so no step inherits it. Make the
   script the container's entry point: a wrapper that starts it would keep the
   secret in its own environment, which a step can read in `/proc`.
-- `SERVICE_LAYOUT`, the services the task was built from, `[{id, image, ports, env}]`.
-  It is in the template, so `env` lists the variables' names only.
+- `SERVICE_LAYOUT`, the services the task was built from,
+  `[{id, image, ports, env, options}]`. It is in the template, so `env` lists the
+  variables' names only.
 
 The start script puts the files back, then becomes the runner, whose exit
 status is the task's. Before the first step the worker runs `hook.js` in place
 of Docker. It fails the job unless the services the worker evaluated have the
-same images, ports and names under `env:`, in the same order of services, as
-`SERVICE_LAYOUT`; its message never holds a value of `env:`. Otherwise it tells
+same images, ports, names under `env:` and `options:`, in the same order of services,
+as `SERVICE_LAYOUT`; its message never holds a value of `env:` or `options:`. Otherwise it tells
 the worker their ports, so `job.services.<id>.ports['6379']` works for both forms.
 It doesn't wait for a port to answer.
 

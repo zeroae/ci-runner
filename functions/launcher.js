@@ -455,6 +455,7 @@ module.exports.handler = async (event, context) => {
       runTask: (i) => ecsc.send(new ECS.RunTaskCommand(i)),
       listTasks: (i) => ecsc.send(new ECS.ListTasksCommand(i)),
       describeTasks: (i) => ecsc.send(new ECS.DescribeTasksCommand(i)),
+      stopTask: (i) => ecsc.send(new ECS.StopTaskCommand(i)),
     };
     live = createHandler({
       secret: { get: async () => JSON.parse((await smc.send(new sm.GetSecretValueCommand({ SecretId: process.env.SECRET_ARN }))).SecretString) },

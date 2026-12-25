@@ -39,14 +39,16 @@ const MSG = {
 
 // `plan` is what the patched runner does, `watch` how many reads after the
 // launch show no started step, `stack` the states the job stack goes through,
-// `task` what ECS says of the job's task, `jobNow` and `jobLater` what GitHub
+// `task` what ECS says of the job's task, or a function that says it at each look
+// (given what finds a file of the handoff), `jobNow` and `jobLater` what GitHub
 // says of the job once it is given to the runner and once its task is launched.
-// The launcher's time runs out as soon as the task is launched if `outOfTime`,
+// The launcher's time runs out as soon as the task is launched if `outOfTime`, or
+// as `remaining` says,
 // and a report that the job failed never reaches GitHub if `lost`. The job
 // reaches a runner still waiting for it with the launcher's read number
 // `arrives.on` of it from GitHub, if it does, which shows it from read number
 // `arrives.shown`; reads fail while `unreadable` has their number.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, unreadable = [], outOfTime, lost } = {}) {
+function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], outOfTime, remaining = () => 450e3, lost } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -95,12 +97,16 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   };
   const ecs = {
     runTask: async (i) => { call('runTask', i); return run || { tasks: [{ taskArn: TASK }], failures: [] }; },
+    stopTask: async (i) => { call('stopTask', i); if (stopFails) throw stopFails; return {}; },
     listTasks: async (i) => ({ taskArns: tasks.filter((t) => t.desiredStatus === i.desiredStatus).map((t) => t.taskArn) }),
     describeTasks: async (i) => {
-      if (task instanceof Error) throw task;
-      return { tasks: [...tasks, ...(task ? [{ taskArn: TASK, ...task }] : [])].filter((t) => i.tasks.includes(t.taskArn)) };
+      const shown = typeof task === 'function' ? task(handoffFile) : task;
+      if (shown instanceof Error) throw shown;
+      return { tasks: [...tasks, ...(shown ? [{ taskArn: TASK, ...shown }] : [])].filter((t) => i.tasks.includes(t.taskArn)) };
     },
   };
+  // Where the patched runner and the launcher leave each other their files.
+  const handoffFile = (name) => path.join(JSON.parse(saw()[0].slice('started '.length)).env.CI_HANDOFF_DIR, name);
   // A patched runner that is cancelled or dies while it holds the job has done
   // so by the time the stack is made, however slowly this machine starts it.
   const alive = () => { try { return process.kill(JSON.parse(saw()[0].slice('started '.length)).pid, 0); } catch { return false; } };
@@ -159,7 +165,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     },
   });
   const deliver = async (m = {}) => {
-    const r = await handler({ Records: [{ messageId: 'm0', receiptHandle: 'r0', body: JSON.stringify({ ...MSG, ...m }) }] }, { getRemainingTimeInMillis: () => (outOfTime && of('runTask').length ? 1e3 : 450e3) });
+    const r = await handler({ Records: [{ messageId: 'm0', receiptHandle: 'r0', body: JSON.stringify({ ...MSG, ...m }) }] }, { getRemainingTimeInMillis: () => (outOfTime && of('runTask').length ? 1e3 : remaining()) });
     return r.batchItemFailures.length;
   };
   const template = () => JSON.parse(of('createStack')[0].TemplateBody);
@@ -390,6 +396,60 @@ test('images from any registry, with or without a tag, and both forms of a port 
   assert.deepEqual(JSON.parse(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value), services.map(({ settings, ...s }) => ({ ...s, env: [] })));
 });
 
+const healthCheck = async (options) => {
+  const t = setup({ plan: { report: { services: [{ ...redis, id: 'db', options }] } } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.failed(), '', options);
+  return container(t.definition(), 'db').HealthCheck;
+};
+
+test('a service\'s --health-* options become its health check, with Docker\'s defaults written out for those left out', async () => {
+  assert.deepEqual(await healthCheck('--health-cmd pg_isready'), { Command: ['CMD-SHELL', 'pg_isready'], Interval: 30, Timeout: 30, Retries: 3, StartPeriod: 0 });
+  assert.deepEqual(
+    await healthCheck('--health-cmd "pg_isready -U postgres" --health-interval 10s --health-timeout=5s --health-retries 5 --health-start-period 1m30s'),
+    { Command: ['CMD-SHELL', 'pg_isready -U postgres'], Interval: 10, Timeout: 5, Retries: 5, StartPeriod: 90 },
+  );
+});
+
+test('the runner starts once the services with a health check are healthy, and the others have started', async () => {
+  const t = setup({ plan: { report: { services: [{ ...redis, id: 'db', options: '--health-cmd true' }, { ...redis, id: 'plain', ports: [] }, { ...redis, id: 'blank', ports: [], options: ' ' }] } } });
+  await t.deliver();
+  assert.deepEqual(container(t.definition(), 'runner').DependsOn, [
+    { ContainerName: 'db', Condition: 'HEALTHY' }, { ContainerName: 'plain', Condition: 'START' }, { ContainerName: 'blank', Condition: 'START' },
+  ]);
+  for (const id of ['plain', 'blank']) assert.ok(!('HealthCheck' in container(t.definition(), id)));
+});
+
+// What .NET 8 on Linux gave a program for each string, recorded: on EC2, GitHub's
+// runner hands `options:` to .NET, which splits it.
+test('options: is split into words as on EC2', { concurrency: 8 }, (all) => Promise.all([
+  ['--health-cmd "a b"', 'a b'],
+  ['--health-cmd="a b"', 'a b'],
+  ['  --health-cmd \t x  ', 'x'],
+  ['--health-cmd "a""b"', 'a"b'],
+  ['--health-cmd a"b c"d', 'ab cd'],
+  ['--health-cmd "a \\"quoted\\" b"', 'a "quoted" b'],
+  ['--health-cmd a\\b', 'a\\b'],
+  ['--health-cmd c\\\\"d e"', 'c\\d e'],
+  ['--health-cmd a\\"b', 'a"b'],
+  ['--health-cmd "open to the end', 'open to the end'],
+  ['--health-cmd trailing\\', 'trailing\\'],
+  ['--health-cmd \'one', "'one"],
+  ['--health-cmd "echo \'a  b\' | grep $X"', "echo 'a  b' | grep $X"],
+  ['--health-cmd "a\nb"', 'a\nb'],
+  ['--health-cmd é"日本 🐘"', 'é日本 🐘'],
+  // The last one wins, as in Docker.
+  ['--health-cmd x --health-cmd y', 'y'],
+].map(([options, command]) => all.test(options, async () => {
+  assert.deepEqual((await healthCheck(options)).Command, ['CMD-SHELL', command]);
+}))));
+
+test('a duration is taken as Docker writes it', { concurrency: 8 }, (all) => Promise.all([
+  ['5s', 5], ['300s', 300], ['1m30s', 90], ['5m', 300], ['1.5m', 90], ['.5m', 30], ['90000ms', 90], ['1m500ms500ms', 61],
+].map(([duration, seconds]) => all.test(duration, async () => {
+  assert.equal((await healthCheck(`--health-cmd x --health-interval ${duration}`)).Interval, seconds);
+}))));
+
 // A job that can't run with its services: what it is failed with on GitHub.
 const cant = (why) => `This job can't run with its services on a Fargate capacity: ${why}. Use ci-spot or ci-ondemand instead.`;
 const tooLarge = (env) => new RegExp(`^This job's secret is too large to hand over: \\d{5,} bytes of at most 65,536\\.${env} The job itself takes \\d+, compressed: its steps, secrets, env:, inputs and matrix\\. Shorten what you can, or use ci-spot or ci-ondemand instead\\.$`);
@@ -399,9 +459,31 @@ const REFUSED = [
   ...['env', 'options', 'volumes', 'command', 'entrypoint', 'credentials'].map((setting) => [
     `${setting}:`, { report: { services: [redis, { ...redis, id: 'db', ports: [], settings: [setting] }] } }, cant(`the service db sets ${setting}`),
   ]),
-  ...Object.entries({ options: '--health-cmd s3cret', volumes: ['s3cret:/data'], command: 's3cret', entrypoint: 's3cret' }).map(([setting, value]) => [
+  ...Object.entries({ volumes: ['s3cret:/data'], command: 's3cret', entrypoint: 's3cret' }).map(([setting, value]) => [
     `${setting}: with its value`, { report: { services: [redis, { ...redis, id: 'db', ports: [], env: { A: 's3cret' }, [setting]: value }] } }, cant(`the service db sets ${setting}`),
   ]),
+  ...[
+    ['another option', '--health-cmd x --shm-size s3cret', 'sets --shm-size'],
+    ['another option with its value attached', '--env=PASSWORD=s3cret', 'sets --env'],
+    ['a short option', '-e PASSWORD=s3cret', 'sets -e'],
+    ['a short option with its value attached', '--health-cmd x -ps3cret', 'sets -p'],
+    ['--no-healthcheck', '--no-healthcheck', 'sets --no-healthcheck'],
+    ['--health-start-interval', '--health-cmd x --health-start-interval 5s', 'sets --health-start-interval'],
+    ['a health command in single quotes', '--health-cmd \'pg_isready -U s3cret\'', 'sets -U'],
+    ['a word that is no option', '--health-cmd \'echo s3cret\'', 'sets options with a word that is no option: double quotes group words, single quotes don\'t'],
+    ['an option and its value in one word', '"--health-cmd s3cret"', 'sets options with a word that is no option: double quotes group words, single quotes don\'t'],
+    ['an option with no value', '--health-cmd x --health-retries', 'sets --health-retries without a value'],
+    ['a health option without a command', '--health-interval 10s --health-retries 5', 'sets --health-interval without --health-cmd: add one, since Fargate never runs a check built into an image'],
+    ['an empty health command', '--health-cmd ""', 'sets --health-cmd to nothing: give it a command, since Fargate never runs a check built into an image'],
+    // CloudFormation would resolve it, with the launcher's rights.
+    ['a CloudFormation reference in a health command', '--health-cmd "echo {{resolve:secretsmanager:ci-runner/github-app}}"', 'sets options with {{resolve:...}}, which AWS would replace'],
+    ['one that only the words have', '--health-cmd "echo {"{resolve:ssm:x}}', 'sets options with {{resolve:...}}, which AWS would replace'],
+    ['one in a command that a later one replaces', '--health-cmd "{{resolve:ssm:x}}" --health-cmd x', 'sets options with {{resolve:...}}, which AWS would replace'],
+    ...['4s', '301s', '0', '10', '10.5s', '500ms', '-10s', 's3cret', '1h', '""', '1e1s'].map((v) => [`an interval of ${v}`, `--health-cmd x --health-interval ${v}`, 'sets --health-interval to something other than 5 to 300 whole seconds, written like 10s or 1m']),
+    ...['1s', '61s'].map((v) => [`a timeout of ${v}`, `--health-cmd x --health-timeout ${v}`, 'sets --health-timeout to something other than 2 to 60 whole seconds, written like 10s or 1m']),
+    ...['301s', '5m1s'].map((v) => [`a start period of ${v}`, `--health-cmd x --health-start-period ${v}`, 'sets --health-start-period to something other than 0 to 300 whole seconds, written like 10s or 1m']),
+    ...['0', '11', '3s', '-1', '2.5'].map((v) => [`${v} retries`, `--health-cmd x --health-retries ${v}`, 'sets --health-retries to something other than a whole number from 1 to 10']),
+  ].map(([what, options, why]) => [`options: ${what}`, { report: { services: [redis, { ...redis, id: 'db', ports: [], options }] } }, cant(`the service db ${why}`)]),
   // The names are in the template: see the image below.
   ['a CloudFormation reference as a variable\'s name', { report: { services: [{ ...redis, env: { OK: 'x', '{{resolve:ssm:x}}': 's3cret' } }] } }, cant('the service cache sets env with a name that is not made of letters, digits, _, . and -')],
   ['a variable with no name', { report: { services: [{ ...redis, env: { '': 's3cret' } }] } }, cant('the service cache sets env with a name that is not made of letters, digits, _, . and -')],
@@ -474,6 +556,115 @@ for (const [what, task, why] of [
     assert.deepEqual(t.sent, [], 'GitHub never queues it again');
   });
 }
+
+// What ECS says of a task whose runner waits for its services' health checks, as
+// seen live on 2026-12-25; each service is given as its health, or as more.
+const shownAs = (task, runner, services) => ({ desiredStatus: 'RUNNING', ...task, containers: [
+  { name: 'runner', lastStatus: 'PENDING', healthStatus: 'UNKNOWN', ...runner },
+  ...Object.entries(services).map(([name, s]) => ({ name, lastStatus: 'RUNNING', ...(typeof s === 'string' ? { healthStatus: s } : s) })),
+] });
+const waitingFor = (services) => shownAs({ lastStatus: 'PENDING' }, {}, services);
+const failedToStart = (services) => shownAs({ lastStatus: 'STOPPED', desiredStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Task failed to start' }, { lastStatus: 'STOPPED' }, services);
+const checked = (...ids) => ({ report: { services: ids.map((id, i) => ({ ...redis, id, ports: [`${6000 + i}`], options: '--health-cmd true' })) } });
+// Shows the task as each of these in turn, then as the last one again and again.
+const inTurn = (...shown) => { const left = [...shown]; return () => (left.length > 1 ? left.shift() : left[0]); };
+
+test('the patched runner keeps its session until the services are healthy, so that a cancellation reaches the job at once', async () => {
+  for (const last of [
+    waitingFor({ db: 'HEALTHY', cache: 'HEALTHY' }),
+    // ECS may show the runner started before it shows why: seen 10 s apart.
+    shownAs({ lastStatus: 'RUNNING' }, { lastStatus: 'RUNNING' }, { db: 'HEALTHY', cache: 'UNKNOWN' }),
+  ]) {
+    const early = [];
+    let looks = 0;
+    const t = setup({ plan: checked('db', 'cache'), watch: 8, task: (file) => {
+      looks++;
+      if (looks < 6) early.push(fs.existsSync(file('release')));
+      const before = [waitingFor({ db: 'UNKNOWN', cache: 'UNKNOWN' }), new Error('Rate exceeded'), null, waitingFor({ db: 'HEALTHY', cache: 'UNKNOWN' })];
+      return looks <= before.length ? before[looks - 1] : last;
+    } });
+    assert.equal(await t.deliver(), 0);
+    assert.deepEqual(early, [false, false, false, false, false]);
+    assert.ok(t.saw().includes('release'));
+    assert.equal(t.logs[0].handoff, 'taken over');
+    assert.deepEqual(t.of('stopTask'), []);
+  }
+});
+
+const stopped = [{ cluster: 'ci-runner', task: TASK, reason: 'ci-runner launcher: the job ended before its first step' }];
+for (const [what, task, why] of [
+  ['becomes unhealthy', inTurn(waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), waitingFor({ db: 'UNHEALTHY', cache: 'HEALTHY' })),
+    'The service db is unhealthy: its --health-cmd kept failing.'],
+  ['becomes unhealthy, as another does', inTurn(waitingFor({ db: 'UNHEALTHY', cache: 'UNHEALTHY' })),
+    'The services db, cache are unhealthy: their --health-cmd kept failing.'],
+  ['becomes unhealthy once the runner has started', inTurn(waitingFor({ db: 'HEALTHY', cache: 'HEALTHY' }), shownAs({ lastStatus: 'RUNNING' }, { lastStatus: 'RUNNING' }, { db: 'UNHEALTHY', cache: 'HEALTHY' })),
+    'The service db is unhealthy: its --health-cmd kept failing.'],
+  // ECS names no service, and shows them all as stopped: it stopped the others.
+  ['fails before it is healthy', inTurn(failedToStart({ db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 0, healthStatus: 'UNKNOWN' } })),
+    'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+  ['fails after it was healthy, while another is not yet', inTurn(failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' }, cache: { exitCode: 143, healthStatus: 'UNKNOWN' } })),
+    'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+  ['ends without an error before it is healthy', inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode: 137, healthStatus: 'HEALTHY' } })),
+    'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+  ['ends as one that ECS stopped would', inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode: 0, healthStatus: 'UNKNOWN' } })),
+    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
+]) {
+  test(`a service that ${what} fails the job before its first step, by name, and its task is stopped`, async () => {
+    const t = setup({ plan: checked('db', 'cache'), watch: Infinity, task });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.failed(), why);
+    assert.deepEqual(t.of('stopTask'), stopped);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why, task: TASK, version: VERSION }]);
+    assert.deepEqual(t.sent, [], 'GitHub never queues it again');
+  });
+}
+
+test('a service that stops without a health check is not blamed for a task that failed to start', async () => {
+  const plan = { report: { services: [...checked('db').report.services, { ...redis, id: 'plain' }] } };
+  const t = setup({ plan, watch: Infinity, task: failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, plain: { exitCode: 1, healthStatus: 'UNKNOWN' } }) });
+  await t.deliver();
+  assert.match(t.failed(), /; the service db stopped while/);
+});
+
+test('a service that is still not healthy when the launcher\'s time runs out fails the job by name, and is not left as not seen', async () => {
+  // What ECS says is unknown too if it can't be asked.
+  for (const [task, names] of [[waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), 'service db was'], [new Error('Rate exceeded'), 'services db, cache were']]) {
+    let time = 450e3;
+    const t = setup({ plan: checked('db', 'cache'), watch: Infinity, task: () => { time -= 100e3; if (task instanceof Error) throw task; return task; }, remaining: () => time });
+    assert.equal(await t.deliver(), 0);
+    assert.match(t.failed(), new RegExp(`^The ${names} still not healthy \\d+ s after the job's task was started, and a CI runner can't wait longer\\.$`));
+    assert.deepEqual(t.of('stopTask'), stopped);
+    assert.deepEqual(t.logs.map((l) => [l.handoff, l.why, l.unreported]), [['failed', t.failed(), undefined]]);
+  }
+});
+
+test('a job whose services are healthy, but that has no time left to be seen starting, is left to its task', async () => {
+  let time = 450e3;
+  const t = setup({ plan: checked('db'), watch: Infinity, task: () => { time -= 200e3; return waitingFor({ db: 'HEALTHY' }); }, remaining: () => time });
+  await t.deliver();
+  assert.equal(t.logs[0].handoff, 'not seen');
+  assert.deepEqual(t.of('stopTask'), []);
+});
+
+test('a job cancelled while it waits for a service to be healthy ends as cancelled, and its task is stopped', async () => {
+  // The patched runner has the session, so GitHub tells it.
+  let looks = 0;
+  const t = setup({ plan: { ...checked('db'), cancelled: 'cancel' }, watch: Infinity, task: (file) => {
+    if (++looks === 2) fs.writeFileSync(file('cancel'), '');
+    return waitingFor({ db: 'UNKNOWN' });
+  } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.failed(), '');
+  assert.ok(!t.saw().includes('release'));
+  assert.deepEqual(t.of('stopTask'), stopped);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'cancelled', task: TASK, version: VERSION }]);
+});
+
+test('a task that can\'t be stopped is named in the log: the sweeper stops it later', async () => {
+  const t = setup({ plan: checked('db'), watch: Infinity, task: waitingFor({ db: 'UNHEALTHY' }), stopFails: new Error('not authorized to perform: ecs:StopTask') });
+  assert.equal(await t.deliver(), 0);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), unstopped: 'not authorized to perform: ecs:StopTask', task: TASK, version: VERSION }]);
+});
 
 test('a task that is still up, or that ECS doesn\'t show, or whose job has started, never fails the job', async () => {
   for (const [task, watch] of [
