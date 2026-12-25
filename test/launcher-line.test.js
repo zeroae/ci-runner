@@ -71,15 +71,15 @@ test('the line works on a real table: a large job launches before the small ones
   await check(602, 2, 5);
   await check(603, 2, 5);
   assert.deepEqual(launched, [], '20 of 24 held, and the first in line needs 8');
-  assert.deepEqual(logs.map((l) => l.ahead_vcpus), [undefined, 8, 10]);
+  assert.deepEqual(logs.map((l) => l.kept_vcpus), [undefined, 8, 10]);
   machines[0].vcpus = 14; // 14+8 = 22: room for the large job and one small one
   await check(609, 8, 50);
   await check(602, 2, 5);
   await check(603, 2, 5);
   assert.deepEqual(launched.map((x) => x['job-id']), ['609', '602']);
-  assert.deepEqual([logs.at(-1).deferred, logs.at(-1).ahead_vcpus], ['14+2 of 24 spot vCPUs', 10], 'both count before EC2 lists them');
+  assert.deepEqual([logs.at(-1).deferred, logs.at(-1).kept_vcpus], ['14+2 of 24 spot vCPUs', 10], 'both count before EC2 lists them');
   machines.push(...launched.map((x) => ({ vcpus: Number(x.vcpus), name: x.runner })));
   await check(603, 2, 5);
-  assert.deepEqual([logs.at(-1).deferred, logs.at(-1).ahead_vcpus], ['24+2 of 24 spot vCPUs', undefined], 'and once after');
+  assert.deepEqual([logs.at(-1).deferred, logs.at(-1).kept_vcpus], ['24+2 of 24 spot vCPUs', undefined], 'and once after');
   assert.deepEqual(logs.filter((l) => l.no_line), [], 'DynamoDB took every request');
 });

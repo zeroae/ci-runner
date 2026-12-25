@@ -45,7 +45,7 @@ const relaunchGapMs = (launches) => Math.min(15 * 2 ** (launches - 1), 60) * 60e
 // within seconds (2.6 s for one, from the launcher's logs, 2026-11-24).
 const UNREADABLE_RETRY_SECONDS = 10;
 const UNREADABLE_BOUND_MS = 5 * 60e3;
-// A job still queued this long after the launcher first had it is given up.
+// A job still queued this long after its first message is given up.
 // GitHub cancels a queued job at 24 hours; this stops the re-sends, and the
 // paid relaunches, for one it never does, since Lambda's recursive loop
 // detection is off (RecursiveLoop in the template).
@@ -280,8 +280,8 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
   }
 
   // The waiting line of each capacity, a table that every copy of the launcher
-  // shares. A place's key is its capacity and its order: when the launcher first
-  // had the job, or when GitHub last held it back.
+  // shares. A place's key is its capacity and its order: when the job's first
+  // message reached the queue, or when GitHub last held the job back.
   const placeKey = (m) => ({ capacity: { S: CAPACITY[m.label] }, place: { S: `${m.line_from || m.first_seen}#${m.job_id}` } });
 
   // Without its table the budget alone decides, as it did before the line: a call
@@ -295,21 +295,21 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
     }
   }
 
-  // Takes the job's place, or changes what it is. A place that launches, or has,
-  // names its runner.
+  // Takes the job's place, or renews it. Once the job launches, its place names
+  // the runner.
   const takePlace = (m, state, runner) => lineCall(m, 'putItem', { Item: {
     ...placeKey(m), job: { S: String(m.job_id) }, vcpus: { N: String(shapeOf(m).vcpus) },
     until: { N: String(Math.floor(now() / 1000) + PLACE_SECONDS[state]) }, ...(runner && { runner: { S: runner } }),
   } });
   const leaveLine = (m) => lineCall(m, 'deleteItem', { Key: placeKey(m) });
 
-  // The vCPUs that the line keeps from a job: those of the jobs before it, and of
-  // every launch whose machine isn't listed yet, wherever its place is. A job with
-  // two messages counts once.
-  async function vcpusAhead(m, machines) {
+  // The vCPUs that the line keeps from a job: those of the jobs before it, a job
+  // with two messages once, and of every launch whose machine isn't listed yet,
+  // wherever its place is.
+  async function vcpusKept(m, machines) {
     const { capacity, place } = placeKey(m);
     const listed = new Set(machines.map((x) => x.name));
-    const ahead = new Map();
+    const kept = new Map();
     let ExclusiveStartKey;
     do {
       const r = await lineCall(m, 'query', {
@@ -318,12 +318,12 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
         ExpressionAttributeValues: { ':capacity': capacity }, ConsistentRead: true, ExclusiveStartKey,
       });
       for (const i of r.Items || []) {
-        const counts = i.runner ? !listed.has(i.runner.S) : i.place.S < place.S;
-        if (counts && Number(i.until.N) > now() / 1000 && i.job.S !== String(m.job_id)) ahead.set(i.job.S, Number(i.vcpus.N));
+        const counts = i.runner ? !listed.has(i.runner.S) : i.place.S < place.S && i.job.S !== String(m.job_id);
+        if (counts && Number(i.until.N) > now() / 1000) kept.set((i.runner || i.job).S, Number(i.vcpus.N));
       }
       ExclusiveStartKey = r.LastEvaluatedKey;
     } while (ExclusiveStartKey);
-    return [...ahead.values()].reduce((n, v) => n + v, 0);
+    return [...kept.values()].reduce((n, v) => n + v, 0);
   }
 
   // Whether a machine's runner is busy on GitHub. A machine with no runner-id
@@ -423,10 +423,10 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
     // The place comes before the look at the line, so that of two jobs checked at
     // the same moment the later one counts the earlier.
     if (fits) await takePlace(m, 'waiting');
-    const ahead = fits ? await vcpusAhead(m, machines) : 0;
-    if (held + ahead + vcpus > budget) {
+    const kept = fits ? await vcpusKept(m, machines) : 0;
+    if (held + kept + vcpus > budget) {
       await sqs.sendMessage({ QueueUrl: env.QUEUE_URL, MessageBody: JSON.stringify(onward), DelaySeconds: 60 });
-      log(JSON.stringify({ ...job, deferred: `${held}+${vcpus} of ${budget} ${type} vCPUs`, ...(ahead && { ahead_vcpus: ahead }), ...(swapped.length && { swapped }) }));
+      log(JSON.stringify({ ...job, deferred: `${held}+${vcpus} of ${budget} ${type} vCPUs`, ...(kept && { kept_vcpus: kept }), ...(swapped.length && { swapped }) }));
       return fits;
     }
 
@@ -435,11 +435,11 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
     const stamp = new Date(now()).toISOString().replace(/\D/g, '').slice(0, 14);
     const name = `${env.STACK_NAME}-${stamp}-${m.job_id}`;
     await takePlace(m, 'launching', name);
-    const r = await gh('POST', `/orgs/${org}/actions/runners/generate-jitconfig`, token, {
-      name, runner_group_id: await runnerGroup(token), labels: m.labels, work_folder: '_work',
-    });
-
+    let r;
     try {
+      r = await gh('POST', `/orgs/${org}/actions/runners/generate-jitconfig`, token, {
+        name, runner_group_id: await runnerGroup(token), labels: m.labels, work_folder: '_work',
+      });
       // On EC2 a job's services run in Docker, so the service label changes nothing.
       const launch = !PROVIDER[m.label] ? launchInstance : m.services === true ? launchServiceTask : launchTask;
       const machine = await launch(m, name, r.runner.id, r.encoded_jit_config, { readJob: read, remaining });
@@ -450,8 +450,13 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
     } catch (e) {
       // Unregister now rather than leave it to the sweeper; the retry mints anew.
       // A service job's launch may have outlasted the token.
-      await installationToken(m.installation_id)
-        .then((fresh) => gh('DELETE', `/orgs/${org}/actions/runners/${r.runner.id}`, fresh)).catch(() => {});
+      if (r) {
+        await installationToken(m.installation_id)
+          .then((fresh) => gh('DELETE', `/orgs/${org}/actions/runners/${r.runner.id}`, fresh)).catch(() => {});
+      }
+      // The job's vCPUs are free for the others until its retry, which after a
+      // failed launch takes the same place again.
+      await leaveLine(m);
       if (!e.unassigned) throw e;
       // A service job GitHub held back (a concurrency group) is tried again at
       // the next check. It had no machine, so no launch is counted, and none of
@@ -474,10 +479,12 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       let m;
       try { m = JSON.parse(rec.body); } catch { m = null; }
       if (!valid(m, org)) { log(JSON.stringify({ dropped: 'malformed message', messageId: rec.messageId })); continue; }
-      // Every message of the job carries when the launcher first had it. SQS
-      // delivers a failed message again as it was, but with the time it was sent.
+      // Every message of the job carries when its first one reached the queue. A
+      // failed message comes back unchanged, so one without it is dated by when SQS
+      // got it, which is the same at every try.
       if (!Number.isFinite(m.first_seen)) m.first_seen = Number(rec.attributes && rec.attributes.SentTimestamp) || now();
-      let stays;
+      // After an error the place stays as it is: the retry comes before it lapses.
+      let stays = true;
       try {
         stays = await handle(m, () => context.getRemainingTimeInMillis());
       } catch (e) {
@@ -489,8 +496,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
         }
         batchItemFailures.push({ itemIdentifier: rec.messageId });
       }
-      // Any other end, a failure included, frees the job's vCPUs for the others. A
-      // failed job's retry takes the same place again.
+      // Any other end frees the job's vCPUs for the others.
       if (stays !== true) await leaveLine(m);
     }
     return { batchItemFailures };
