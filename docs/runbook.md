@@ -696,8 +696,9 @@ again. Find out which of these it is:
   Meanwhile, prove the version by hand as described there, and
   make it live.
 - **The job ran, and failed.** Read its log in the canary repo, and the launcher's
-  (see "Read the logs"). If the fault is in the patch, mend it. If it passes when
-  tried again, start an update.
+  (see "Read the logs"). If it says that the repo has no secret `POSTGRES_PASSWORD`,
+  set it, as at the end of "Publish by hand". If the fault is in the patch, mend it.
+  If it passes when tried again, start an update.
 
 **A refused version.** Someone rolled back from the version that GitHub's newest
 release makes, so the update skips it, and the live one grows old. Fix what was
@@ -765,10 +766,10 @@ patched-runner/build.sh build "$RECORD"
 If the patch no longer applies, or a test fails, nothing is published and the
 live version stays. "Mend the patch" above says how to go on.
 
-**Prove it**, with a real service job in the canary repo. This uses the live
-stack, so agree who holds it first (see "Proving a change live"). An update that
-starts between steps 1 and 2 takes the candidate over, and this proof then fails;
-do both again:
+**Prove it**, with a real service job in the canary repo, which queries a Postgres.
+This uses the live stack, so agree who holds it first (see "Proving a change live").
+An update that starts between steps 1 and 2 takes the candidate over, and this proof
+then fails; do both again:
 
 1. Make it the candidate. From then on every service job of the canary repo runs
    on it, and no other repo's:
@@ -819,6 +820,15 @@ do both again:
 - the workflow [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml)
   in the canary repo, in `.github/workflows/` on `main`. Copy it again when it
   changes here: GitHub refuses to start a copy that lacks an input the proof sends.
+- the canary repo's secret `POSTGRES_PASSWORD`, for the job's database. Each job has a
+  new database, so any one line will do, and it can be changed at any time. This sets a
+  random one and doesn't show it:
+
+  ```bash
+  . ./.env
+  openssl rand -hex 24 | gh secret set POSTGRES_PASSWORD --repo "zeroae/$CI_RUNNER_CANARY_REPO"
+  ```
+
 - the GitHub App for the proof, and the environment `runner-proof` that holds its key
   ([#87](https://github.com/zeroae/ci-runner/issues/87)). The App's optional right to
   read the org's self-hosted runners gives the issue GitHub's own date.

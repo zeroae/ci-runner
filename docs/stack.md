@@ -1053,9 +1053,19 @@ name of the canary repo, and nothing that GitHub answers but the status.
 The proof job is the workflow
 [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml), which the
 canary repo holds a copy of on its `main`. It is a service job on `ci-fargate`, so
-that a Spot reclaim can't fail it, and it fails unless `CI_RUNNER_VERSION` is the
-version under test. The proof runs through the live launcher, on purpose: a patch
-that needs a newer launcher fails until that launcher is deployed.
+that a Spot reclaim can't fail it. It passes only if:
+
+- `CI_RUNNER_VERSION` is the version under test;
+- its service, a Postgres with a health check, takes a connection as soon as the steps
+  start. Nothing tries again, so a job that didn't wait for its services fails;
+- the password from the canary repo's secret `POSTGRES_PASSWORD`, which the service got
+  through `env:`, is taken for a query, and a wrong one is refused. The step connects to
+  the task's own address, because the image asks for no password on `localhost`.
+
+Without the secret, Postgres would stop before any step ran, and the job would only say
+that a service stopped. So the service then gets a stand-in for the password, and a step
+says that the secret is missing. The proof runs through the live launcher, on purpose: a
+patch that needs a newer launcher fails until that launcher is deployed.
 
 The workflow `patched-runner.yml` runs it, in an update or by hand, from the GitHub
 environment `runner-proof`, which admits only `main`. The environment holds a

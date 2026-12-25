@@ -19,7 +19,8 @@ const REPO = `/repos/zeroae/${CANARY}`;
 const LINK = `https://github.com/zeroae/${CANARY}/actions/runs/9001`;
 
 const workflow = fs.readFileSync(path.join(__dirname, '..', 'patched-runner-proof.yml'), 'utf8');
-const checkOfVersion = workflow.match(/- name: The job runs on the version under test\n {8}run: \|\n((?: {10}.*\n)+)/)[1];
+const stepOf = (name) => workflow.match(new RegExp(`- name: ${name}\\n {8}run: \\|\\n((?: {10}.*\\n)+)`))[1];
+const checkOfVersion = stepOf('The job runs on the version under test');
 const runName = (given) => workflow.match(/^run-name: (.*)$/m)[1].replace(/\$\{\{ inputs\.(\w+) \}\}/g, (_, i) => given[i] || '').trim();
 const inputs = [...workflow.match(/\n {4}inputs:\n((?: {6}.*\n)+)/)[1].matchAll(/^ {6}(\w+):$/gm)].map((m) => m[1]);
 
@@ -110,6 +111,14 @@ test('a job that ran on another version, or on no patched runner, fails the proo
     assert.equal(await t.prove(VERSION), 1);
     assert.deepEqual(t.out, ['proof failed']);
   }
+});
+
+test('the proof job says so when the canary repo has no password for its database, and never prints one', () => {
+  const check = (PASSWORD) => spawnSync('bash', ['-ec', stepOf('The canary repo has the secret POSTGRES_PASSWORD')], { env: { PATH: process.env.PATH, PASSWORD }, encoding: 'utf8' });
+  const none = check('');
+  assert.equal(none.status, 1);
+  assert.match(none.stdout, /no secret POSTGRES_PASSWORD/);
+  assert.deepEqual([check('s3cret').status, check('s3cret').stdout, check('s3cret').stderr], [0, '', '']);
 });
 
 test('a job that hasn\'t finished after 20 minutes is cancelled, and fails the proof', async () => {
