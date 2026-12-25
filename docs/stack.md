@@ -429,9 +429,9 @@ failures per message), for each job:
    The place is deleted when the job is dropped, served or waits for a relaunch,
    when its launch fails, and when a service job ends before its task takes it over.
    A failed launch's retry takes the same place again, since `first_seen` is when the
-   job's first message reached the queue. An error before the launch, up to and
-   including a runner that GitHub doesn't register, leaves the job waiting in its
-   place. An `unassigned` service job (GitHub gave its runner no job, or another one)
+   job's first message reached the queue. An error before the launch leaves the
+   job's place as it is, if it has one yet. If GitHub doesn't register the runner, the
+   job goes back to waiting in its place. An `unassigned` service job (GitHub gave its runner no job, or another one)
    goes to the end of the line (`line_from`); otherwise a few such jobs would hold up
    the rest in turn. A job larger than the whole budget takes no place, since it
    would close the capacity.

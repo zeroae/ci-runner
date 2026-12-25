@@ -1217,7 +1217,7 @@ test('a job whose runner is busy, read again after the swap and gone (404), is d
   assert.deepEqual(JSON.parse(logs.at(-1)), { repo: 'zeroae/app', job_id: 555, dropped: 'job not found' });
 });
 
-test('a job GitHub never takes off the queue is given up 25 hours after its first message, across the later ones', async () => {
+test('a job GitHub never takes off the queue is given up 25 hours after its first message, however many followed', async () => {
   let t = T0;
   const { handler, sqs, logs, ec2 } = setup({ now: () => t, ec2: fakeEc2({ running: [{ capacity: 'ci-spot', vcpus: 24 }] }) });
   await handler(sqsEvent(MSG));

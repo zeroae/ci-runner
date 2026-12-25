@@ -370,7 +370,7 @@ of:
 | `"served": "i-..."` | a machine launched for the job is still up and its runner idle; the job is checked again in 5 minutes |
 | `"waiting": "relaunch <n> from <time>"` | the job's runners never took it; it is relaunched no sooner than that |
 | `"deferred": "20+8 of 24 spot vCPUs"` | the job's 8 vCPUs would take the capacity's 20 over its budget of 24; the job is back on the queue in 60 s. With `"kept_vcpus": 10`, 10 more are kept from it, for jobs before it in line and for launches whose machine isn't listed yet, so it can wait although its own would fit |
-| `"no_line": "query: ..."` | that call to the waiting table failed, for that reason. A failed `putItem` leaves the job's place as it was, or the job without one: later jobs may overtake it, and its launch may not count. After a failed `query` it doesn't see the jobs before it or the launches under way. So while this lasts, small jobs can overtake a large one, and a burst can go over the budget. After a failed `deleteItem` the job's vCPUs stay kept until its place lapses: 4 minutes, or 8 once its launch had begun |
+| `"no_line": "query: ..."` | that call to the waiting table failed, for that reason. A failed `putItem` leaves the job's place as it was, or the job without one: later jobs may overtake it, and its launch may not count. After a failed `query` it doesn't see the jobs before it or the launches under way. So while this lasts, small jobs can overtake a large one, and a burst can go over the budget. After a failed `deleteItem` the job's vCPUs stay kept until its place lapses: 4 minutes, or 8 if its launch had begun |
 | `"dropped": "completed"` (or another status) | the job no longer waits (cancelled, or taken by another runner); nothing launched |
 | `"retrying": "job not readable yet"`, `"since"` | GitHub answered 404 for a job the launcher never read: it does for a second or two after it sends `queued`. The job is read again in 10 s, for up to 5 minutes from `since` |
 | `"dropped": "job not found"`, `"never_readable_s": 300` | the job still read 404 that long after its first 404; nothing launched. Read the job yourself (`gh api repos/<repo>/actions/jobs/<id>`); if it is queued, cancel and re-run it |
@@ -811,19 +811,20 @@ types.
   (`L-34B43A08`) is too small for every job of that load to start within 5 minutes.
   That takes a budget of about 300, at which AWS would count up to 436 vCPUs in the
   same runs (see the next item), and so a quota of about 500 with some room for
-  other projects. For 95% of the jobs, it takes a budget of 256 and a quota of
-  about 450.
-- **What the EC2 Spot quota counts** (2026-12-25): the vCPUs of open Spot
-  requests, and a request stays open for a while after its machine has
-  terminated: until 81 s after its job ended in the median, and 137 s at most, over
-  184 requests. At one moment the runners held 128 vCPUs and the open requests 198;
-  66 of the 70 between them belonged to terminated machines. Over 4 busy hours at
-  a budget of 64, the requests reached 174: 110 over the budget, its overshoot
-  included. A budget of 160 lasted 5 minutes: a backlog of waiting jobs launched
-  at once, the requests reached 256, and five launches failed with
-  `MaxSpotInstanceCountExceeded` (all five jobs launched 4 minutes later). At 128,
-  the simulated burst of 8 pull requests brings the count to at most 212, which
-  leaves 44 vCPUs for other projects. To add up the open requests' vCPUs:
+  other projects. For 95% of the jobs, it takes a budget of 256 (a count of
+  up to 378) and a quota of about 450.
+- **What the EC2 Spot quota counts** (2026-12-25): the vCPUs of open Spot requests,
+  and a request stays open for a while after its machine has terminated: until 81 s
+  after its job ended in the median, and 137 s at most, over 184 requests. At one
+  moment the runners held 128 vCPUs and the open requests 198; 66 of the 70 between
+  them belonged to terminated machines. Over 4 busy hours at a budget of 64, before
+  the waiting line, the requests reached 174: 110 over the budget, its overshoot
+  included. A budget of 160 lasted 5 minutes: a backlog of waiting jobs launched at
+  once, the requests reached 256, and five launches failed with
+  `MaxSpotInstanceCountExceeded` (all five jobs launched 4 minutes later). At 128
+  with the line, the simulated burst of 8 pull requests brings the count to about
+  212 at most, which leaves about 40 vCPUs for other projects. To add up the open
+  requests' vCPUs:
 
   ```bash
   $AWS ec2 describe-spot-instance-requests --filters Name=state,Values=open,active \

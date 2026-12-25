@@ -303,9 +303,9 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
   } });
   const leaveLine = (m) => lineCall(m, 'deleteItem', { Key: placeKey(m) });
 
-  // The vCPUs that the line keeps from a job: each job before it, counted once
-  // however many messages it has, and each launch whose machine isn't listed yet,
-  // wherever its place is.
+  // The vCPUs that the line keeps from a job: those of each job before it, counted
+  // once however many messages it has, and of each launch whose machine isn't
+  // listed yet, wherever its place is.
   async function vcpusKept(m, machines) {
     const { capacity, place } = placeKey(m);
     const listed = new Set(machines.map((x) => x.name));
@@ -484,8 +484,8 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       // failed message comes back unchanged, so one without it is dated by when SQS
       // got it, which is the same at every try.
       if (!Number.isFinite(m.first_seen)) m.first_seen = Number(rec.attributes && rec.attributes.SentTimestamp) || now();
-      // An error leaves the place as it is: a waiting job still has it at its retry,
-      // unless the check fails twice in a row.
+      // After an error the place stays as handle left it: a waiting job still has it
+      // at its retry, unless the check fails twice in a row.
       let stays = true;
       try {
         stays = await handle(m, () => context.getRemainingTimeInMillis());
