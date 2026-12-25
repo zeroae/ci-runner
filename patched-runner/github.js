@@ -58,5 +58,8 @@ const fetchInTime = fetchWithin(30e3);
 
 // The name of a version: <release>-<hash>, as build.sh makes it.
 const VERSION = /^\d+\.\d+\.\d+-[0-9a-f]{12}$/;
+const releaseOf = (version) => version && version.split('-')[0];
+// Of two GitHub releases, by their numbers: 2.100.0 is newer than 2.99.0.
+const isNewer = (a, b) => a.localeCompare(b, 'en', { numeric: true }) > 0;
 
-module.exports = { ORG, VERSION, Failure, reason, createGitHub, fetchInTime, fetchWithin };
+module.exports = { ORG, VERSION, releaseOf, isNewer, Failure, reason, createGitHub, fetchInTime, fetchWithin };

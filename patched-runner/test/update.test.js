@@ -80,6 +80,39 @@ test('a run whose files of ours are no longer main\'s stops quietly, at its star
   assert.deepEqual([late.bucket.live, late.bucket.candidate, late.bucket.cleaned], [LIVE, undefined, 0]);
 });
 
+// Its `live` failed, and a later run put a newer release live: "Re-run failed jobs"
+// then runs only `live` again, with the old proof.
+async function overtaken(input) {
+  const w = setup({ broken: 'live' });
+  const first = await run(w, input);
+  assert.deepEqual([first.version, first.failed], [NEW, ['live']]);
+  Object.assign(w, { broken: undefined, newest: '2.341.0' });
+  assert.deepEqual((await run(w)).failed, []);
+  assert.equal(w.bucket.live, `2.341.0-${OURS}`);
+  w.bucket.candidate = NEW;
+  w.ran = [];
+  return { w, again: await run(w, { ...input, again: first }) };
+}
+
+test('an old run whose failed jobs are run again puts no older release live, and stops quietly', async () => {
+  const { w, again } = await overtaken();
+  assert.ok(!w.ran.includes('prove'));
+  assert.deepEqual([again.failed, w.bucket.live, w.bucket.candidate, w.bucket.cleaned], [[], `2.341.0-${OURS}`, undefined, 1]);
+  assert.match(again.say, /2\.341\.0-\w+ is live, of a newer release/);
+});
+
+test('an old run of a release that a person named puts it live when its failed jobs are run again', async () => {
+  const { w, again } = await overtaken({ release: '2.340.0' });
+  assert.deepEqual([again.failed, w.bucket.live], [[], NEW]);
+});
+
+test('nothing goes live while it can\'t be told which version is live', async () => {
+  const w = setup();
+  w.proof = () => { w.broken = 'list'; return done(); };
+  assert.deepEqual((await run(w)).failed, ['live']);
+  assert.equal(w.bucket.live, LIVE);
+});
+
 test('nothing goes live while it can\'t be told whether main has newer files', async () => {
   const early = setup({ broken: 'outdated' });
   assert.deepEqual((await run(early)).failed, ['decide']);

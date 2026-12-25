@@ -19,9 +19,12 @@
 //                                           still names the version is cleared
 //   update.js publish <version> [<folder>]  publish the folder build.sh made, if there is one,
 //                                           and have the canary repo's service jobs try the version
-//   update.js live <version> <proof>        put it live, if <proof> is `success`: how the
-//                                           proof's job ended. `went=` is `live`, or
-//                                           `outdated` if main has newer files of ours by now
+//   update.js live <version> <proof> [<release>]
+//                                           put it live, if <proof> is `success`: how the
+//                                           proof's job ended. <release> is the one a person
+//                                           named, if one did. `went=` is `live`, or
+//                                           `outdated` if main has newer files of ours by now,
+//                                           or a newer release is live and nobody named this one
 //   update.js tidy [<went>]                 end the test, and if <went> is `live`, remove the
 //                                           old versions
 //   update.js current                       which version is live now: `live=`
@@ -33,7 +36,7 @@
 // to the error output. Exit status: 0 done; anything else failed.
 const { spawn } = require('node:child_process');
 const path = require('node:path');
-const { ORG, reason, createGitHub, fetchInTime } = require('./github.js');
+const { ORG, releaseOf, isNewer, reason, createGitHub, fetchInTime } = require('./github.js');
 const { report } = require('./report.js');
 
 // The scripts' exit status for "no".
@@ -60,6 +63,7 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
 
   // The published versions and their marks, as [version, when, ...marks].
   const listing = async () => (await ask('publish.sh', 'list')).split('\n').map((l) => l.split(' '));
+  const liveVersion = async () => ((await listing()).find(([, , ...marks]) => marks.includes('live')) || [])[0];
 
   const commands = {
     async find(named = '') {
@@ -94,9 +98,17 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
       await ask('publish.sh', 'candidate', version);
     },
 
-    async live(version, proof) {
+    async live(version, proof, named) {
       if (proof !== 'success') throw new Error(`${version} has not passed its proof, so it does not go live`);
       if (await outdated()) { print('went=outdated'); return; }
+      // "Re-run failed jobs" on an old run comes here with its old proof, maybe after
+      // a later run. Only a person may go back to an older release.
+      const live = named ? undefined : await liveVersion();
+      if (live && isNewer(releaseOf(live), releaseOf(version))) {
+        explain(`${live} is live, of a newer release than ${version}: this run stops`);
+        print('went=outdated');
+        return;
+      }
       const { status } = await run('publish.sh', 'live', '--update', version);
       if (status === NO) throw new Error(`${version} was refused during the update`);
       if (status !== 0) throw new Error(`publish.sh live failed: make runner-versions says which version is live`);
@@ -116,7 +128,7 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
 
     // Asked after the update, which may have moved the pointer before it failed.
     async current() {
-      const [version] = (await listing()).find(([, , ...marks]) => marks.includes('live')) || [];
+      const version = await liveVersion();
       if (!version) throw new Error('no published version is live');
       print(`live=${version}`);
     },
@@ -129,7 +141,7 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
       try {
         need('PROOF_APP_ID', 'PROOF_APP_PRIVATE_KEY');
         const token = await appToken(`/orgs/${ORG}`, { permissions: { organization_self_hosted_runners: 'read' } });
-        const { runtime_deprecates_at: at } = await gh('reading the date', 'GET', `/orgs/${ORG}/actions/runners/deprecations/${version.split('-')[0]}`, token);
+        const { runtime_deprecates_at: at } = await gh('reading the date', 'GET', `/orgs/${ORG}/actions/runners/deprecations/${releaseOf(version)}`, token);
         if (at) stops = new Date(at).toISOString().slice(0, 10);
         else explain('GitHub gives no date yet');
       } catch (e) {

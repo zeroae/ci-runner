@@ -197,6 +197,25 @@ test('a run that stops as outdated neither opens nor closes the issue', async ()
   assert.deepEqual([w.github.issues, w.github.comments], [before, []]);
 });
 
+test('an old run that would put an older release live neither opens nor closes the issue', async () => {
+  const w = setup({ broken: 'live' });
+  const first = await run(w);
+  Object.assign(w, { broken: undefined, newest: '2.341.0' });
+  await run(w);
+  assert.deepEqual(w.github.open(), []);
+  let before = structuredClone([w.github.issues, w.github.comments]);
+  assert.equal((await run(w, { again: first })).results.report, 'success');
+  assert.deepEqual([w.github.issues, w.github.comments], before);
+
+  Object.assign(w, { broken: 'source', newest: '2.342.0' });
+  await run(w);
+  assert.equal(w.github.open().length, 1);
+  before = structuredClone([w.github.issues, w.github.comments]);
+  w.broken = undefined;
+  assert.equal((await run(w, { again: first })).results.report, 'success');
+  assert.deepEqual([w.github.issues, w.github.comments], before);
+});
+
 test('an update to a named release that fails names that release, and a mistyped one is not repeated', async () => {
   assert.match((await theIssue({ broken: 'source' }, { release: '2.338.2' })).title, /2\.338\.2/);
   const { title, body } = await theIssue({ broken: 'release' }, { release: 'canary <b>' });

@@ -247,10 +247,11 @@ jobs:
           role-to-assume: ${{ vars.AWS_IMAGE_PUSH_ROLE_ARN }}
           aws-region: us-east-1
       - id: live
-        run: patched-runner/update.js live "$VERSION" "$PROOF" >> "$GITHUB_OUTPUT"
+        run: patched-runner/update.js live "$VERSION" "$PROOF" "$NAMED" >> "$GITHUB_OUTPUT"
         env:
           VERSION: ${{ needs.find.outputs.version }}
           PROOF: ${{ needs.prove.result }}
+          NAMED: ${{ inputs.release }}
           RUNNER_BUCKET: ${{ vars.RUNNER_BUCKET }}
           PROFILE: ""
 

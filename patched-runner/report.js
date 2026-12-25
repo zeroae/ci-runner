@@ -5,7 +5,7 @@
 // The issue is public, and GitHub hides a secret in a log but not in an issue. So
 // it is made only from the words here and from versions and dates that match a
 // pattern, never from what a job or GitHub answered.
-const { VERSION, createGitHub } = require('./github.js');
+const { VERSION, releaseOf, isNewer, createGitHub } = require('./github.js');
 
 // The update finds its issue by this mark and by its author, since anyone can open
 // an issue here, or copy the mark.
@@ -32,8 +32,6 @@ const MAKING = ['patch', 'test', 'build'];
 
 const RELEASE = /^\d+\.\d+\.\d+$/;
 const like = (pattern, text) => (pattern.test(text || '') ? text : undefined);
-const releaseOf = (version) => version && version.split('-')[0];
-const isNewer = (a, b) => a.localeCompare(b, 'en', { numeric: true }) > 0;
 const day = (ms) => new Date(ms).toISOString().slice(0, 10);
 
 // How the update ended: `live`, `nothing` new, `refused`, `outdated`, or `failed`
@@ -87,7 +85,7 @@ async function report({ fetch, env, now, explain }) {
   const output = (job, name) => ((needs[job] || {}).outputs || {})[name];
 
   const { end, where } = outcome(needs);
-  if (end === 'outdated') { explain('main has newer files of ours, whose own run reports: the issue stays as it is'); return; }
+  if (end === 'outdated') { explain('main has newer files of ours, or a newer release is live: this run is outdated, and the issue stays as it is'); return; }
   const version = like(VERSION, output('find', 'version'));
 
   // The newest hundred go back years. The issue is made without them if need be.

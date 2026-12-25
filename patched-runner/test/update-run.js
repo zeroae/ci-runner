@@ -127,18 +127,23 @@ function setup({ newest = '2.340.0', ours = OURS, live = LIVE, published = [live
 
 // The workflow's jobs, in its order. `release` and `version` are the inputs of a
 // start by hand. `cancelled` names the job the run is cancelled in, and `crashed`
-// one whose machine is lost. Answers each job's result, and what the jobs put out.
-async function run(w, { release = '', version: proved = '', cancelled, crashed } = {}) {
+// one whose machine is lost. `again` is what an earlier run answered, for GitHub's
+// "Re-run failed jobs": the jobs before the first that failed are not run again, and
+// keep their results. Answers each job's result, and what the jobs put out.
+async function run(w, { release = '', version: proved = '', cancelled, crashed, again } = {}) {
   const say = [];
   const results = {};
   const outputs = {};
   let over = false;
+  let kept = Boolean(again);
   const script = async (name, ...args) => w.scripts[name](...args);
   const updateFor = (job, env = {}) => createUpdate({
     run: script, env, fetch: w.github.fetch, now: () => Date.parse(w.now), explain: (l) => say.push(l),
     print: (l) => { const [, k, v] = l.match(/^(\w+)=(.*)$/); (outputs[job] ||= {})[k] = v; },
   });
   async function job(name, needed, work, always) {
+    kept &&= !['failure', 'cancelled'].includes(again.results[name]);
+    if (kept) { results[name] = again.results[name]; outputs[name] = again.outputs[name]; return; }
     if ((over && !always) || !needed) { results[name] = 'skipped'; return; }
     if (name === cancelled) { over = true; results[name] = 'cancelled'; return; }
     if (name === crashed) { results[name] = 'failure'; return; }
@@ -155,7 +160,7 @@ async function run(w, { release = '', version: proved = '', cancelled, crashed }
   await job('build', results.patch === 'success', async () => { const r = await script('build.sh', 'build', found); folder = r.stdout.trim(); return r.status; });
   await job('publish', next === 'prove' || (results.test === 'success' && results.build === 'success'), () => updateFor('publish').publish(version, next === 'build' ? folder : undefined));
   await job('prove', proved || results.publish === 'success', direct('prove.js', proved || version));
-  await job('live', results.publish === 'success' && results.prove === 'success', () => updateFor('live').live(version, results.prove));
+  await job('live', results.publish === 'success' && results.prove === 'success', () => updateFor('live').live(version, results.prove, release));
   await job('tidy', ['build', 'prove'].includes(next), () => updateFor('tidy').tidy((outputs.live || {}).went), true);
   const updated = Object.keys(results).filter((j) => ['failure', 'cancelled'].includes(results[j]));
 
@@ -168,7 +173,7 @@ async function run(w, { release = '', version: proved = '', cancelled, crashed }
     NEEDS: JSON.stringify(needs), NAMED: release, PROVED: proved,
     GITHUB_TOKEN: 'workflow', GITHUB_REPOSITORY: 'zeroae/ci-runner', GITHUB_SERVER_URL: 'https://github.com', GITHUB_RUN_ID: '77',
   }).report(), true);
-  return { results, version, next, say: say.join('\n'), failed: updated };
+  return { results, outputs, version, next, say: say.join('\n'), failed: updated };
 }
 
 module.exports = { OURS, LIVE, NEW, RUN, BOT, RELEASES, done, failed, fakeGitHub, setup, run };
