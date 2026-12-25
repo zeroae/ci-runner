@@ -306,8 +306,9 @@ function stoppedBefore(task, checked) {
 function notOpened(task, services) {
   const { reason, exitCode } = ((task && task.containers) || []).find((c) => c.name === OPENER) || {};
   const ending = task && (task.desiredStatus === 'STOPPED' || task.stopCode);
-  const failed = ending ? (reason ? !reason.startsWith('CannotPull') : exitCode && !BY_SIGNAL.includes(exitCode)) : reason || exitCode;
-  return failed ? `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? withoutValues(reason, services) : `${OPENER} ended with code ${exitCode}`}` : undefined;
+  const withTask = reason ? reason.startsWith('CannotPull') : BY_SIGNAL.includes(exitCode);
+  if (!(reason || exitCode) || (ending && withTask)) return undefined;
+  return `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? withoutValues(reason, services) : `${OPENER} ended with code ${exitCode}`}`;
 }
 
 // What a service that ECS can't start is told with, in place of ECS's reason, which
@@ -431,7 +432,7 @@ function jobTemplate(name, services, { cpu, memory }, env) {
   const volumes = [...new Set(services.flatMap((s) => s.volumes || []).map((v) => volumeOf(v).name))];
   // As GitHub's runner does on EC2 (DockerCommandManager.DockerCreate).
   const always = (names) => [{ Name: 'GITHUB_ACTIONS', Value: 'true' }, ...(names.includes('CI') ? [] : [{ Name: 'CI', Value: 'true' }])];
-  const opened = volumes.map((v) => ({ SourceVolume: v, ContainerPath: inRunner(v) }));
+  const mountPoints = volumes.map((v) => ({ SourceVolume: v, ContainerPath: inRunner(v) }));
   return {
     Description: 'One service job of ci-runner: its task definition and its secret.',
     Resources: {
@@ -448,7 +449,7 @@ function jobTemplate(name, services, { cpu, memory }, env) {
         ContainerDefinitions: [
           { Name: RUNNER, Image: env.RUNNER_IMAGE, Essential: true, LogConfiguration,
             EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', START],
-            ...(volumes.length && { MountPoints: opened }),
+            ...(volumes.length && { MountPoints: mountPoints }),
             Environment: [{ Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) }],
             Secrets: [fromSecret('WORKER_BOOTSTRAP', RUNNER_ENTRY)],
             // ECS doesn't start it if one of them ends first.
@@ -457,7 +458,7 @@ function jobTemplate(name, services, { cpu, memory }, env) {
           // it, so no other user could write there. This opens the top directory to every
           // user, unless the image keeps it closed to others: its service may insist on it.
           ...(volumes.length ? [{ Name: OPENER, Image: env.RUNNER_IMAGE, Essential: false, User: '0', LogConfiguration,
-            EntryPoint: ['find', ...volumes.map(inRunner), ...'-maxdepth 0 -perm /007 -exec chmod a+rwx {} +'.split(' ')], MountPoints: opened }] : []),
+            EntryPoint: ['find', ...volumes.map(inRunner), ...'-maxdepth 0 -perm /007 -exec chmod a+rwx {} +'.split(' ')], MountPoints: mountPoints }] : []),
           ...services.map((service) => {
             const entries = entriesOf(service);
             const { check } = healthOf(service);
@@ -749,17 +750,18 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // for a job that was accepted: it never queues again, and if it failed, that is
   // already reported on GitHub, unless it is `unreported`. Otherwise answers
   // { failure }, with `unassigned` for a job that wasn't given to this runner.
-  return async function launchServiceJob(asked) {
-    const { name, runnerId, jitConfig, arch, request, remaining } = asked;
+  return async function launchServiceJob(launch) {
+    const { name, runnerId, jitConfig, arch, request, remaining } = launch;
     const callMs = () => Math.max(LAST_CALL_MS, Math.min(CALL_MS, remaining() - WATCH_MARGIN_MS));
-    const readJob = () => asked.readJob(callMs());
-    const launch = { ...asked, readJob, callMs };
+    const readJob = () => launch.readJob(callMs());
+    // The launch, whose calls to GitHub and ECS end in time.
+    const timed = { ...launch, readJob, callMs };
     let held;
     let given = false;
     let version;
     let task;
     const ended = async (outcome) => ({
-      ...outcome, ...(task && !['taken over', 'not seen'].includes(outcome.handoff) && await stop(task, launch)), task, version,
+      ...outcome, ...(task && !['taken over', 'not seen'].includes(outcome.handoff) && await stop(task, timed)), task, version,
     });
     try {
       const runner = await patchedRunner();
@@ -792,10 +794,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
       task = startedTask(await quotingNone(ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }), report.services), report.services);
-      return await ended(await takeover(held, task, report.services, launch));
+      return await ended(await takeover(held, task, report.services, timed));
     } catch (e) {
       const why = String(e.message || e);
-      return given ? await ended(await giveUp(held, why, launch)) : { failure: why };
+      return given ? await ended(await giveUp(held, why, timed)) : { failure: why };
     } finally {
       if (held) await held.close().catch(() => {});
     }
