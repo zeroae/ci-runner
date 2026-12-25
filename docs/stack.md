@@ -902,7 +902,8 @@ prove or roll back the patched runner" has the commands.
 - **`start.py`** and **`hook.js`** run in the task (below).
 - **`build.sh`** makes a version, of GitHub's newest full release or of one it is
   given. It asks GitHub for the release's commit and its x64 archive's SHA-256,
-  and checks both. **`publish.sh`** publishes a version, which moves no pointer,
+  and checks both. It also says whether `main` has newer ones of the files that decide
+  a version. **`publish.sh`** publishes a version, which moves no pointer,
   and moves the pointers.
 - **`prove.js`** proves a version, **`update.js`** decides what the weekly
   update does, and **`report.js`** what the issue about a failed one says (all
@@ -924,8 +925,8 @@ is GitHub's own build, but for our `Runner.Listener.dll` and `handoff/`:
 | `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256}`, the last of the x64 archive. `build.sh` takes this JSON in place of a release, and then builds from exactly that. The versions made before the weekly update have none |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab`. Its metadata holds what the record says of it (below) |
 | `candidate` | the same for the version under test. There is no such object when nothing is |
-| `refused/<version>` | nothing: the mark itself says that someone rolled back from this version |
-| `record/<number>` | one entry per time a version went live, from `000001`. JSON: `{version, replaced, at, by}`, where `by` is `person` or `update`, and `replaced` is `none` for a first version |
+| `refused/<version>` | nothing: the mark itself says that someone rolled back from this version. `publish.sh live` writes it when a person goes to an older GitHub release or, of the same release, to a version published earlier or live before |
+| `record/<number>` | one entry per time a version went live, from `000001`. JSON: `{version, replaced, at, by}`, where `by` is `person` or `update`, and `replaced` is `none` for a first version. An entry that can't be written is a warning, since the version is live by then. The next change of version adds it from the pointer's metadata, and until then no old version is removed |
 
 **Its name** is `<release>-<hash>`. The hash covers our own files that decide what
 it holds (`listener.patch`, `start.py`, `hook.js` and `build.sh`) and nothing of
@@ -940,7 +941,18 @@ repo's proof job, waits for the run it started, and ends with status 0 and the
 line `proof passed`, or with status 1 and the line `proof failed`; the reason goes
 to the error output. It moves no pointer: make the version the candidate first. A job that
 hasn't finished 20 minutes after its start, its wait for a runner included, is
-cancelled and has failed. Since this repo's logs are public, it prints no link, no
+cancelled and has failed.
+
+`prove.js cancel` is the second step of the workflow's `prove` job, and runs unless the
+proof passed. It cancels a job that the proof left: this run was cancelled, or GitHub's
+answer to the start got lost. GitHub signals only a step's own process, and gives it 10
+seconds, so the proof can't do this itself. The proof saves its run's id under
+`RUNNER_TEMP`, and sends along this run's id and attempt, which the proof workflow shows
+in its run's name. `cancel` finds the run by either, waits 60 s for the ordinary
+cancellation, and then cancels by force. It takes less than 4 of the 5 minutes that
+GitHub gives a cancelled job, and leaves the jobs of other runs alone.
+
+Since this repo's logs are public, it prints no link, no
 name of the canary repo, and nothing that GitHub answers but the status.
 
 The proof job is the workflow
@@ -966,15 +978,15 @@ credential hold it:
 | Job | Does | Credential |
 |---|---|---|
 | `find` | finds the release, and names the version it makes with our files | none |
-| `decide` | looks at the bucket: the version is live or refused (nothing more happens), published but not live (it is proved again), or new | publishing role |
+| `decide` | stops the run if `main` has newer files of ours. Else looks at the bucket: the version is live or refused (nothing more happens, but a candidate that still names it is cleared), published but not live (it is proved again), or new | publishing role |
 | `patch` | applies the patch | none |
 | `test` | the scripts' tests, and GitHub's suite with ours in it | none |
 | `build` | builds the version | none |
 | `publish` | uploads it, unless an earlier run did, and makes it the candidate | publishing role |
-| `prove` | runs `prove.js` | the proof's App |
-| `live` | puts it live, only after a passed proof | publishing role |
+| `prove` | runs `prove.js`, and `prove.js cancel` unless that passed | the proof's App |
+| `live` | puts it live, only after a passed proof, and only if `main` still has the same files of ours | publishing role |
 | `tidy` | clears the candidate, whatever became of the update, and removes old versions if a new one went live. If it fails, the update stands | publishing role |
-| `current` | unless all is well: reads which version is live now | publishing role |
+| `current` | unless all is well, and after a named release went live: reads which version is live now | publishing role |
 | `deadline` | asks GitHub when that version stops getting jobs | the proof's App |
 | `report` | opens, changes or closes the issue (below) | this workflow's token, which may write issues |
 
@@ -982,6 +994,14 @@ credential hold it:
 Its tests run the jobs in order on fakes, and on the real `publish.sh` with
 aws-emulator. The runs on `main` take turns, in one concurrency group: there is one
 candidate. `image.yml` is a workflow of its own, so neither can stop the other.
+
+**An older commit's run puts no older patch live.** A run can be started again, or two
+changes can take their turns in the wrong order. So `decide` and `live` compare the
+files that decide a version's hash with those at `main`'s head, and nothing else, since
+another merge changes no version. If they differ, the run stops without a failure:
+nothing goes live, `tidy` clears its candidate, and the issue stays as it is. The change
+to those files has a run of its own. What the run published before `main` moved stays,
+and nobody uses it.
 
 The publishing role is `ImagePushRole` (see "The runner image in ECR"). On the
 runner bucket it may list, read the pointers and the record, write versions,
@@ -998,12 +1018,17 @@ up to date:
   cancelled, and when GitHub's newest release makes a refused version. A later
   failure rewrites it. It closes when a version goes live, and when a run finds the
   newest one live.
-- An update to a release that someone named, and that is not GitHub's newest, says
-  nothing of the newest when it finds that version live or refused. The issue then
-  stays as it is, as it does after a proof by hand.
+- An update to a release that someone named, and that is older than GitHub's newest,
+  says nothing of the newest when it finds that version live or refused. The issue then
+  stays as it is, as it does after a proof by hand and after a run that stopped because
+  `main` has newer files. When that older version goes live, an open issue stays open
+  and gives the new live version and its date; none is opened.
+- When GitHub's list of releases can't be read, nobody knows whether a named release is
+  the newest. A refused version is still reported then, and no issue is closed.
 - A `tidy` that fails after a version went live opens nothing and doesn't keep the
   issue open: the patched runner is up to date, the run is red, and the next update
-  that puts a version live cleans up again. After a failed update, the issue says
+  that puts a version live cleans up again. So does a record entry that couldn't be
+  written, since the clean-up then refuses to run. After a failed update, the issue says
   that the candidate was left.
 - The update finds its issue by a mark in the text and by the author,
   `github-actions[bot]`, since anyone can open an issue here.

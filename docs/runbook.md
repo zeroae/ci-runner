@@ -579,6 +579,13 @@ that is no longer the candidate, and fails. A version that was published but not
 proved is proved again without a new build. After an update to an older release, the
 next weekly one goes back to the newest.
 
+**A run whose patch is not `main`'s any more stops by itself**, for example an old run
+that is started again. It looks when it starts and again just before it puts a version
+live, and compares only the files that decide a version (`listener.patch`, `start.py`,
+`hook.js` and `build.sh`), so any other merge doesn't stop it. Its log says `main has
+newer files`, nothing goes live, and the issue stays as it is: the change to those
+files started a run of its own.
+
 **Hold the updates** while someone proves a branch on the live stack: an update
 takes over the candidate, and its proof would run through that branch's launcher.
 
@@ -613,24 +620,35 @@ make runner-update
 "The patched runner is not updated" is open for as long as that is true. Service
 jobs go on with the live version until the date in the issue. Each failed update
 rewrites its text, so keep notes in comments. It closes by itself: don't close it by
-hand, or the next failure opens another.
+hand, or the next failure opens another. After an update to an older release that you
+named, an open issue stays open, with the new live version and its date.
 
 The issue names the step. Its link leads to the run, whose log says why:
 
 | Step | What to do |
 |---|---|
 | finding the release | GitHub didn't answer, or its release has no checksum or commit yet. Start again: `make runner-update`. If a release was named, check its number: `gh release list --repo actions/runner` |
-| reading the published versions | the workflow can't read the bucket. Check the repo variables `RUNNER_BUCKET` and `AWS_IMAGE_PUSH_ROLE_ARN` (`gh variable list`), and that the stack with the role's rights is deployed (`make deploy`). Then `make runner-update` |
+| reading the published versions | the workflow can't read the bucket. Check the repo variables `RUNNER_BUCKET` and `AWS_IMAGE_PUSH_ROLE_ARN` (`gh variable list`), and that the stack with the role's rights is deployed (`make deploy`). If the log says that the run's files could not be compared with `main`'s, GitHub didn't answer. Then `make runner-update` |
 | applying the patch | GitHub changed the code that we patch. Mend the patch (below) |
 | testing | see which test fails: `make runner-test RELEASE=<release>`. If GitHub changed what we patch, mend the patch (below) |
 | building | `make runner-build RELEASE=<release>` shows the same error. If the patch no longer compiles, mend it (below) |
 | publishing | an upload or the candidate pointer failed. `make runner-update` goes on from there, and replaces half an upload |
-| proving | the canary repo's service job failed, or didn't finish in 20 minutes: `make canary-runs` lists it. See "A failed proof" below |
-| going live | `make runner-versions` shows which version is live. If the new one isn't, someone refused it meanwhile, or changed the live version: `make runner-update`. If it is, only its line in the record is missing: `make runner-live VERSION=<version>` adds it |
+| proving | the canary repo's service job failed, or didn't finish in 20 minutes: `make canary-runs` lists it. See "A failed proof" below. If the log says that the job could not be cancelled, it may still run: cancel it in the canary repo |
+| going live | `make runner-versions` shows which version is live. If the new one isn't, someone refused it meanwhile, or changed the live version, or GitHub didn't answer: `make runner-update`. If it is, the job was lost just after it: `make runner-live VERSION=<version>` adds its line to the record if that is missing, and `make runner-update` closes the issue |
 
 A step that was cancelled or ran out of time has nothing to mend:
 `make runner-update`. If the issue says that the candidate was not cleared, end the
 test: `make runner-candidate-clear`.
+
+**A red run and no failed update.** Then only the tidying up failed, and the log
+says what is left to do:
+
+- `the candidate was not cleared`: `make runner-candidate-clear`. The next update
+  clears it too, if it still names a version that is live or refused by then.
+- `the old versions were not removed`: `make runner-clean`. If it says that the record
+  does not end with the live version, add the missing line first:
+  `make runner-live VERSION=<the live version>`. A version is live as soon as the
+  pointer names it, so a record that couldn't be written is a warning, not a failure.
 
 **Mend the patch.** Get the patched source of that release, edit it, and write the
 patch back:
@@ -653,8 +671,8 @@ again. Find out which of these it is:
 - **The patch needs a newer launcher** than the deployed one. Deploy it (see "Deploy
   and update the stack"), then `make runner-update`.
 - **The proof itself couldn't run**: its log says `PROOF_APP_ID is not set`, or that
-  GitHub answered 401, 403 or 404. Check what the proof needs, at the end of
-  "Publish by hand". Meanwhile, prove the version by hand as described there, and
+  GitHub answered 401, 403, 404 or 422 (the canary repo's copy of the proof workflow
+  is an old one). Check what the proof needs, at the end of "Publish by hand". Meanwhile, prove the version by hand as described there, and
   make it live.
 - **The job ran, and failed.** Read its log in the canary repo, and the launcher's
   (see "Read the logs"). If the fault is in the patch, mend it. If it passes when
@@ -686,7 +704,8 @@ this order:
    make it live ("Publish by hand").
 2. Update to a release between the live one and the newest, if our patch still
    applies to it: `make runner-update RELEASE=<release>`. It lasts longer than the
-   live one, and the next weekly update tries the newest again.
+   live one. The issue stays open and gives the new date, and the next weekly update
+   tries the newest again.
 3. If the newest is refused for a fault that is smaller than having no service jobs,
    accept it.
 4. Once the date has passed, service jobs no longer start. A job with `services:`
@@ -747,7 +766,8 @@ do both again:
 
    Its log ends with `proof passed`, or with the reason and `proof failed`. It
    doesn't link to the job, since this repo's logs are public: `make canary-runs`
-   lists the canary repo's runs. Until the GitHub App for the proof exists
+   lists the canary repo's runs. If you cancel the run here, it cancels the job in the
+   canary repo too. Until the GitHub App for the proof exists
    ([#87](https://github.com/zeroae/ci-runner/issues/87) has the owner's steps),
    the proof fails with `PROOF_APP_ID is not set`. Start the job by hand
    instead, and look at how it ends:
@@ -777,7 +797,7 @@ do both again:
   it the job runs on the live version, and fails for that.
 - the workflow [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml)
   in the canary repo, in `.github/workflows/` on `main`. Copy it again when it
-  changes here.
+  changes here: GitHub refuses to start a copy that lacks an input the proof sends.
 - the GitHub App for the proof, and the environment `runner-proof` that holds its key
   ([#87](https://github.com/zeroae/ci-runner/issues/87)). The App's optional right to
   read the org's self-hosted runners gives the issue GitHub's own date.
@@ -794,11 +814,18 @@ make runner-versions
 make runner-live VERSION=<version>
 ```
 
-Going back to a version that was published earlier marks the one you leave as
-**refused**: the weekly update never makes it live again. The mark is on that
-exact version, so a new GitHub release or a change to our patch, which makes a
-new version, is not refused. Moving forward to a newer version refuses
-nothing. `make runner-versions` shows the marks.
+Going back marks the version you leave as **refused**: the weekly update never makes
+it live again. The mark is on that exact version, so a new GitHub release or a change
+to our patch, which makes a new version, is not refused. Any other move refuses
+nothing. It is going back when the version you name is
+
+- of an older GitHub release than the live one, whichever was published first;
+- of the same release, and was published earlier;
+- of the same release, and was live before, unless it is refused itself.
+
+The command prints `refused: <version>` when it marks one, and `make runner-versions`
+shows the marks. If the version you left is not marked and must not come back, the next
+update can still put it live: hold the updates (above) until it is fixed.
 
 **Accept a refused version again** by making it live by hand, with the same
 `make runner-live`: that removes its mark. If `make runner-versions` says
@@ -827,8 +854,9 @@ make runner-clean
 
 It never removes the live version, the one that was live before it, or the
 candidate. If it can't tell which those are, it removes nothing and says so.
-When it says that the record does not end with the live version, run
-`make runner-live VERSION=<the live version>`, which adds the entry. Before
+When it says that the record does not end with the live version, that version went
+live and its entry couldn't be written. The next change of version adds it, and so does
+`make runner-live VERSION=<the live version>`. Before
 the first change of version there is no record yet, so there is nothing to
 clean by. A refused mark stays when its version is removed. Don't make a
 version older than 90 days live, or the candidate, while a clean-up runs.
