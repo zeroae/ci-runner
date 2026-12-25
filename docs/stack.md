@@ -403,7 +403,7 @@ failures per message), for each job:
    shape tags (`ci-runner:capacity`, `ci-runner:vcpus`). An instance launched
    before those tags counts as 4 vCPUs, Spot if it has
    `InstanceLifecycle: spot` and On-Demand otherwise. If the job's vCPUs
-   would take the sum over the capacity's budget (`SpotVcpuCap`, default 24;
+   would take the sum over the capacity's budget (`SpotVcpuCap`, default 128;
    `OnDemandVcpuCap`, default 8), it sends the message to the queue again with
    a 60 s delay and consumes the original, so waiting doesn't count towards
    the dead-letter queue. Nothing is minted. A job that brings the sum exactly
@@ -474,7 +474,7 @@ may relaunch on its own, until the job leaves the queue or the 25 hours pass.
 
 `cloudformation deploy` keeps a parameter's previous value unless it's
 overridden, so after lowering a budget for a test, restore it explicitly
-(`--parameter-overrides SpotVcpuCap=24 OnDemandVcpuCap=8`).
+(`--parameter-overrides SpotVcpuCap=128 OnDemandVcpuCap=8`).
 
 The launcher's role allows `GetSecretValue`, the queue's receive, delete and
 send, `ec2:DescribeInstances` (for the budgets),
@@ -589,11 +589,10 @@ its own idle exit, is unchanged; only the task definitions use the wrapper.
 `IDLE_SECONDS` can be set per task in a container override, as in the
 runbook's "Run a task by hand".
 
-**The budgets.** `FargateSpotVcpuCap` (default 48) and `FargateVcpuCap`
+**The budgets.** `FargateSpotVcpuCap` (default 112) and `FargateVcpuCap`
 (default 8) budget the two capacities, both architectures together, as the
-EC2 budgets do. Fargate Spot's default is 48, double the others: at 24, one
-consumer's 9-job matrix at `ci-cpu-8` ran in waves and spent most of its
-queued time on budget waits, and the Fargate Spot quota (140) has room. The launcher lists the cluster's tasks not yet `STOPPED`:
+EC2 budgets do. The Spot defaults are sized for 8 pull requests at once (see
+"The Spot budgets" in [runbook.md](runbook.md#measured-numbers)). The launcher lists the cluster's tasks not yet `STOPPED`:
 those whose desired status is `RUNNING` (provisioning, pending or running),
 and those told to stop (desired `STOPPED`) whose last status isn't `STOPPED`
 yet, since a deprovisioning task still holds its vCPUs. It sums their
