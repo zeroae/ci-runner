@@ -5,7 +5,7 @@
 // The issue is public, and GitHub hides a secret in a log but not in an issue. So
 // it is made only from the words here and from versions and dates that match a
 // pattern, never from what a job or GitHub answered.
-const { createGitHub } = require('./github.js');
+const { VERSION, createGitHub } = require('./github.js');
 
 // The update finds its issue by this mark and by its author, since anyone can open
 // an issue here, or copy the mark.
@@ -31,7 +31,6 @@ const STEPS = {
 const MAKING = ['patch', 'test', 'build'];
 
 const RELEASE = /^\d+\.\d+\.\d+$/;
-const VERSION = /^\d+\.\d+\.\d+-[0-9a-f]{12}$/;
 const like = (pattern, text) => (pattern.test(text || '') ? text : undefined);
 const releaseOf = (version) => version && version.split('-')[0];
 const isNewer = (a, b) => a.localeCompare(b, 'en', { numeric: true }) > 0;

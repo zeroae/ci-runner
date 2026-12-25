@@ -117,7 +117,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   const states = [...stack];
   const launchServiceJob = createServices({
     s3: {
-      get: async (key) => { call('s3.get', key); 
+      get: async (key) => { call('s3.get', key);
         // As the SDK names S3's answers.
         if (!(key in objects)) throw Object.assign(new Error('The specified key does not exist.'), { name: 'NoSuchKey' });
         if (objects[key] instanceof Error) throw objects[key];
