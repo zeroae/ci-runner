@@ -11,7 +11,7 @@
 //               report the job failed if this is 'failing', or else once the
 //               file it names exists in the handoff's folder
 //   crashes     exits without a word: as soon as it holds the job, or once
-//               released if this is 'released'
+//               released if this is 'released', or as cancelled takes a file
 // Not a test file itself (`make test` runs *.test.js).
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');

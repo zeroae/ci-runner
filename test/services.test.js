@@ -603,6 +603,8 @@ for (const [what, task, why] of [
   ['fails before it is healthy', inTurn(failedToStart({ db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 0, healthStatus: 'UNKNOWN' } })),
     'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
   ['fails after it was healthy, while another is not yet', inTurn(failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' }, cache: { exitCode: 143, healthStatus: 'UNKNOWN' } })),
+    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
+  ['fails after the only other one was healthy too', inTurn(failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' }, cache: { exitCode: 143, healthStatus: 'HEALTHY' } })),
     'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
   ['ends without an error before it is healthy', inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode: 137, healthStatus: 'HEALTHY' } })),
     'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
@@ -742,6 +744,16 @@ test('a patched runner that dies after the job is accepted loses it before the l
   assert.equal(await after.deliver(), 0);
   assert.ok(after.saw().includes('crashed'));
   assert.equal(after.logs[0].handoff, 'taken over');
+});
+
+test('a patched runner that dies while a service becomes healthy loses the job, whose task is stopped', async () => {
+  const t = setup({ plan: { ...checked('db'), crashes: 'crash' }, watch: Infinity, task: (file) => {
+    fs.writeFileSync(file('crash'), '');
+    return waitingFor({ db: 'UNKNOWN' });
+  } });
+  assert.equal(await t.deliver(), 0);
+  assert.deepEqual(t.of('stopTask'), stopped);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: 'the patched runner stopped while it held the job: Out of memory.', unreported: true, task: TASK, version: VERSION }]);
 });
 
 test('a job that GitHub gave the runner, but that the runner never held, is counted as lost and not retried', async () => {

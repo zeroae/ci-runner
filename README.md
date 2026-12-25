@@ -207,9 +207,11 @@ jobs:
   - Fargate allows an interval of 5 to 300 s, a timeout of 2 to 60 s, 1 to 10
     retries and a start period of 0 to 300 s, in whole seconds.
   - A service has about 5 minutes from its start to become healthy, whatever its
-    settings allow. One that takes longer, becomes unhealthy or stops first fails
+    settings allow, or less when GitHub is slow to hand the job over. One that takes longer, becomes unhealthy or stops first fails
     the job before its first step, with a message that names it.
   - As on EC2, double quotes group the words of a command, and single quotes don't.
+  - The command can be read in AWS's settings, so take a password from the service's
+    `env:`, as `$POSTGRES_PASSWORD`, rather than write it there.
 - **The size label is shared**: the job and its services run on its vCPUs and
   memory.
 - **A service that stops doesn't stop the job** once its steps have started.

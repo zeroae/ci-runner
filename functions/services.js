@@ -215,17 +215,18 @@ const plural = (ids, one, more) => (ids.length > 1 ? `services ${ids.join(', ')}
 const checkedIn = (task, checked) => ((task && task.containers) || []).filter((c) => checked.includes(c.name));
 
 // Who ended a task that ECS could not start the runner in, for a service it waited
-// for stopped. ECS says neither that nor which, and by then it has stopped them all:
-// so the one that ended on its own is told by its exit code, which isn't that of a
-// process that was asked to end, or else by not being healthy yet.
+// for stopped. ECS says neither that nor which, and by then it has stopped them all.
+// Two signs tell the one that ended on its own: an exit code that isn't that of a
+// process asked to end, and that it wasn't healthy yet. Either can be wrong, so where
+// they disagree, both are named.
 const ASKED_TO_END = [0, 137, 143];
 function stoppedBefore(task, checked) {
   if (task.stopCode !== 'TaskFailedToStart' || task.containers.some((c) => c.reason)) return [];
   const ended = checkedIn(task, checked).filter((c) => Number.isInteger(c.exitCode));
-  const [ids] = [
-    ended.filter((c) => !ASKED_TO_END.includes(c.exitCode)), ended.filter((c) => c.healthStatus !== 'HEALTHY'), ended,
-  ].filter((some) => some.length).map((some) => some.map((c) => c.name));
-  return ids ? [`${ids.length > 1 ? 'one of the ' : 'the '}${plural(ids, 'stopped', 'stopped')} while the job waited for its services to be healthy`] : [];
+  const signs = (c) => !ASKED_TO_END.includes(c.exitCode) + (c.healthStatus !== 'HEALTHY');
+  const most = Math.max(...ended.map(signs));
+  const ids = ended.filter((c) => signs(c) === most).map((c) => c.name);
+  return ids.length ? [`${ids.length > 1 ? 'one of the ' : 'the '}${plural(ids, 'stopped', 'stopped')} while the job waited for its services to be healthy`] : [];
 }
 
 // Why a task that has ended did, in ECS's words, or nothing for one that may
@@ -440,6 +441,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     }
   }
 
+  const died = (held) => new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
+
   // Watches until the job's first step starts in the task. Its runner renews the
   // job before it starts a worker, so until then this one must. If this one dies,
   // the assignment still lasts for minutes, so only GitHub and the task tell how it
@@ -475,6 +478,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (cancelled(job)) return { handoff: 'cancelled' };
       if (started(job) && job.runner_id === runnerId) return { handoff: 'taken over' };
       if (completed(job)) throw new Error(`GitHub ended the job before its first step, as ${job.conclusion}`);
+      // Nothing closed its session, so the task's runner could not connect.
+      if (!released && !held.running()) throw died(held);
       if (end && job !== null) throw new Error(`The job's task ended before its first step: ${end}`);
       if (unhealthy.length && job !== null) throw new Error(`The ${plural(unhealthy, 'is unhealthy: its', 'are unhealthy: their')} --health-cmd kept failing.`);
       await sleep(GITHUB_MS);
@@ -603,7 +608,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
       // A job cancelled or lost meanwhile gets no task.
       const job = await latest();
-      if (!held.running()) throw new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
+      if (!held.running()) throw died(held);
       if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
       task = startedTask(await ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }));

@@ -692,13 +692,14 @@ service that never gets there. The launcher does, from what `DescribeTasks` show
   nothing about one, and starts the runner if it recovers.
 - A service that stops while the runner waits makes ECS end the task, with only
   `Task failed to start`. By then every container is shown as stopped, and nothing
-  says which was first. The message names the one whose exit code isn't that of a
-  process asked to end (0, 137 or 143), or else the one that wasn't healthy yet. It
-  says "one of" if that leaves several.
+  says which was first. Two signs point to it: an exit code that isn't that of a process
+  asked to end (0, 137 or 143), and that it wasn't healthy yet. The message names the
+  service with the most signs, or says "one of" if several have as many.
 - One that isn't healthy 60 s before the launcher's time runs out fails the job too.
   ECS sets no limit here, because `startTimeout` is left unset: the most AWS documents
   for it, 120 s, would cut a start period of 300 s short. So a service has what is
-  left of the launcher's 450 s, about 5 minutes from its start.
+  left of the launcher's 450 s: about 5 minutes from its start, and up to 3 minutes
+  less if GitHub is slow to give the job to its runner.
 
 While the services become healthy the patched runner keeps its session open, because
 GitHub sends a cancellation only to an open session, and the task's runner opens its
