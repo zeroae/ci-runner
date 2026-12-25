@@ -431,7 +431,8 @@ Resources:
       # Unpacking the patched runner takes a new copy 410 MB, and less time with
       # more CPU, which comes with the memory.
       MemorySize: 1536
-      # It is 75 MB unpacked, and each job runs it in a second copy.
+      # It is 75 MB unpacked. A copy keeps two versions at most (the live one and
+      # the candidate), and each job runs in one more copy of its version.
       EphemeralStorage: { Size: 512 }
       LoggingConfig:
         LogGroup: !Ref LauncherLogGroup

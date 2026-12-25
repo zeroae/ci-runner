@@ -11,7 +11,7 @@ functions/<name>.js         one Lambda each: one CommonJS file, no npm deps. clo
 test/<name>.test.js         node --test tests, run against functions/<name>.js
 scripts/build-template.js   template.yaml -> build/template.yaml (git-ignored)
 patched-runner/             GitHub's runner with our patch, for service jobs: the patch, the
-                            task's start script and hook, their tests, build and publish
+                            task's start script and hook, their tests, build, publish and proof
 ```
 
 ## Adding a Lambda
@@ -622,7 +622,7 @@ runner's registration:
 
 ```js
 createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
-  -> launchServiceJob({ name, runnerId, jitConfig, arch, request, readJob, remaining })
+  -> launchServiceJob({ repo, name, runnerId, jitConfig, arch, request, readJob, remaining })
   -> { handoff, why, unreported, task, version } | { failure, unassigned }
 ```
 
@@ -650,9 +650,14 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
 
 What it does, in order:
 
-1. Reads `live` and fetches that version's `launcher.tar.gz`, once per copy of
-   the launcher, at that copy's first service job, so ordinary jobs never wait for
-   it. The task gets the same version, whatever `live` says by then.
+1. Reads which version the job gets, for each service job: the one `live` names,
+   or for a job of the canary repo (the parameter `CanaryRepo`) the one
+   `candidate` names, if there is one. The job and its task keep that version,
+   whatever the pointers say by then. A candidate that can't be read fails the
+   launch, which is retried: on the live version its proof would prove nothing.
+   Then it fetches the version's `launcher.tar.gz`, unless this copy of the
+   launcher has it unpacked already, and removes the versions that the pointers,
+   as this copy last read them, no longer name.
 2. Starts the patched runner in a private folder under `/tmp`, removed when the
    call ends, with an environment of `PATH`, `HOME`, `TMPDIR`, `CI_HANDOFF_DIR` and
    one .NET setting: no AWS credentials.
@@ -690,7 +695,8 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
   service, named after its id. `runner` is essential and the services are not: a
   service that stops doesn't stop the job, and the task ends with the runner.
   Everything logs to the Fargate runners' log group, a service in the stream
-  `runner/<service id>/<task id>`.
+  `runner/<service id>/<task id>`. `CI_RUNNER_VERSION` in the runner's environment,
+  which every step inherits, is the patched runner's version.
 - A stack that fails is left as it is (`OnFailure: DO_NOTHING`): only the sweeper
   deletes job stacks.
 
@@ -708,9 +714,10 @@ queued to the first step in 4 service jobs, against 24 to 30 s in 3 ordinary one
 In those service jobs a step found neither the secret nor the signed link in any
 process's environment or command line.
 
-**Permissions.** The launcher may read the runner bucket; create and read stacks
-named `${stack}-job-*`; have CloudFormation, and only it (`aws:CalledViaLast`),
-create the secret and register the task definition of that name; write that secret,
+**Permissions.** The launcher may read the runner bucket, and list it: without that
+S3 answers *access denied*, not *not found*, for a candidate that isn't there. It may create and
+read stacks named `${stack}-job-*`; have CloudFormation, and only it
+(`aws:CalledViaLast`), create the secret and register the task definition of that name; write that secret,
 but not read it; and run that task definition in the stack's cluster. It may delete
 none of them. Only the execution role reads the secrets.
 
@@ -882,8 +889,8 @@ a merge commit: a rebase would re-resolve every one of those conflicts.
 `patched-runner/` builds GitHub's runner with a patch of ours, so that a job
 can be accepted in one place and run in a task that starts later
 ([ADR-0002-002](adr/0002-002-patched-runner-accepts-service-jobs.md)). The
-launcher uses it for service jobs (see "A service job"). The runbook's "Publish or roll back the patched runner"
-has the commands.
+launcher uses it for service jobs (see "A service job"). The runbook's "Publish,
+prove or roll back the patched runner" has the commands.
 
 - **`release.env`** names the GitHub release: version, commit and the x64
   archive's SHA-256. The build checks all three.
@@ -891,9 +898,11 @@ has the commands.
   `Handoff.cs`, called from `Runner.cs` and `JobDispatcher.cs`; its tests are
   `HandoffL0.cs`, inside GitHub's own suite.
 - **`start.py`** and **`hook.js`** run in the task (below).
-- **`build.sh`** makes a version, **`publish.sh`** publishes it.
+- **`build.sh`** makes a version. **`publish.sh`** publishes it, which moves no
+  pointer, and moves the pointers.
   `.github/workflows/patched-runner.yml` tests and builds it on the pull
   requests that touch it.
+- **`prove.js`** proves a version (below).
 
 **A version** is two files, because the listener runs without the worker and
 is a quarter of the size. Everything in them is GitHub's own build, but for
@@ -904,10 +913,33 @@ our `Runner.Listener.dll` and `handoff/`:
 | `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
 | `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab` |
+| `candidate` | the same for the version under test. There is no such object when nothing is |
 
 `functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
 `tar` or `gzip`. Downloading and unpacking it takes a new copy at 1,536 MiB
 about 1.5 s (ten copies, 2026-12-24: 1.5 to 1.9 s) and 410 MB of memory.
+
+**Proving a version.** `patched-runner/prove.js <version>` starts the canary
+repo's proof job, waits for the run it started, and ends with status 0 and the
+line `proof passed`, or with status 1 and the line `proof failed`; the reason goes
+to the error output. It moves no pointer: make the version the candidate first. A job that
+hasn't finished 20 minutes after its start, its wait for a runner included, is
+cancelled and has failed. Since this repo's logs are public, it prints no link, no
+name of the canary repo, and nothing that GitHub answers but the status.
+
+The proof job is the workflow
+[`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml), which the
+canary repo holds a copy of on its `main`. It is a service job on `ci-fargate`, so
+that a Spot reclaim can't fail it, and it fails unless `CI_RUNNER_VERSION` is the
+version under test. The proof runs through the live launcher, on purpose: a patch
+that needs a newer launcher fails until that launcher is deployed.
+
+The workflow `patched-runner.yml`, started by hand, runs it from the GitHub
+environment `runner-proof`, which admits only `main`. The environment holds a
+GitHub App's id and key (`PROOF_APP_ID`, `PROOF_APP_PRIVATE_KEY`) and the canary
+repo's name (`PROOF_CANARY_REPO`). The App may only read and write Actions, in the
+canary repo alone. This repo's own token can't start a job in another repo, and the
+`ci-runner` App would need that right in every repo it serves.
 
 **Holding a job.** Run `<root>/bin/Runner.Listener run --jitconfig <config>`
 with `CI_HANDOFF_DIR` naming an empty folder, and with
