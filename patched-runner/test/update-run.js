@@ -171,7 +171,7 @@ async function run(w, { release = '', version: proved = '', cancelled, crashed, 
   const needs = Object.fromEntries(Object.entries(results).map(([name, result]) => [name, { result, outputs: outputs[name] || {} }]));
   await job('report', true, () => updateFor('report', {
     NEEDS: JSON.stringify(needs), NAMED: release, PROVED: proved,
-    GITHUB_TOKEN: 'workflow', GITHUB_REPOSITORY: 'zeroae/ci-runner', GITHUB_SERVER_URL: 'https://github.com', GITHUB_RUN_ID: '77',
+    GITHUB_TOKEN: 'workflow', GITHUB_REPOSITORY: 'zeroae/ci-runner', GITHUB_SERVER_URL: 'https://github.com', GITHUB_RUN_ID: '77', GITHUB_RUN_ATTEMPT: again ? '2' : '1',
   }).report(), true);
   return { results, outputs, version, next, say: say.join('\n'), failed: updated };
 }

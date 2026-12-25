@@ -91,6 +91,15 @@ test('a run that finds the newest version live closes the issue', async () => {
   assert.equal(w.github.comments.length, 1);
 });
 
+test('an update that goes live closes the issue, also if GitHub has a newer release since the run began', async () => {
+  const w = setup({ broken: 'source' });
+  await run(w);
+  w.broken = undefined;
+  w.github.releases = [{ tag_name: 'v2.341.0', published_at: '2026-12-24T11:59:00Z', prerelease: false, draft: false }, ...RELEASES];
+  await run(w);
+  assert.deepEqual([w.bucket.live, w.github.open()], [NEW, []]);
+});
+
 test('while all is well there is no issue', async () => {
   for (const options of [{}, { newest: '2.339.1' }]) {
     const w = setup(options);
@@ -171,15 +180,9 @@ test('when GitHub\'s releases can\'t be read, a refused version is still reporte
     const r = await run(w, { release: '2.340.0' });
     assert.equal(w.bucket.live, NEW);
     assert.deepEqual([w.github.issues, w.github.comments], [before, []]);
-    assert.doesNotMatch(r.say, /is not GitHub's newest/);
-    // The same when nobody named it: the run may be an old one, run again.
+    assert.match(r.say, /is not known: the issue stays as it is/);
+    // When nobody named it, the run itself found it to be the newest.
     Object.assign(w.bucket, bucket);
-    const unnamed = await run(w);
-    assert.equal(unnamed.results.report, 'success');
-    assert.deepEqual([w.github.issues, w.github.comments], [before, []]);
-    assert.match(unnamed.say, /is not known: the issue stays as it is/);
-    // The next one that can read them closes it.
-    down = false;
     await run(w);
     assert.deepEqual(w.github.open(), []);
   }
@@ -204,109 +207,77 @@ test('a run that stops as outdated neither opens nor closes the issue', async ()
   assert.deepEqual([w.github.issues, w.github.comments], [before, []]);
 });
 
-test('an old run that would put an older release live neither opens nor closes the issue', async () => {
-  const w = setup({ broken: 'live' });
-  const first = await run(w);
-  Object.assign(w, { broken: undefined, newest: '2.341.0' });
-  await run(w);
-  assert.deepEqual(w.github.open(), []);
-  let before = structuredClone([w.github.issues, w.github.comments]);
-  assert.equal((await run(w, { again: first })).results.report, 'success');
-  assert.deepEqual([w.github.issues, w.github.comments], before);
-
-  Object.assign(w, { broken: 'source', newest: '2.342.0' });
-  await run(w);
-  assert.equal(w.github.open().length, 1);
-  before = structuredClone([w.github.issues, w.github.comments]);
-  w.broken = undefined;
-  assert.equal((await run(w, { again: first })).results.report, 'success');
-  assert.deepEqual([w.github.issues, w.github.comments], before);
-});
-
-// GitHub's releases once `release` is out too.
-const withNewer = (release) => [{ tag_name: `v${release}`, published_at: '2026-12-24T10:00:00Z', prerelease: false, draft: false }, ...RELEASES];
-
-test('an old run that still puts its version live leaves a later run\'s issue alone', async () => {
-  const w = setup({ broken: 'live' });
-  const first = await run(w);
-  Object.assign(w, { broken: 'source', newest: '2.341.0' });
-  w.github.releases = withNewer('2.341.0');
-  await run(w);
+// Runs the first run's failed jobs again, and checks that the issue is as it was.
+async function runAgain(w, first, input) {
   const before = structuredClone([w.github.issues, w.github.comments]);
-  assert.match(w.github.open()[0].title, /2\.341\.0/);
-  w.broken = undefined;
-  const again = await run(w, { again: first });
-  assert.equal(w.bucket.live, NEW);
-  assert.equal(again.results.report, 'success');
+  const again = await run(w, { ...input, again: first });
+  assert.equal(again.results.report, 'success', again.say);
+  assert.match(again.say, /run again.*the issue stays as it is.*make runner-update/);
   assert.deepEqual([w.github.issues, w.github.comments], before);
-  assert.match(again.say, /2\.341\.0 is GitHub's newest.*the issue stays as it is/);
+  return again;
+}
 
-  // The next one, to the newest, closes it.
-  await run(w);
-  assert.deepEqual(w.github.open(), []);
-});
-
-test('an old run that only had to tidy up leaves a later run\'s issue alone', async () => {
+test('a run that is run again after a rollback doesn\'t close the issue that says its version is refused', async () => {
   const w = setup({ broken: 'clean' });
   const first = await run(w);
   assert.deepEqual([w.bucket.live, first.failed], [NEW, ['tidy']]);
-  Object.assign(w, { broken: undefined, newest: '2.341.0' });
-  w.github.releases = withNewer('2.341.0');
-  await run(w);
-  Object.assign(w, { broken: 'source', newest: '2.342.0' });
-  w.github.releases = [...withNewer('2.342.0'), ...withNewer('2.341.0').slice(0, 1)];
-  await run(w);
-  const before = structuredClone([w.github.issues, w.github.comments]);
-  assert.match(w.github.open()[0].title, /2\.342\.0/);
+  Object.assign(w.bucket, { live: LIVE, refused: [NEW] });
   w.broken = undefined;
-  const again = await run(w, { again: first });
-  assert.deepEqual([again.failed, again.results.report], [[], 'success']);
-  assert.deepEqual([w.github.issues, w.github.comments], before);
+  await run(w);
+  assert.match(w.github.open()[0].title, /2\.340\.0 is refused/);
+  assert.deepEqual((await runAgain(w, first)).failed, []);
+  assert.equal(w.github.open().length, 1);
 });
 
-test('an old run opens no issue for a version that has gone live since', async () => {
-  const w = setup({ proof: () => failed('no') });
-  const first = await run(w);
-  w.proof = () => done();
-  await run(w);
-  assert.deepEqual([w.bucket.live, w.github.open()], [NEW, []]);
-  const before = structuredClone([w.github.issues, w.github.comments]);
-  w.proof = () => failed('not the candidate');
-  const again = await run(w, { again: first });
-  assert.deepEqual([again.failed, again.results.report], [['prove'], 'success']);
-  assert.deepEqual([w.github.issues, w.github.comments], before);
-});
-
-// The patch changed on main, and `broken` says whether that change's own update fails.
-// Then the failed jobs of the run before it are run again.
-async function patchChanged(w, input, broken) {
-  const first = await run(w, input);
-  Object.assign(w, { ours: 'bbbbbbbbbbbb', broken, proof: () => done() });
-  await run(w);
-  const before = structuredClone([w.github.issues, w.github.comments]);
-  Object.assign(w, { broken: undefined, outdated: true, proof: () => failed('not the candidate') });
-  const again = await run(w, { ...input, again: first });
-  assert.equal(again.results.report, 'success', again.say);
-  assert.match(again.say, /main has newer files/);
-  assert.deepEqual([w.github.issues, w.github.comments], before);
-  return { first, again };
-}
-
-test('once our patch changed on main, an older run closes no issue, also of a named release', async () => {
+test('a run that is run again and fails once more neither opens nor rewrites an issue, also of a named release', async () => {
   for (const input of [{}, { release: '2.340.0' }]) {
-    const w = setup({ broken: 'clean' });
-    const { first, again } = await patchChanged(w, input, 'test');
-    assert.deepEqual([first.failed, again.failed, w.github.open().length], [['tidy'], [], 1]);
+    const w = setup({ proof: () => failed('no') });
+    const first = await run(w, input);
+    assert.match(w.github.open()[0].title, /2\.340\.0/);
+    // The issue is a later release's by then, and then closed.
+    Object.assign(w, { newest: '2.341.0' });
+    await run(w);
+    assert.match(w.github.open()[0].title, /2\.341\.0/);
+    assert.deepEqual((await runAgain(w, first, input)).failed, ['prove']);
+    w.proof = () => done();
+    await run(w);
+    assert.deepEqual(w.github.open(), []);
+    w.proof = () => failed('not the candidate');
+    assert.deepEqual((await runAgain(w, first, input)).failed, ['prove']);
   }
 });
 
-test('once our patch changed on main, an older run that fails neither opens nor rewrites an issue, also of a named release', async () => {
+test('a run that is run again and goes live leaves its issue open, and an update started afresh closes it', async () => {
+  const w = setup({ broken: 'live' });
+  const first = await run(w);
+  w.broken = undefined;
+  assert.deepEqual((await runAgain(w, first)).failed, []);
+  assert.deepEqual([w.bucket.live, w.github.open().length], [NEW, 1]);
+  assert.equal((await run(w)).next, 'nothing');
+  assert.deepEqual(w.github.open(), []);
+});
+
+test('once our patch changed on main, a first attempt leaves the issue alone, whether it failed or went live', async () => {
+  // Main moves after the last look before the version goes live, or while it is proved.
+  const moved = (w) => {
+    const publish = w.scripts['publish.sh'];
+    w.scripts['publish.sh'] = (command, ...args) => { if (command === 'clean') w.outdated = true; return publish(command, ...args); };
+  };
+  const fails = (w) => { w.proof = () => { w.outdated = true; return failed('no'); }; };
   for (const input of [{}, { release: '2.340.0' }]) {
-    // The first run's own issue is open, until the change goes live or fails.
-    for (const [broken, open] of [[undefined, 0], ['test', 1]]) {
-      const w = setup({ proof: () => failed('no') });
-      const { again } = await patchChanged(w, input, broken);
-      assert.deepEqual([again.failed, w.github.open().length], [['prove'], open]);
+    for (const [change, live] of [[moved, NEW], [fails, LIVE]]) {
+      for (const open of [0, 1]) {
+        const w = setup({ broken: open ? 'source' : undefined });
+        if (open) await run(w);
+        w.broken = undefined;
+        const before = structuredClone([w.github.issues, w.github.comments]);
+        change(w);
+        const r = await run(w, input);
+        assert.equal(r.results.report, 'success', r.say);
+        assert.match(r.say, /main has newer files/);
+        assert.equal(w.bucket.live, live);
+        assert.deepEqual([w.github.issues, w.github.comments], before);
+      }
     }
   }
 });
@@ -326,38 +297,18 @@ test('while it can\'t be told whether main has newer files, the update is report
   assert.deepEqual([w.bucket.live, w.github.open()], [NEW, []]);
 });
 
-// An old run that failed at `prove` or `decide`, whose failed jobs are run again once
-// a later run has put a newer release live. `then` changes the world in between.
-async function runAgain(broken, input, then = () => {}) {
-  const w = setup({ broken, proof: () => (broken ? done() : failed('no')) });
-  const first = await run(w, input);
-  assert.deepEqual(first.failed, [broken ? 'decide' : 'prove']);
-  Object.assign(w, { broken: undefined, newest: '2.341.0', proof: () => done() });
-  await run(w);
-  assert.deepEqual([w.bucket.live, w.github.open()], [`2.341.0-${OURS}`, []]);
-  const before = structuredClone([w.github.issues, w.github.comments]);
-  w.proof = () => failed('not the candidate');
-  then(w);
-  const again = await run(w, { ...input, again: first });
-  assert.equal(again.results.report, 'success', again.say);
-  return { w, again, before };
-}
-
-test('an old run that fails again, or finds its version refused, leaves the issue alone once a newer release is live', async () => {
-  const failing = await runAgain();
-  assert.deepEqual(failing.again.failed, ['prove']);
-  assert.deepEqual([failing.w.github.issues, failing.w.github.comments], failing.before);
-
-  const refused = await runAgain('list', {}, (w) => w.bucket.refused.push(NEW));
-  assert.equal(refused.again.next, 'refused');
-  assert.deepEqual([refused.w.github.issues, refused.w.github.comments], refused.before);
-});
-
-test('an old run that fails again is reported if the live version can\'t be read, or if a person named its release', async () => {
-  const unread = await runAgain(undefined, {}, (w) => { w.broken = 'list'; });
-  assert.match(unread.w.github.open()[0].body, /2\.340\.0 failed at \*\*proving\*\*/);
-  const named = await runAgain(undefined, { release: '2.340.0' });
-  assert.match(named.w.github.open()[0].body, /2\.340\.0 failed at \*\*proving\*\*/);
+// GitHub withdrew its newest release while it was live here, or a person put a newer
+// one live during the run.
+test('an update that fails or is refused while a newer release is live opens no issue, unless a person named its release', async () => {
+  const live = `2.341.0-${OURS}`;
+  const fails = setup({ live, proof: () => failed('no') });
+  assert.deepEqual((await run(fails)).failed, ['prove']);
+  assert.deepEqual(fails.github.issues, []);
+  const refused = setup({ live, refused: [NEW] });
+  assert.equal((await run(refused)).next, 'refused');
+  assert.deepEqual(refused.github.issues, []);
+  const named = await theIssue({ live, proof: () => failed('no') }, { release: '2.340.0' });
+  assert.match(named.body, /2\.340\.0 failed at \*\*proving\*\*/);
 });
 
 test('an update to a named release that fails names that release, and a mistyped one is not repeated', async () => {

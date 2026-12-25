@@ -31,7 +31,7 @@
 //   update.js deadline <version>            when GitHub says it stops getting jobs: `stops=`, a
 //                                           date, or nothing if GitHub or the App can't say
 //   update.js report                        open, change or close the issue (report.js), unless
-//                                           main has newer files of ours
+//                                           the run is run again, or main has newer files of ours
 //
 // The lines `name=value` go to the output, for the workflow, and everything else
 // to the error output. Exit status: 0 done; anything else failed.
@@ -60,6 +60,20 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
     if (status !== 0 && status !== NO) throw new Error('this run\'s files could not be compared with main\'s');
     if (status === 0) explain('main has newer files of ours, and their own run updates to them: this one stops');
     return status === 0;
+  }
+
+  // Only then may a run touch the issue. One that is run again keeps the first results
+  // of the jobs that passed, which may no longer hold, and its first attempt reported.
+  // An older commit's run says nothing of main's patch, however it ended: the change
+  // of those files started a run of its own, which reports.
+  async function speaksForThePresent() {
+    if (Number(env.GITHUB_RUN_ATTEMPT) > 1) {
+      explain('this run was run again, so its results may be old: the issue stays as it is. To bring it up to date: make runner-update');
+      return false;
+    }
+    const older = await outdated().catch((e) => { explain(`${e.message}: the update is reported all the same`); return false; });
+    if (older) explain('the issue stays as it is');
+    return !older;
   }
 
   // The published versions and their marks, as [version, when, ...marks].
@@ -151,12 +165,8 @@ function createUpdate({ run, print, explain, fetch, env, now }) {
       print(`stops=${stops}`);
     },
 
-    // An older commit's run says nothing of main's patch, however it ended: the change
-    // of those files started a run of its own, which reports.
     async report() {
-      const older = await outdated().catch((e) => { explain(`${e.message}: the update is reported all the same`); return false; });
-      if (older) { explain('the issue stays as it is'); return; }
-      await report({ fetch, env, now, explain });
+      if (await speaksForThePresent()) await report({ fetch, env, now, explain });
     },
   };
 

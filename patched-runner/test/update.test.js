@@ -101,6 +101,19 @@ test('an old run whose failed jobs are run again puts no older release live, and
   assert.match(again.say, /2\.341\.0-\w+ is live, of a newer release/);
 });
 
+test('an old run whose failed jobs are run again puts no older patch live, also of a named release', async () => {
+  for (const input of [{}, { release: '2.340.0' }]) {
+    const w = setup({ broken: 'live' });
+    const first = await run(w, input);
+    Object.assign(w, { broken: undefined, ours: 'bbbbbbbbbbbb' });
+    assert.deepEqual((await run(w)).failed, []);
+    w.outdated = true;
+    const again = await run(w, { ...input, again: first });
+    assert.deepEqual([again.failed, w.bucket.live], [[], '2.340.0-bbbbbbbbbbbb']);
+    assert.match(again.say, /main has newer files/);
+  }
+});
+
 test('an old run of a release that a person named puts it live when its failed jobs are run again', async () => {
   const { w, again } = await overtaken({ release: '2.340.0' });
   assert.deepEqual([again.failed, w.bucket.live], [[], NEW]);

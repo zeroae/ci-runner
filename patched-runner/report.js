@@ -1,6 +1,7 @@
 'use strict';
 // The one issue that says the patched runner is not updated: what it says, and
-// whether it opens, changes or closes. update.js calls it once the update is over.
+// whether it opens, changes or closes. update.js calls it once the update is over, if
+// the run may speak for the present.
 //
 // The issue is public, and GitHub hides a secret in a log but not in an issue. So
 // it is made only from the words here and from versions and dates that match a
@@ -88,11 +89,11 @@ async function report({ fetch, env, now, explain }) {
   if (end === 'outdated') { explain('main has newer files of ours, or a newer release is live: this run is outdated, and the issue stays as it is'); return; }
   const version = like(VERSION, output('find', 'version'));
   const live = like(VERSION, output('current', 'live'));
-  // "Re-run failed jobs" on an old run, after a later one: this says nothing of the
-  // newest release, and a version that is live is no failed update. Once this run put
-  // a version live, nothing asks which one is.
-  if (!env.NAMED && end !== 'live' && live && version && (live === version || isNewer(releaseOf(live), releaseOf(version)))) {
-    explain(`${live} is live, ${live === version ? 'this run\'s own version' : `of a newer release than ${version}`}: the issue stays as it is`);
+  // The live version can pass this run's: a person moved it meanwhile, GitHub withdrew its
+  // newest release, or `live` lost its machine after it moved the pointer. Then no failure
+  // or refusal here leaves service jobs behind.
+  if (!env.NAMED && live && version && (live === version || isNewer(releaseOf(live), releaseOf(version)))) {
+    explain(`${live} is live, which is no older than ${version}: the issue stays as it is`);
     return;
   }
 
@@ -102,17 +103,16 @@ async function report({ fetch, env, now, explain }) {
     .catch((e) => { explain(`${e.message}: no date can be estimated`); return []; });
   const newest = releases.map((r) => r.release).reduce((a, b) => (a && isNewer(a, b) ? a : b), undefined);
 
-  // The run's release may not be the newest: a person named it, or the run is an old
-  // one whose failed jobs are run again, after a later run opened the issue. An issue
-  // that is closed on a guess would hide that something is wrong.
-  const compared = end === 'live' || end === 'nothing' || (end === 'refused' && env.NAMED);
+  // A release that a person named may not be the newest: the run found any other to be.
+  // An issue that is closed on a guess would hide that something is wrong.
+  const compared = env.NAMED && end !== 'failed';
   const unsure = compared && !newest;
   const older = compared && newest && isNewer(newest, releaseOf(version));
   if (unsure && end !== 'refused') {
     explain(`whether ${version} is of GitHub's newest release is not known: the issue stays as it is`);
     return;
   }
-  if (older && !(end === 'live' && env.NAMED)) {
+  if (older && end !== 'live') {
     explain(`${newest} is GitHub's newest release, and this run's version is ${version}: the issue stays as it is`);
     return;
   }
