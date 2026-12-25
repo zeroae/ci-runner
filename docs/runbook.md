@@ -52,8 +52,8 @@ make outputs     # SetupUrl, WebhookUrl, AppSecretArn, LaunchTemplateId, Arm64La
 
 The first run creates the stack `ci-runner`, and later runs update it. A run
 with no changes does nothing. `make deploy` never passes parameters, so a new
-stack takes the defaults (`SpotVcpuCap` 24, `OnDemandVcpuCap` 8,
-`FargateSpotVcpuCap` 48, `FargateVcpuCap` 8, `AppName`
+stack takes the defaults (`SpotVcpuCap` 160, `OnDemandVcpuCap` 8,
+`FargateSpotVcpuCap` 112, `FargateVcpuCap` 8, `AppName`
 `zeroae-ci-runner`, `RunnerGroup` `ci-runner`, `LogRetentionDays` 30,
 `ExistingOidcProviderArn` empty), and an existing stack keeps whatever values
 it already has. In `zeroae-code` GitHub's OIDC provider already exists, so
@@ -68,7 +68,7 @@ make build
 $AWS cloudformation deploy --stack-name ci-runner \
   --template-file build/template.yaml --s3-bucket "$B" --s3-prefix ci-runner \
   --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
-  --parameter-overrides SpotVcpuCap=24 OnDemandVcpuCap=8 FargateSpotVcpuCap=48 FargateVcpuCap=8
+  --parameter-overrides SpotVcpuCap=160 OnDemandVcpuCap=8 FargateSpotVcpuCap=112 FargateVcpuCap=8
 ```
 
 `SpotVcpuCap` draws on the EC2 Spot vCPU quota (`L-34B43A08`),
@@ -81,8 +81,9 @@ A budget is **soft**: a burst can go over it. The launcher handles queue
 messages in parallel, and each one counts only the runners already running, so
 jobs that queue at the same moment all see the same headroom. Seen live on
 2026-11-13: a consumer repo queued 8 Spot jobs at once, and all 8 launched,
-putting 36 of 24 Spot vCPUs in use. The owner chose to keep it soft. Size the
-EC2 quotas for the burst, not the budget.
+putting 36 of 24 Spot vCPUs in use, and on 2026-12-25 a busy hour put 118 of 64
+in use. The owner chose to keep it soft. Size the quotas for the burst, not the
+budget.
 
 An override **sticks**: every later `make deploy` keeps it. After lowering a
 budget for a test, restore it explicitly, as above. To see the current values:
@@ -780,23 +781,55 @@ types.
   Fargate starts a job sooner, but its slower CPUs lose more than that on
   CPU-bound steps; `ci-cpu-8` didn't speed the mutants up even on EC2 (they
   are mostly serial). At 24 vCPUs, the Fargate Spot budget ran the 9-job
-  `ci-cpu-8` matrix in waves, which is why it now defaults to 48. The first
+  `ci-cpu-8` matrix in waves, which is why its default rose to 48 then (112 since
+  2026-12-25, below). The first
   Fargate run built without a cache because the task set `CARGO_BUILD_JOBS`
   (see [traps.md](traps.md)); the `ci-cpu-2` run hit EC2's cache.
 
-- **vCPU quotas** in `us-east-1`, read 2026-11-13. Each budget draws on one
+- **The Spot budgets** (2026-12-25): 160 EC2 Spot and 112 Fargate Spot vCPUs,
+  up from 64 and 72 on the live stack (the defaults were 24 and 48). They are
+  sized for 8 pull requests at once, from a consumer's measured jobs. On EC2
+  Spot, each has a 4-vCPU test and four 8-vCPU builds, then six 4-vCPU and seven
+  2-vCPU jobs. On Fargate Spot, it holds at most seven 2-vCPU jobs. A replay of
+  that load through the launcher's budget check gave, for all 8 at the same
+  moment:
+
+  | EC2 Spot budget | Most vCPUs held (quota 256) | Queued to started: 95% within, longest |
+  |---|---|---|
+  | 64 | 160 | 41 min, 48 min |
+  | 128 | 216 | 18 min, 23 min |
+  | **160** | 228 | 11 min, 19 min |
+  | 192 | 256 | 7 min, 14 min |
+  | 256, with a larger quota | 300 | 5 min, 6 min |
+
+  The wait is that of the size that waits longest, and includes about 90 s of
+  boot. 160 is the most that keeps such a burst under the quota with room for
+  the account's other work. To start every job of that load within about 5
+  minutes takes a budget of 256, and so a quota (`L-34B43A08`) of about 384. At 112,
+  every Fargate Spot job started within a minute.
+- **What the Spot budgets can cost** (prices of 2026-12-25): about $7.90 an
+  hour while both are full, against $3.70 at 64 and 72. That is 80 `m8g.large`
+  at the dearest Spot price of the stack's zones ($0.0622), and 56 arm64
+  `ci-cpu-2` tasks ($0.0291), each with its disk and public address (about
+  $0.01). With both quotas full, it would be about $11.90. A job costs the same
+  whenever it runs, so a larger budget changes the bill per hour, not the bill
+  per job.
+- **vCPU quotas** in `us-east-1`, read 2026-12-25. Each budget draws on one
   quota, shared with every other workload in the account:
 
   | Quota | Code | Value | AWS default | Budget default | Account peak, 14 days |
   |---|---|---|---|---|---|
-  | EC2 Spot (All Standard Spot Instance Requests) | `L-34B43A08` | 256 | 5 | 24 | 32 |
-  | EC2 On-Demand (Running On-Demand Standard instances) | `L-1216C47A` | 384 | 5 | 8 | 4 |
-  | Fargate Spot vCPU resource count | `L-36FBB829` | 140 | 6 | 48 | 0 |
-  | Fargate On-Demand vCPU resource count | `L-3032A538` | 140 | 6 | 8 | 0 |
+  | EC2 Spot (All Standard Spot Instance Requests) | `L-34B43A08` | 256 | 5 | 160 | 232 |
+  | EC2 On-Demand (Running On-Demand Standard instances) | `L-1216C47A` | 384 | 5 | 8 | 20 |
+  | Fargate Spot vCPU resource count | `L-36FBB829` | 140 | 6 | 112 | 78 |
+  | Fargate On-Demand vCPU resource count | `L-3032A538` | 140 | 6 | 8 | 24 |
 
-  All four cover the default budgets with room to spare, so no increase was
-  requested. The peak is the `AWS/Usage` `ResourceCount` maximum, and it
-  includes this stack's own runners. Check the quota, and the peak, before
+  All four cover the default budgets, and the two Spot ones cover a burst over
+  them, so no increase was requested. The peak is the `AWS/Usage`
+  `ResourceCount` maximum, and it includes this stack's own runners. It can read
+  far above what the runners hold while Spot capacity is short: it reached 232 on
+  2026-12-22, when the launcher counted at most 88 and only the stack's instance
+  types were on the bill. Check the quota, and the peak, before
   raising a budget:
 
   ```bash
