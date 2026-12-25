@@ -30,7 +30,7 @@ Parameters:
     Description: The org runner group every CI runner registers into (created after the stack).
   SpotVcpuCap:
     Type: Number
-    Default: 160
+    Default: 128
     Description: Most vCPUs the Spot CI runners hold at once, both architectures (soft). Draws on the EC2 Spot vCPU quota.
   OnDemandVcpuCap:
     Type: Number

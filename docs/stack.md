@@ -403,7 +403,7 @@ failures per message), for each job:
    shape tags (`ci-runner:capacity`, `ci-runner:vcpus`). An instance launched
    before those tags counts as 4 vCPUs, Spot if it has
    `InstanceLifecycle: spot` and On-Demand otherwise. If the job's vCPUs
-   would take the sum over the capacity's budget (`SpotVcpuCap`, default 160;
+   would take the sum over the capacity's budget (`SpotVcpuCap`, default 128;
    `OnDemandVcpuCap`, default 8), it sends the message to the queue again with
    a 60 s delay and consumes the original, so waiting doesn't count towards
    the dead-letter queue. Nothing is minted. A job that brings the sum exactly
@@ -474,7 +474,7 @@ may relaunch on its own, until the job leaves the queue or the 25 hours pass.
 
 `cloudformation deploy` keeps a parameter's previous value unless it's
 overridden, so after lowering a budget for a test, restore it explicitly
-(`--parameter-overrides SpotVcpuCap=160 OnDemandVcpuCap=8`).
+(`--parameter-overrides SpotVcpuCap=128 OnDemandVcpuCap=8`).
 
 The launcher's role allows `GetSecretValue`, the queue's receive, delete and
 send, `ec2:DescribeInstances` (for the budgets),
