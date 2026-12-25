@@ -10,6 +10,7 @@ functions/<name>.js         one Lambda each: one CommonJS file, no npm deps. clo
                             services.js and unpack.js are the launcher's, bundled into it
 test/<name>.test.js         node --test tests, run against functions/<name>.js
 scripts/build-template.js   template.yaml -> build/template.yaml (git-ignored)
+fargate/hook.js             the container hook of ordinary Fargate jobs, built into their task definitions
 patched-runner/             GitHub's runner with our patch, for service jobs: the patch, the
                             task's start script and hook, their tests, build and publish
 ```
@@ -515,7 +516,8 @@ Docker daemon** (ADR-0002-001). The template's Fargate resources:
   `CpuArchitecture`: `awsvpc`, 4 vCPU / 16 GB (each launch overrides both),
   50 GB of ephemeral storage, one essential container `runner` from
   `${ImageRepositoryUri}:latest` (ECR, lazy-loaded through its SOCI index),
-  entrypoint `/usr/local/bin/ci-runner-idle-exit`, `InitProcessEnabled`, and
+  a start command that writes the hook (below) and becomes
+  `/usr/local/bin/ci-runner-idle-exit`, `InitProcessEnabled`, and
   `awslogs` to `RunnerTaskLogGroup` with the stream prefix `runner`. They have
   **no task role**, so a job finds no AWS credentials: no
   `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, and the instance metadata service
@@ -588,6 +590,35 @@ its own idle exit, is unchanged; only the task definitions use the wrapper.
 `image/smoke.sh` checks it with fake runners and a 2 s timeout. For a test,
 `IDLE_SECONDS` can be set per task in a container override, as in the
 runbook's "Run a task by hand".
+
+**The hook.** `fargate/hook.js` tells a job that asks for a container what to
+change: add `ci-services` for `services:` on `x64`, and use `ci-spot` or
+`ci-ondemand` for `services:` on `arm64`, `container:` and Docker actions. It is a
+GitHub container hook: with `ACTIONS_RUNNER_CONTAINER_HOOKS` set, the runner
+calls it in place of Docker, and only for a job that asks for a container. What
+the runner sends, read in its source at 2.339.1 (`ContainerHookManager.cs` and its
+callers; 2.339.0 is the same):
+
+| Command | When | The hook |
+|---|---|---|
+| `prepare_job` | before the first step of a job with `services:` or `container:` | refuses |
+| `run_container_step` | a Docker action's own step, and its `pre` and `post` | refuses |
+| `run_script_step` | a step of a `container:` job; one with `if: always()` runs though the job was refused | refuses |
+| `cleanup_job` | at the end of a job that had a `prepare_job` | succeeds, silently |
+
+To refuse, it prints `::error::<message>`, which the runner puts on the job's page as
+it does for a step, and exits 1, which fails the step. The runner adds two errors of
+its own: the exit code, and `Executing the custom container implementation failed`.
+
+The build puts the file into the two task definitions, as the variable
+`CI_RUNNER_HOOK`, and the start command writes it to
+`/home/runner/ci-runner-hook.js`. So a branch's deploy can prove a change to it,
+and EC2, which runs the same image, doesn't get it. The text isn't in the command
+line, where a step's `pkill -f node` would match it and stop the task's first
+process. If the file can't be written, the task's log says so and the runner starts
+without the hook. A `RunTask` that overrides the command, as the launcher's and
+the runbook's do, keeps the hook. A service job's task has its own definition and
+hook (see "Resuming it in the task").
 
 **The budgets.** `FargateSpotVcpuCap` (default 48) and `FargateVcpuCap`
 (default 8) budget the two capacities, both architectures together, as the

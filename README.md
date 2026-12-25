@@ -135,9 +135,17 @@ each built and smoke-tested on its own native runner.
 - **No Docker.** There is no daemon and no socket (the `docker` CLI is still
   there, and fails). Picking `ci-fargate-spot` or `ci-fargate` is the job's
   promise never to use Docker: no `container:`, no Docker actions, no `docker
-  build`. A job that breaks it fails at that step
+  build`
   ([ADR-0002-001](docs/adr/0002-001-services-run-as-sidecars-on-fargate.md)).
-  `services:` work with the label `ci-services`: see below.
+  `services:` work with the label `ci-services`: see below. A job that breaks
+  the promise fails, and an error on its page says what to change in `runs-on`.
+  GitHub adds two lines of its own, an exit code and one about a "custom container
+  implementation" that asks you to contact the administrator: ignore them. Two
+  cases differ:
+  - **A Docker action** fails at its own step, so the steps before it run first.
+    On EC2, GitHub pulls or builds it while it sets up the job; here it doesn't.
+  - **A `docker` command in a `run:` step** keeps its own error, `failed to
+    connect to the docker API`. Use `ci-spot` or `ci-ondemand` for it.
 - **Older CPUs.** A Fargate task starts in about 30 s against EC2's 100 s,
   but its CPUs are older: a 4-minute Rust build ran about 45% longer. So
   Fargate wins for short jobs, and is even at about 4 minutes; for builds

@@ -133,7 +133,8 @@ async function network(aws, azs) {
   return { subnets, sg };
 }
 
-// The runner's task definition as template.yaml makes it.
+// The runner's task definition as template.yaml makes it, but for the hook that
+// its start command writes (test/fargate-start.test.js runs that).
 async function taskDefinition(aws, family, cpuArchitecture) {
   const r = await aws.ecs('RegisterTaskDefinition', {
     family, networkMode: 'awsvpc', requiresCompatibilities: ['FARGATE'], cpu: '4096', memory: '16384',

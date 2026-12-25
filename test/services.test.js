@@ -260,6 +260,9 @@ test('no container of the task has an AWS role, and only the runner gets the sec
   // An init process, or a shell that stayed, would keep it in /proc.
   assert.ok(!('LinuxParameters' in container(d, 'runner')));
   assert.match(container(d, 'runner').EntryPoint.at(-1), /\nexec handoff\/start\.py$/);
+  // Its hook is the patched runner's, set by start.py, not an ordinary task's.
+  assert.deepEqual(container(d, 'runner').Environment.map((e) => e.Name), ['SERVICE_LAYOUT']);
+  assert.doesNotMatch(JSON.stringify(d), /CONTAINER_HOOKS|CI_RUNNER_HOOK/);
   for (const id of ['cache', 'web']) {
     assert.deepEqual(Object.keys(container(d, id)).sort(), ['Environment', 'Essential', 'Image', 'LogConfiguration', 'Name', 'Secrets'], id);
     assert.deepEqual(container(d, id).Secrets, []);
