@@ -15,7 +15,7 @@ const portsOf = (mappings) => Object.fromEntries(mappings.map((m) => m.split(':'
 
 // The worker splits a command at every space, and drops the empty words
 // (HookInput.cs), so that is all of it that can be compared.
-const wordsOf = (args) => args.map((arg) => arg.trim()).filter(Boolean);
+const comparable = (args) => args.map((arg) => arg.trim()).filter(Boolean);
 
 function check(expected, { image, portMappings, environmentVariables, createOptions, entryPoint, entryPointArgs, userMountVolumes }) {
   const compare = (what, worker, task) => {
@@ -31,7 +31,7 @@ function check(expected, { image, portMappings, environmentVariables, createOpti
   for (const [setting, worker, task] of [
     ['options', createOptions || '', expected.options || ''],
     ['entrypoint', entryPoint || '', expected.entrypoint || ''],
-    ['command', wordsOf(entryPointArgs ?? []), wordsOf((expected.command || '').split(' '))],
+    ['command', comparable(entryPointArgs ?? []), comparable((expected.command || '').split(' '))],
     ['volumes', (userMountVolumes ?? []).map((v) => v.userProvidedValue), expected.volumes ?? []],
   ]) {
     if (JSON.stringify(worker) !== JSON.stringify(task)) throw new Error(`The service ${expected.id} doesn't have the same ${setting}: as in the task.`);
