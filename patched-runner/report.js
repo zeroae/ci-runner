@@ -92,14 +92,22 @@ async function report({ fetch, env, now, explain }) {
   const version = like(VERSION, output('find', 'version'));
 
   // The newest hundred go back years. The issue is made without them if need be.
-  const wanted = end === 'failed' || end === 'refused' || (end === 'nothing' && env.NAMED);
+  const wanted = end === 'failed' || end === 'refused' || env.NAMED;
   const releases = !wanted ? [] : await ask('reading the runner\'s releases', 'GET', '/repos/actions/runner/releases?per_page=100')
     .then((all) => all.filter((r) => !r.prerelease && !r.draft).map((r) => ({ release: r.tag_name.replace(/^v/, ''), at: Date.parse(r.published_at) })).filter((r) => RELEASE.test(r.release) && r.at))
     .catch((e) => { explain(`${e.message}: no date can be estimated`); return []; });
   const newest = releases.map((r) => r.release).reduce((a, b) => (a && isNewer(a, b) ? a : b), undefined);
 
-  // A release that a person named says nothing of the newest one, unless it is that.
-  if ((end === 'nothing' || end === 'refused') && env.NAMED && releaseOf(version) !== newest) {
+  // Unless a person named the release, it is the newest, which the update looked up.
+  // An issue that is closed on a guess would hide that something is wrong.
+  const named = env.NAMED && end !== 'failed';
+  const unsure = named && !newest;
+  const older = named && newest && isNewer(newest, releaseOf(version));
+  if (unsure && end !== 'refused') {
+    explain('whether the release that was named is GitHub\'s newest is not known: the issue stays as it is');
+    return;
+  }
+  if (older && end !== 'live') {
     explain('the release that was named is not GitHub\'s newest: the issue stays as it is');
     return;
   }
@@ -107,7 +115,8 @@ async function report({ fetch, env, now, explain }) {
   const mine = (await ask('looking for the issue', 'GET', `${repo}/issues?state=open&creator=${encodeURIComponent(AUTHOR)}&per_page=100`))
     .filter((i) => !i.pull_request && i.user && i.user.login === AUTHOR && (i.body || '').includes(MARK));
 
-  if (end === 'live' || end === 'nothing') {
+  if (older && !mine.length) { explain('an older release that was named is live, and no issue is open'); return; }
+  if (!older && (end === 'live' || end === 'nothing')) {
     const words = end === 'live' ? `The patched runner is updated: \`${version}\` went live in [this run](${runUrl}).` : `GitHub's newest release is live, as \`${version}\`: [this run](${runUrl}) found nothing to update.`;
     for (const { number } of mine) {
       await ask('closing the issue', 'PATCH', `${repo}/issues/${number}`, { state: 'closed', state_reason: 'completed' });
@@ -120,16 +129,21 @@ async function report({ fetch, env, now, explain }) {
 
   const release = releaseOf(version) || (env.NAMED ? like(RELEASE, env.NAMED) : newest);
   const what = {
-    refused: () => `GitHub's newest runner is ${release}, and \`${version}\`, which our patch makes of it, is **refused**: the owner rolled back from it. So the update skips it, and the live version grows old.`,
+    live: () => `\`${version}\` went live, of a release that someone named. GitHub's newest is ${newest}, so the patched runner is still not up to date.`,
+    refused: () => `${unsure ? `\`${version}\`, which our patch makes of GitHub's ${release},` : `GitHub's newest runner is ${release}, and \`${version}\`, which our patch makes of it,`} is **refused**: the owner rolled back from it. So the update skips it, and the live version grows old.`,
     failed: () => `The update of the patched runner to GitHub's ${release || 'release, whose number could not be read,'} ${where}.`,
   }[end]();
   const tidied = (needs.tidy || {}).result;
   const issue = {
-    title: end === 'refused' ? `The patched runner is not updated: ${release} is refused` : `The patched runner is not updated: ${release ? `the update to ${release}` : 'its update'} failed`,
+    title: `The patched runner is not updated: ${{
+      live: `${release} is live, and GitHub's newest is ${newest}`,
+      refused: `${release} is refused`,
+      failed: `${release ? `the update to ${release}` : 'its update'} failed`,
+    }[end]}`,
     body: [
       MARK,
       `${what} [This run](${runUrl}) has the log.`,
-      ...(tidied === 'failure' || tidied === 'cancelled' ? ['The candidate was not cleared either, so the canary repo\'s service jobs may still use it: `make runner-candidate-clear`.'] : []),
+      ...(end !== 'live' && (tidied === 'failure' || tidied === 'cancelled') ? ['The candidate was not cleared either, so the canary repo\'s service jobs may still use it: `make runner-candidate-clear`.'] : []),
       deadline(like(VERSION, output('current', 'live')), like(/^\d{4}-\d{2}-\d{2}$/, output('deadline', 'stops')), releases, now()),
       `**What to do:** "When the update opens an issue" in [the runbook](${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/blob/main/docs/runbook.md#when-the-update-opens-an-issue) has the steps.`,
       'Each update that fails writes this text anew, so put notes in a comment. The issue closes by itself once the patched runner is up to date.',

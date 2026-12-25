@@ -124,6 +124,79 @@ test('an update to a named release that isn\'t the newest, and finds it live or 
   assert.deepEqual(w.github.open(), []);
 });
 
+test('an older release that was named and goes live keeps an open issue open, with the new version and its date', async () => {
+  const older = `2.338.2-${LIVE.split('-')[1]}`;
+  const w = setup({ broken: 'source', live: `2.338.0-${LIVE.split('-')[1]}` });
+  await run(w);
+  assert.match(w.github.open()[0].body, /\*\*2026-12-28\*\*/);
+  w.broken = undefined;
+  assert.deepEqual((await run(w, { release: '2.338.2' })).failed, []);
+  assert.equal(w.bucket.live, older);
+  assert.deepEqual([w.github.issues.length, w.github.comments], [1, []]);
+  const [{ title, body }] = w.github.open();
+  assert.match(title, /2\.338\.2 is live.*2\.340\.0/);
+  assert.match(body, new RegExp(`\`${older}\` went live(.|\n)*live version is \`${older}\`(.|\n)*63 days from 2\\.339\\.0`));
+  assert.doesNotMatch(body, /failed at/);
+
+  // The next one, to the newest, closes it.
+  await run(w);
+  assert.deepEqual(w.github.open(), []);
+});
+
+test('an older release that was named opens no issue, and the newest one, named, closes it', async () => {
+  const w = setup();
+  await run(w, { release: '2.338.2' });
+  assert.deepEqual(w.github.issues, []);
+  w.broken = 'source';
+  await run(w);
+  w.broken = undefined;
+  await run(w, { release: '2.340.0' });
+  assert.deepEqual([w.github.issues.length, w.github.open()], [1, []]);
+});
+
+test('when GitHub\'s releases can\'t be read, a refused version is still reported, and nothing is closed on a guess', async () => {
+  const unread = (call) => (/runner\/releases/.test(call) ? [502, {}] : undefined);
+  const refused = await theIssue({ published: [LIVE, NEW], refused: [NEW], answer: unread }, { release: '2.340.0' });
+  assert.match(refused.title, /2\.340\.0 is refused/);
+  assert.doesNotMatch(refused.body, /newest runner is/);
+
+  for (const bucket of [{ live: LIVE }, { live: NEW }]) {
+    let down = false;
+    const w = setup({ broken: 'source', answer: (call) => (down ? unread(call) : undefined) });
+    await run(w);
+    const before = structuredClone(w.github.issues);
+    down = true;
+    w.broken = undefined;
+    Object.assign(w.bucket, bucket, { published: [LIVE, NEW] });
+    const r = await run(w, { release: '2.340.0' });
+    assert.equal(w.bucket.live, NEW);
+    assert.deepEqual([w.github.issues, w.github.comments], [before, []]);
+    assert.doesNotMatch(r.say, /is not GitHub's newest/);
+    // Not named, it is the newest that the update itself found.
+    await run(w);
+    assert.deepEqual(w.github.open(), []);
+  }
+});
+
+test('a run that stops as outdated neither opens nor closes the issue', async () => {
+  const outdated = async (w) => {
+    w.outdated = true;
+    await run(w);
+    w.outdated = false;
+    w.proof = () => { w.outdated = true; return { status: 0, stdout: '' }; };
+    assert.equal((await run(w)).results.report, 'success');
+  };
+  const none = setup();
+  await outdated(none);
+  assert.deepEqual(none.github.issues, []);
+  const w = setup({ broken: 'source' });
+  await run(w);
+  const before = structuredClone(w.github.issues);
+  w.broken = undefined;
+  await outdated(w);
+  assert.deepEqual([w.github.issues, w.github.comments], [before, []]);
+});
+
 test('an update to a named release that fails names that release, and a mistyped one is not repeated', async () => {
   assert.match((await theIssue({ broken: 'source' }, { release: '2.338.2' })).title, /2\.338\.2/);
   const { title, body } = await theIssue({ broken: 'release' }, { release: 'canary <b>' });
@@ -210,10 +283,10 @@ test('a candidate that is left after a failed update is in the issue', async () 
   assert.match(body, /make runner-candidate-clear/);
 });
 
-test('if the update goes live but its record fails, the issue gives the version that is live now', async () => {
+test('if going live fails after the pointer moved, the issue gives the version that is live now', async () => {
   const w = setup();
   const publish = w.scripts['publish.sh'];
-  w.scripts['publish.sh'] = (command, ...args) => { const r = publish(command, ...args); return command === 'live' ? failed('the record misses it') : r; };
+  w.scripts['publish.sh'] = (command, ...args) => { const r = publish(command, ...args); return command === 'live' ? failed('no answer') : r; };
   await run(w);
   assert.match(w.github.open()[0].body, new RegExp(`failed at \\*\\*going live\\*\\*(.|\n)*live version is \`${NEW}\``));
 });
