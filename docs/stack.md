@@ -695,8 +695,10 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
   all. The launcher writes a value nowhere else but in the patched runner's
   private folder; what a service itself prints goes to its log stream, unmasked.
   The whole secret holds at most 65,536 bytes; a job over that is failed with a
-  message that says how much of it is `env:`. So is one whose template, which has
-  each variable's name three times, is over the 51,200 bytes a call may carry.
+  message that says how much of it is `env:`. So is one whose template is over the
+  51,200 bytes a call may carry, or whose task definition is over ECS's 65,536. The
+  second comes first with many variables: measured on 2026-12-25, ECS counts 262
+  bytes for one with a name of 20 characters, so a task has room for about 240.
 - `TaskDefinition` has the runner's container, `runner`, and one container per
   service, named after its id. `runner` is essential and the services are not: a
   service that stops doesn't stop the job, and the task ends with the runner.

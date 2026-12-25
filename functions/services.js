@@ -148,10 +148,13 @@ function secretOf(bootstrap, services) {
   if (size > SECRET_LIMIT) {
     const job = Buffer.byteLength(JSON.stringify({ [RUNNER_ENTRY]: bootstrap }));
     throw new Error(`This job's secret is too large to hand over: ${size} bytes of at most 65,536.${size > job ? ` Its services' env: takes ${size - job}, names and JSON escapes included.` : ''}`
-      + ` The job itself takes ${job}, compressed: its steps, env:, inputs and matrix. Shorten what you can, or use ci-spot or ci-ondemand instead.`);
+      + ` The job itself takes ${job}, compressed: its steps, secrets, env:, inputs and matrix. Shorten what you can, or use ci-spot or ci-ondemand instead.`);
   }
   return secret;
 }
+
+// For a job whose services declare more than one task can hold.
+const tooLarge = (what) => new Error(`This job's services are too large for one Fargate task: ${what}. Declare less for them, such as fewer variables under env: or shorter names. Or use ci-spot or ci-ondemand instead.`);
 
 // The job stack: the job's task definition, and the secret, which is empty
 // here. Whoever can read a stack can read its template, so nothing secret goes
@@ -291,7 +294,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   async function createJobStack(name, template, tags, remaining) {
     const body = JSON.stringify(template);
     if (Buffer.byteLength(body) > TEMPLATE_LIMIT) {
-      throw new Error(`This job's services are too large for one CloudFormation template: ${Buffer.byteLength(body)} bytes of at most 51,200. Set fewer variables under env:, or give them shorter names. ${ELSEWHERE}`);
+      throw tooLarge(`${Buffer.byteLength(body)} bytes of at most 51,200 in its CloudFormation template`);
     }
     await cloudformation.createStack({
       // With the token, a call sent twice makes one stack and no error.
@@ -305,7 +308,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         // The first resource that failed; the others were cancelled for it.
         const failed = (await cloudformation.describeStackEvents({ StackName: name })).StackEvents
           .filter((e) => e.ResourceStatus === 'CREATE_FAILED' && e.LogicalResourceId !== name).pop();
-        throw new Error(`the job stack ${name} failed: ${(failed && failed.ResourceStatusReason) || stack.StackStatusReason || stack.StackStatus}`);
+        const reason = (failed && failed.ResourceStatusReason) || stack.StackStatusReason || stack.StackStatus;
+        // Only ECS knows how it counts a task definition, so its word is taken.
+        const [, size] = /Actual length: '(\d+)'\. Max allowed length is '65536'/.exec(reason) || [];
+        throw size ? tooLarge(`${size} bytes of at most 65,536 in its task definition`) : new Error(`the job stack ${name} failed: ${reason}`);
       }
       if (remaining() < LAUNCH_MARGIN_MS) throw new Error(`the job stack ${name} took too long`);
       await sleep(STACK_MS);

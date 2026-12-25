@@ -46,7 +46,7 @@ const MSG = {
 // reaches a runner still waiting for it with the launcher's read number
 // `arrives.on` of it from GitHub, if it does, which shows it from read number
 // `arrives.shown`; reads fail while `unreadable` has their number.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, unreadable = [], outOfTime, lost } = {}) {
+function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, jitFails, timed, arrives, unreadable = [], outOfTime, lost } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -129,7 +129,7 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       describeStackEvents: async (i) => ({ StackEvents: [
         { LogicalResourceId: i.StackName, ResourceStatus: 'CREATE_FAILED', ResourceStatusReason: 'The following resource(s) failed to create' },
         { LogicalResourceId: 'Secret', ResourceStatus: 'CREATE_FAILED', ResourceStatusReason: 'Resource creation cancelled' },
-        { LogicalResourceId: 'TaskDefinition', ResourceStatus: 'CREATE_FAILED', ResourceStatusReason: 'too many containers' },
+        { LogicalResourceId: 'TaskDefinition', ResourceStatus: 'CREATE_FAILED', ResourceStatusReason: stackError },
         { LogicalResourceId: 'TaskDefinition', ResourceStatus: 'CREATE_IN_PROGRESS' },
       ] }),
     },
@@ -392,7 +392,7 @@ test('images from any registry, with or without a tag, and both forms of a port 
 
 // A job that can't run with its services: what it is failed with on GitHub.
 const cant = (why) => `This job can't run with its services on a Fargate capacity: ${why}. Use ci-spot or ci-ondemand instead.`;
-const tooLarge = (env) => new RegExp(`^This job's secret is too large to hand over: \\d{5,} bytes of at most 65,536\\.${env} The job itself takes \\d+, compressed: its steps, env:, inputs and matrix\\. Shorten what you can, or use ci-spot or ci-ondemand instead\\.$`);
+const tooLarge = (env) => new RegExp(`^This job's secret is too large to hand over: \\d{5,} bytes of at most 65,536\\.${env} The job itself takes \\d+, compressed: its steps, secrets, env:, inputs and matrix\\. Shorten what you can, or use ci-spot or ci-ondemand instead\\.$`);
 const TOO_LARGE = tooLarge(' Its services\' env: takes 6\\d{4}, names and JSON escapes included\\.');
 const REFUSED = [
   // An older patched runner reports each by its name only, `env` too.
@@ -422,7 +422,7 @@ const REFUSED = [
   ['a job too large for the secret', { job: crypto.randomBytes(60000).toString('base64') }, tooLarge('')],
   ['env: values too large for the secret', { report: { services: [{ ...redis, env: { A: 'x'.repeat(40000), B: 'x'.repeat(26000) } }] } }, TOO_LARGE],
   ['more variables than a template holds', { report: { services: [{ ...redis, env: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`MY_SERVICE_SETTING_${i}`, 's3cret'])) }] } },
-    /^This job's services are too large for one CloudFormation template: \d{5} bytes of at most 51,200\. Set fewer variables under env:, or give them shorter names\. Use ci-spot or ci-ondemand instead\.$/],
+    /^This job's services are too large for one Fargate task: \d{5} bytes of at most 51,200 in its CloudFormation template\. Declare less for them, such as fewer variables under env: or shorter names\. Or use ci-spot or ci-ondemand instead\.$/],
   // 3 bytes each.
   ['env: values too large in bytes, though not in characters', { report: { services: [{ ...redis, env: { A: '日'.repeat(22000) } }] } }, TOO_LARGE],
 ];
@@ -442,6 +442,9 @@ test('a job stack that can\'t be made, or a task that ECS refuses, fails the acc
   for (const [given, why] of [
     [{ stack: [new Error('Rate exceeded')] }, /Rate exceeded/],
     [{ stack: ['CREATE_IN_PROGRESS', 'CREATE_FAILED'] }, /too many containers/],
+    // What ECS counts isn't documented: about 260 bytes for each variable.
+    [{ stack: ['CREATE_FAILED'], stackError: 'Resource handler returned message: "Invalid request provided: Create TaskDefinition: Actual length: \'66179\'. Max allowed length is \'65536\' bytes. (Service: AmazonECS; Status Code: 400)"' },
+      /^This job's services are too large for one Fargate task: 66179 bytes of at most 65,536 in its task definition\. Declare less for them, such as fewer variables/],
     [{ run: { tasks: [], failures: [{ reason: 'Capacity is unavailable', detail: 'x64' }, { reason: 'Capacity is unavailable', detail: 'x64' }] } }, /^no task launched: Capacity is unavailable: x64$/],
   ]) {
     const t = setup({ plan: { report: { services: [redis] } }, ...given });

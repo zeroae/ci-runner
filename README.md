@@ -190,8 +190,9 @@ jobs:
     leaves the variable unset.
   - A variable's name can hold only letters, digits, `_`, `.` and `-`.
   - All the values of a job, with the job itself compressed, must fit in 65,536
-    bytes, and there is room for about 300 variables. A job over either limit
-    fails before its first step.
+    bytes, and its services can set about 200 variables between them, fewer with
+    names much longer than 20 characters. A job over either limit fails before its
+    first step.
   - What a service prints goes to the stack's own log group, not to the job's log,
     and nothing masks secrets there. Don't use an image that prints its password.
 - **The size label is shared**: the job and its services run on its vCPUs and
