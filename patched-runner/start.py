@@ -2,9 +2,9 @@
 """Resume a service job in its own task: the task's start script.
 
 It sits in handoff/ of an unpacked version, beside the runner's bin/. The job
-comes in WORKER_BOOTSTRAP, the job's secret: base64 of gzip of a JSON object
-with `job` (the assignment, as text) and the runner's three configuration
-files, each base64. Other keys are ignored.
+comes in WORKER_BOOTSTRAP, the runner's entry of the job's secret: base64 of
+gzip of a JSON object with `job` (the assignment, as text) and the runner's
+three configuration files, each base64. Other keys are ignored.
 """
 import base64
 import gzip
@@ -30,5 +30,8 @@ os.umask(mask)
 # Python itself sets this where no locale is set; an ordinary job has none.
 os.environ.pop('LC_CTYPE', None)
 os.environ['CI_RESUME_JOB'] = '1'
+# The worker refuses command: and entrypoint: of a service unless GitHub has switched
+# them on for the job, or this is set. The launcher took them either way.
+os.environ['ACTIONS_SERVICE_CONTAINER_COMMAND'] = 'true'
 os.environ['ACTIONS_RUNNER_CONTAINER_HOOKS'] = str(here / 'hook.js')
 os.execv('bin/Runner.Listener', ['bin/Runner.Listener', 'run'])

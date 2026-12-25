@@ -409,8 +409,10 @@ Resources:
                 Condition:
                   ArnEquals:
                     ecs:cluster: !GetAtt RunnerCluster.Arn
+              # And it stops the task of a service job that ended before its first
+              # step. The cluster's tasks: every one of them is the stack's.
               - Effect: Allow
-                Action: ecs:DescribeTasks
+                Action: [ecs:DescribeTasks, ecs:StopTask]
                 Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"
 
   LauncherFunction:

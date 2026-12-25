@@ -393,6 +393,7 @@ of:
 | `"handoff": "taken over"`, `"task"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows |
 | `"handoff": "cancelled"` | a service job was cancelled before its task took it over; with a `task` if one was started |
 | `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub. With `"unreported": true`, the message may be missing there. The queue's message is consumed: re-run the job |
+| `"unstopped": "..."` beside a `handoff` | the launcher could not stop the job's task, for that reason. Stop it yourself (`$AWS ecs stop-task --cluster ci-runner --task <arn>`), or the sweeper does 2 hours after its start |
 | `"handoff": "not seen"`, `"why"` | the launcher ran out of time before the job's first step. Its task may still have run it: look at the job on GitHub |
 | `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group, or gave its runner another job (a swap). It is tried again at the next check, 5 minutes on |
 | `"error": "..."` | the attempt failed; the message comes back in 120 s, and after 5 failures it goes to the dead-letter queue. `no instance launched: <code>: <message>` carries EC2 Fleet's errors |

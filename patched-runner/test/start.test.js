@@ -58,3 +58,7 @@ test('without a whole secret the runner does not start', () => {
     assert.ok(Object.values(r.left).every((f) => !f), 'no file is left behind');
   }
 });
+
+test('GitHub\'s worker takes command: and entrypoint:, whether or not GitHub has switched them on', () => {
+  assert.equal(start(secret(whole)).runner.env.ACTIONS_SERVICE_CONTAINER_COMMAND, 'true');
+});

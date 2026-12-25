@@ -624,12 +624,12 @@ runner's registration:
 ```js
 createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   -> launchServiceJob({ repo, name, runnerId, jitConfig, arch, request, readJob, remaining })
-  -> { handoff, why, unreported, task, version } | { failure, unassigned }
+  -> { handoff, why, unreported, unstopped, task, version } | { failure, unassigned }
 ```
 
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
-  ordinary `RunTask` without a task definition and a command; `readJob` reads
-  the job from GitHub; `remaining` gives the milliseconds the launcher has left.
+  ordinary `RunTask` without a task definition and a command; `readJob(ms)` reads
+  the job from GitHub within that time; `remaining` gives the milliseconds the launcher has left.
 - `handoff` is the answer for a job GitHub gave to this runner, whatever became of
   it: `taken over`, `cancelled`, `failed` or `not seen` (below), with `why` for the
   last two. `task` is the task's ARN, if one was started, and `version` the
@@ -667,20 +667,100 @@ What it does, in order:
    with, which names the service and the setting, never a value. A setting it
    doesn't know is refused too. It also keeps CloudFormation's `{{resolve:...}}` out of the template,
    which would be resolved with the launcher's rights, so nothing a job declares
-   may reach the template without passing it.
+   may reach the template without passing it: ids, images, ports, the names of
+   the variables under `env:`, `options:`, `command:`, `entrypoint:` and `volumes:`.
+   GitHub takes `${{ github.token }}` in all of these, and the template would show it,
+   so a job with that token in one of them is refused. The launcher finds the token in
+   the assignment (`job`, below). No other secret can get there: GitHub takes the
+   `secrets` context only under `env:` and `credentials:`, and drops a job's output
+   that holds a secret.
 4. Creates the **job stack** and waits for it, about 10 s.
-5. Writes the job's secret: the assignment, the runner's configuration, and a link
-   to `task.tar.gz`, signed for 15 minutes.
+5. Writes the job's secret (below). The runner's entry holds the assignment, the
+   runner's configuration, and a link to `task.tar.gz`, signed for 15 minutes.
 6. Checks that GitHub still has the job in progress on this runner, then calls
    `RunTask`. A job cancelled by then gets no task.
-7. Tells the patched runner to release its session, and looks at the task and the
-   job every 3 s until a step has started on this runner. Until then the patched
-   runner keeps renewing the job. A task that ends first (a wrong image name, no
-   capacity) fails the job with ECS's reason. One told to stop but still running,
-   as in a Spot reclaim's 2-minute warning, has not ended.
+7. Looks at the task and the job every 3 s until a step has started on this
+   runner. Until then the patched runner keeps renewing the job. It is told to
+   release its session at once, or, if a service has a health check, when they are
+   all healthy (below). A task that ends first (a wrong image name, no
+   capacity) fails the job with ECS's reason, but for a service that can't be started:
+   there ECS quotes the settings, so the message names those it sets and keeps only the
+   system's error, such as `permission denied`. In any other reason or error that ECS or
+   CloudFormation gives, `withoutValues()` puts the setting's name, as
+   `[command of cache]`, in place of a declared `command`, `entrypoint`, `options` or
+   `volumes` value that it quotes. A `CannotPullContainerError` stays whole, on
+   purpose: it quotes the image alone, which may hold the same word. A value that may
+   be a word of AWS's own, such as `a` or `start`, is only replaced in quotes, in
+   brackets or after a colon. A task told to stop but still running, as in a Spot
+   reclaim's 2-minute warning, has not ended.
+8. Stops the task (`StopTask`) of a job that failed or was cancelled before its
+   first step: its services, or its wait for them, would go on. If it can't, the
+   job's log line says why in `unstopped`, and the sweeper stops the task 2 hours
+   after its start.
+
+**Health checks.** `healthOf()` reads a service's `options:`, and `refusal()` passes on
+what it can't do. `wordsOf()` splits the string as EC2 does, where GitHub's runner
+hands it to .NET in one string of arguments: checked on 2026-12-25 against .NET
+8.0.428 on Linux, with the same words for 4,017 strings, most of them random. A
+service with a `--health-cmd` gets an ECS `HealthCheck`, with Docker's defaults
+written out because ECS's differ, and the runner's container `DependsOn` it being
+`HEALTHY`. Until then the runner doesn't start, so nothing in the task can report a
+service that never gets there. The launcher does, from what `DescribeTasks` shows:
+
+- A service that is `UNHEALTHY` before the job's first step fails the job. ECS does
+  nothing about one, and starts the runner if it recovers.
+- A service that stops while the runner waits makes ECS end the task, with only
+  `Task failed to start`. By then every container is shown as stopped, and nothing
+  says which was first. A service that ECS stops may end with any exit code, so an
+  error points to none. Only one that was healthy and ended by a signal (137 or 143)
+  is ruled out; the message names the service that is left, or says "one of the
+  services" if several are.
+- One that isn't healthy 60 s before the launcher's time runs out fails the job too.
+  In those 60 s each read of GitHub, and each call to ECS, is cut off after 5 s, so the
+  job is failed and its task is stopped in time even if they all hang.
+  ECS sets no limit here, because `startTimeout` is left unset: the most AWS documents
+  for it, 120 s, would cut a start period of 300 s short. So a service has what is
+  left of the launcher's 450 s: about 5 minutes from its start, and up to 3 minutes
+  less if GitHub is slow to give the job to its runner.
+
+While the services become healthy the patched runner keeps its session open, because
+GitHub sends a cancellation only to an open session, and the task's runner opens its
+own only after that. ECS shows a service's health up to 10 s late (seen on
+2026-12-25), so a runner's container that is `RUNNING` also counts as all healthy. If
+the task's runner still finds the session taken, it tries again 30 s later.
+
+**Command and entry point.** `wordsOf()` splits `command:` too. `entrypoint:` stays one
+word, because GitHub's runner passes it as `--entrypoint "<value>"`. ECS then
+drops the image's default command, as Docker does (seen on 2026-12-25).
+
+**Volumes.** `volumeOf()` reads each. A named volume is a volume of the task with no
+host path: new for each task and gone with it. The runner's container has them all
+at `/mnt/services/<name>`, writable. Seen on Fargate on 2026-12-25, before any container
+starts, whichever container mounts the volume first:
+
+| The service's image | The volume's top directory | Files in it |
+|---|---|---|
+| declares the path with `VOLUME` | owner and mode of the image's directory: Redis `999:1000` 755, Postgres `70:70` 1777, Solr `8983:0` 770 | the image's |
+| doesn't, even if it has files there | `0:0` 755 | none |
+
+So a service of another user, or a step, often couldn't write there. A job with volumes
+has one more container for that, `0-volumes`: it runs `chmod a+rwx` on the volumes' top
+directories, but for one that an image keeps closed to other users (such as Solr's 770:
+some programs insist on it), and ends, before the services that mount them start (`DependsOn`
+`SUCCESS`). It has the runner's image, which the task pulls anyway, runs as root in
+its container, as many services do, and gets no secret and no `env:` value. A service's
+id can't start with a digit, so none can have its name. It isn't in `SERVICE_LAYOUT`, and
+no health is expected of it. A service may close its volume again, as Postgres does,
+which insists on mode 700. ECS takes 10 containers in a task, so `refusal()` lets a job
+have 9 services, or 8 if one has volumes.
+
+If it fails, the launcher fails the job as soon as `DescribeTasks` shows it: ECS never
+starts the services that wait for it, but was seen on 2026-12-25 to keep the task
+for a minute, until another service that ran on had ended. If GitHub can't be read then,
+the job is failed when the launcher's time to watch ends, not left as `not seen`.
 
 **A cancelled job** is reported to GitHub by whichever runner has the session: the
-patched runner until step 7, the task's own after. If the patched runner reported
+patched runner until it releases the session in step 7, the task's own after. If the patched runner reported
 it just as the task started, the task's runner finds the job gone and exits.
 
 **The job stack** is `${stack}-job-<stamp>-<job id>`: the runner's name with
@@ -691,13 +771,27 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
 `ci-runner:runner`, which no other launch has.
 
 - `Secret` is created empty and written after, so nothing secret is in the
-  template, which anyone who can read the stack can read.
+  template, which anyone who can read the stack can read. It is a JSON object with
+  one entry for the runner, `runner`, and one for each value under a service's
+  `env:`, `<service id>.<variable>`. Each container's `Secrets` name its own
+  entries only (`<secret's ARN>:<entry>::`), so ECS gives a service neither
+  another's values nor the runner's entry. That entry holds the assignment, so
+  the job's secrets and its `env:` definitions too: whoever may read it reads them
+  all. The launcher writes a value nowhere else but in the patched runner's
+  private folder; what a service itself prints goes to its log stream, unmasked.
+  The whole secret holds at most 65,536 bytes; a job over that is failed with a
+  message that says how much of it is `env:`. So is one whose template is over the
+  51,200 bytes a call may carry, or whose task definition is over ECS's 65,536. The
+  second comes first with many variables: measured on 2026-12-25, ECS counts 262
+  bytes for one with a name of 20 characters, so a task has room for about 240.
 - `TaskDefinition` has the runner's container, `runner`, and one container per
-  service, named after its id. `runner` is essential and the services are not: a
+  service, named after its id, with `0-volumes` before them if one has volumes (above).
+  `runner` is essential and the services are not: a
   service that stops doesn't stop the job, and the task ends with the runner.
   Everything logs to the Fargate runners' log group, a service in the stream
-  `runner/<service id>/<task id>`. `CI_RUNNER_VERSION` in the runner's environment,
-  which every step inherits, is the patched runner's version.
+  `runner/<service id>/<task id>`. Only `runner` has `CI_RUNNER_VERSION`, the patched
+  runner's version, which every step inherits. A service gets `GITHUB_ACTIONS=true`, and
+  `CI=true` unless its `env:` sets `CI`, as GitHub's runner does on EC2.
 - A stack that fails is left as it is (`OnFailure: DO_NOTHING`): only the sweeper
   deletes job stacks.
 
@@ -716,14 +810,15 @@ In those service jobs a step found neither the secret nor the signed link in any
 process's environment or command line.
 
 **Permissions.** The launcher may read the runner bucket, and list it: without that
-S3 answers *access denied*, not *not found*, for a candidate that isn't there. It may create and
-read stacks named `${stack}-job-*`; have CloudFormation, and only it
-(`aws:CalledViaLast`), create the secret and register the task definition of that name; write that secret,
-but not read it; and run that task definition in the stack's cluster. It may delete
+S3 answers *access denied*, not *not found*, for a candidate that isn't there. It may
+create and read stacks named `${stack}-job-*`; have CloudFormation, and only it
+(`aws:CalledViaLast`), create the secret and register the task definition of that name;
+write that secret, but not read it; run that task definition in the stack's cluster; and
+stop the cluster's tasks (`ecs:StopTask`), by the same grant as the sweeper's. It may delete
 none of them. Only the execution role reads the secrets.
 
 **Its log** has one line per accepted job, `{repo, job_id, handoff, why,
-unreported, task, version}`:
+unreported, unstopped, task, version}`:
 
 | `handoff` | Meaning |
 |---|---|
@@ -1069,10 +1164,10 @@ root. It never starts a worker. The two sides talk through files in the folder:
 | File | Written by | Meaning |
 |---|---|---|
 | `ready` | runner | the job is accepted and renewed once; `services` and `job` can be read |
-| `services` | runner | JSON: `{container, services: [{id, image, ports, settings}], error}` |
-| `job` | runner | the assignment, for the task. It holds the job's secrets |
+| `services` | runner | JSON: `{container, services: [{id, image, ports, settings, env, options, entrypoint, command, volumes}], error}`. The values can be secret |
+| `job` | runner | the assignment, for the task. It holds the job's secrets; the launcher reads the GitHub token in it (`variables`, `system.github.token`) |
 | `renewed` | runner | the time the assignment now lasts until, ISO 8601 in UTC; rewritten every minute |
-| `release` | launcher | the task was accepted by ECS: close the GitHub session, keep renewing |
+| `release` | launcher | the task's runner is about to start: close the GitHub session, keep renewing |
 | `failed` | launcher | give up: report the job failed with this file's text |
 | `done` | launcher | the task has taken over: stop renewing and exit |
 | `stopped` | runner | the job is no longer held here |
@@ -1081,10 +1176,27 @@ Write `failed` under another name and rename it, so the runner never reads
 half a message; the runner writes its own files that way.
 
 In `services`, GitHub's evaluator has run, with the contexts the worker gives
-it. `container` says whether the job declares `container:`. `ports` are as
-declared (`6379:6379` or `6379`). `settings` names the other settings a service
-uses (`command`, `credentials`, `entrypoint`, `env`, `options`, `volumes`) and
-never gives a value. A service whose image is empty is left out, as GitHub
+it. A service's `env:` may read `runner` and `github.workspace`, so the patch fills
+them in as the task's runner will: `/home/runner` and `/opt/hostedtoolcache` are
+written into `Handoff.cs`, and must follow `START` and the image. A missing value
+would evaluate to an empty string without an error. `container` says whether the job declares `container:`. `ports` are as
+declared (`6379:6379` or `6379`). `env` is an object of strings, `volumes` a list,
+and `options`, `entrypoint` and `command` are the strings the job gives, not split.
+Each of these five is there only if the service sets it, so a launcher that
+doesn't know one still runs the jobs without it, and refuses the others by name.
+`settings` names what is set but not given: `credentials`. A version from before
+`env:` was supported names all six there, and the launcher refuses those by name
+too. So the launcher and the patched runner can be deployed or rolled back one
+without the other. What a mix does with `command:`, `entrypoint:` and
+`volumes:`:
+
+| Launcher | Patched runner | A job that sets one of them |
+|---|---|---|
+| from before they were supported | any | fails before its task starts, with the setting's name |
+| this one | from before `env:` was supported | fails before its task starts, with the setting's name |
+| this one | from after that, but before they were supported | `volumes:` work. `command:` and `entrypoint:` fail in the task with GitHub's `The key 'command' is not allowed`, unless GitHub has switched them on. The hook doesn't compare the three. |
+
+A service whose image is empty is left out, as GitHub
 does. If the services don't evaluate, `error` is GitHub's message, with the
 job's secrets masked. The runner refuses nothing itself: what is unsupported is
 the launcher's to decide.
@@ -1096,20 +1208,30 @@ renewal that fails is tried again until 5 minutes past the assignment's end.
 **Resuming it in the task.** Unpack `task.tar.gz` and run `handoff/start.py`,
 with two variables:
 
-- `WORKER_BOOTSTRAP`, the job's secret: base64 of gzip of a JSON object with
+- `WORKER_BOOTSTRAP`, the runner's entry of the job's secret: base64 of gzip of a JSON object with
   `job` (the file's text) and `.runner`, `.credentials` and
   `.credentials_rsaparams` (each file's base64). Other keys are ignored. The
   script removes it from the environment, so no step inherits it. Make the
   script the container's entry point: a wrapper that starts it would keep the
   secret in its own environment, which a step can read in `/proc`.
-- `SERVICE_LAYOUT`, the `services` array the task was built from.
+- `SERVICE_LAYOUT`, the services the task was built from,
+  `[{id, image, ports, env, options, command, entrypoint, volumes}]`, each as the job
+  declares it, and the last four only if it does. It is in the template, so `env` lists the
+  variables' names only.
 
 The start script puts the files back, then becomes the runner, whose exit
-status is the task's. Before the first step the worker runs `hook.js` in place
+status is the task's. It sets `ACTIONS_SERVICE_CONTAINER_COMMAND`, without which
+GitHub's worker refuses `command:` and `entrypoint:` unless GitHub has switched on
+`actions_service_container_command` for the job.
+
+Before the first step the worker runs `hook.js` in place
 of Docker. It fails the job unless the services the worker evaluated have the
-same images and ports, in the same order, as `SERVICE_LAYOUT`; otherwise it
-tells the worker their ports, so `job.services.<id>.ports['6379']` works for
-both forms. It doesn't wait for a port to answer.
+same images, ports, names under `env:`, `options:`, `command:`, `entrypoint:` and
+`volumes:`, in the same order of services, as `SERVICE_LAYOUT`; of these, its message
+holds only images, ports and the names under `env:`. The worker gives it the command split at every
+space, so only its words are compared. Otherwise it tells
+the worker their ports, so `job.services.<id>.ports['6379']` works for both forms.
+It doesn't wait for a port to answer.
 
 **The bucket**, `RunnerBucket` (`${stack}-runners-<account id>`): SSE-S3, all
 public access blocked, no expiry, `DeletionPolicy: Retain`. Its policy refuses

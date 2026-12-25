@@ -181,17 +181,110 @@ jobs:
   images at `public.ecr.aws/docker/library/`: Docker Hub limits how many images
   an address may pull without an account. Image and ports take expressions, and a
   service whose image is empty is left out.
+- **`env:`** takes the same expressions as on EC2, `${{ secrets.X }}` included,
+  and each value arrives exactly as written, to that service only. The values
+  are kept in a secret that is deleted soon after the job, and we write them to no
+  other AWS setting and no log. The other settings can be read in AWS, so a job that
+  puts `${{ github.token }}` in one of them fails before its first step: pass it
+  through `env:`. Every service also gets `CI=true`, unless its
+  `env:` sets `CI`, and `GITHUB_ACTIONS=true`. What differs from EC2:
+  - An empty value arrives as an empty value; there, GitHub's runner normally
+    leaves the variable unset.
+  - A variable's name can hold only letters, digits, `_`, `.` and `-`.
+  - All the values of a job, with the job itself compressed, must fit in 65,536
+    bytes, and its services can set about 200 variables between them, fewer with
+    names much longer than 20 characters. A job over either limit fails before its
+    first step.
+  - What a service prints goes to the stack's own log group, not to the job's log,
+    and nothing masks secrets there. Don't use an image that prints its password.
+- **`options:`** takes a health check: `--health-cmd`, `--health-interval`,
+  `--health-timeout`, `--health-retries` and `--health-start-period`, written as on
+  EC2. The steps start once every service with a `--health-cmd` is healthy.
+  **Give a database one**, as in the example below: a service without one only has to
+  have started, so your first step may find a database that takes no connections yet.
+  - A health check built into an image doesn't count: Fargate runs only a
+    `--health-cmd`.
+  - A setting you leave out has Docker's default: an interval and a timeout of 30 s,
+    3 retries, no start period.
+  - Fargate allows an interval of 5 to 300 s, a timeout of 2 to 60 s, 1 to 10
+    retries and a start period of 0 to 300 s, in whole seconds.
+  - A service has about 5 minutes from its start to become healthy, whatever its
+    settings allow, or less when GitHub is slow to hand the job over. One that takes longer, becomes unhealthy or stops first fails
+    the job before its first step, with a message that names it. If one stops, Fargate
+    stops the others too, so the message may name several it could be.
+  - As on EC2, double quotes group the words of a command, and single quotes don't.
+  - The command can be read in AWS's settings, so take a password from the service's
+    `env:`, as `$POSTGRES_PASSWORD`, rather than write it there.
+- **`command:`** replaces the image's default arguments. It is split into words as
+  on EC2: double quotes group them, single quotes don't.
+- **`entrypoint:`** replaces the image's start program, and drops its default
+  arguments. It is the name of one program, as on EC2: its arguments go in
+  `command:`. Both work whether or not GitHub has switched them on for the repo, and
+  both can be read in AWS's settings, so put no password there.
+- **`volumes:`** takes named volumes, `name:/path`, or `name:/path:ro` for a service
+  that may only read it. Services that name the same volume share it, and **the steps
+  find it at `/mnt/services/<name>`**, where they can write even if it is `:ro` for
+  a service. It is new for each job, and is gone with it. What differs from EC2:
+  - A volume gets the files that the image has at that path only if the image declares
+    the path with `VOLUME`. From any other image it starts empty, where Docker would
+    copy them.
+  - A service can write to its volume from its start, whichever user it runs as, and
+    the steps can without `sudo`. That goes for the volume's top directory: what an image
+    or a service puts in it keeps its owner and mode. A service may close the top one
+    too, as Postgres does with its data, or its image may with `VOLUME`, as Solr's does.
+    Use `sudo` in the steps for those.
+  - A name can hold only letters, digits, `_` and `-`, and needs to be there: a path
+    alone, a host folder and the Docker socket don't work.
+- **A job can have 9 services**, or 8 if one has `volumes:`.
 - **The size label is shared**: the job and its services run on its vCPUs and
   memory.
-- **A service that stops doesn't stop the job.** GitHub doesn't wait for a
-  service to be ready, only started, so a step that needs it at once should try
-  again for a few seconds.
+- **A service that stops doesn't stop the job** once its steps have started.
 - **It starts later** than a Fargate job without services: about a minute from
   queued to the first step.
 
-Not supported: `env`, `options` (health checks included), `volumes`,
-`command`, `entrypoint` and `credentials` of a service, UDP, a service named
-`runner`, `container:` and `arm64`. A job that uses one fails before its first
+A Postgres with its password in a secret, ready before the first step:
+
+```yaml
+    services:
+      postgres:
+        image: public.ecr.aws/docker/library/postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        ports: ['5432:5432']
+        # With -h: the image first runs a server without a port, for its own setup.
+        options: >-
+          --health-cmd "pg_isready -h localhost -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          psql -h localhost -U postgres -c 'select version()'
+        env:
+          PGPASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+```
+
+(This image doesn't ask for the password of a connection from `localhost`, so a wrong
+one goes unnoticed there; on EC2 it is refused.)
+
+A page that a step writes and nginx serves:
+
+```yaml
+    services:
+      web:
+        image: public.ecr.aws/docker/library/nginx:alpine
+        ports: ['80:80']
+        volumes: ['site:/usr/share/nginx/html:ro']
+    steps:
+      - run: |
+          echo hello > /mnt/services/site/index.html
+          curl -fsS localhost     # hello
+```
+
+Not supported: any other option under `options`, host folders under `volumes`, and
+`credentials` of a service, UDP, a service named `runner`,
+`container:` and `arm64`. A job that uses one fails before its first
 step; run it on `ci-spot` or `ci-ondemand`, where services run in Docker and
 `ci-services` changes nothing. Without the label, a Fargate job that declares
 `services:` fails on the missing Docker daemon.
