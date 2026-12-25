@@ -55,7 +55,7 @@ async function launchJob(jobId, steps, running = async () => {}) {
       // Condition for one of the template's, so it gets those of these names.
       createStack: async (i) => {
         template = JSON.parse(i.TemplateBody);
-        return aws.cloudformation('CreateStack', { ...i, TemplateBody: JSON.stringify({ ...template, Conditions: { START: { 'Fn::Equals': ['a', 'a'] }, HEALTHY: { 'Fn::Equals': ['a', 'a'] } } }) });
+        return aws.cloudformation('CreateStack', { ...i, TemplateBody: JSON.stringify({ ...template, Conditions: { START: { 'Fn::Equals': ['a', 'a'] }, HEALTHY: { 'Fn::Equals': ['a', 'a'] }, SUCCESS: { 'Fn::Equals': ['a', 'a'] } } }) });
       },
       describeStacks: (i) => aws.cloudformation('DescribeStacks', i),
     },
@@ -96,7 +96,7 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
   const { r } = await launchJob(555, [{ started_at: '2026-12-24T12:00:50Z' }]);
   assert.equal(r.handoff, 'taken over', r.why || r.failure);
   const [task] = (await aws.ecs('DescribeTasks', { cluster: 'ci-runner', tasks: [r.task], include: ['TAGS'] })).tasks;
-  assert.deepEqual(task.containers.map((c) => c.name).sort(), ['_web-1', 'cache', 'runner']);
+  assert.deepEqual(task.containers.map((c) => c.name).sort(), ['0-volumes', '_web-1', 'cache', 'runner']);
   assert.deepEqual(Object.fromEntries(task.tags.map((t) => [t.key, t.value])), tags);
   const { taskDefinition } = await aws.ecs('DescribeTaskDefinition', { taskDefinition: task.taskDefinitionArn });
   assert.equal(taskDefinition.family, 'ci-runner-job-20261224120000-555');
@@ -106,9 +106,11 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
   assert.deepEqual(cache.secrets.map((s) => [s.name, s.valueFrom]), [['a.dotted-name', `${SECRET_ARN}:cache.a.dotted-name::`], ['EMPTY', `${SECRET_ARN}:cache.EMPTY::`]]);
   assert.deepEqual(cache.healthCheck, { command: ['CMD-SHELL', 'redis-cli ping'], interval: 5, timeout: 30, retries: 3, startPeriod: 0 });
   assert.deepEqual(taskDefinition.containerDefinitions[0].dependsOn, [{ containerName: 'cache', condition: 'HEALTHY' }, { containerName: '_web-1', condition: 'START' }]);
+  assert.deepEqual(cache.dependsOn, [{ containerName: '0-volumes', condition: 'SUCCESS' }]);
   assert.deepEqual([cache.entryPoint, cache.command], [['docker-entrypoint.sh'], ['redis-server', '--dir', '/my data']]);
   assert.deepEqual(taskDefinition.volumes.map((v) => v.name), ['shared', 'only-1']);
   assert.deepEqual(taskDefinition.containerDefinitions.map((c) => c.mountPoints.map((m) => [m.sourceVolume, m.containerPath, Boolean(m.readOnly)])), [
+    [['shared', '/mnt/services/shared', false], ['only-1', '/mnt/services/only-1', false]],
     [['shared', '/mnt/services/shared', false], ['only-1', '/mnt/services/only-1', false]],
     [['shared', '/my data', false], ['only-1', '/x', true]],
     [['shared', '/usr/share/nginx/html', true]],

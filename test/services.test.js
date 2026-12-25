@@ -257,7 +257,7 @@ test('no container of the task has an AWS role, and only the runner gets the sec
   assert.deepEqual(container(d, 'runner').Secrets, [{ Name: 'WORKER_BOOTSTRAP', ValueFrom: { 'Fn::Sub': '${Secret}:runner::' } }]);
   // An init process, or a shell that stayed, would keep it in /proc.
   assert.ok(!('LinuxParameters' in container(d, 'runner')));
-  assert.match(container(d, 'runner').EntryPoint.at(-1), /\nexec handoff\/start\.py "\$@"$/);
+  assert.match(container(d, 'runner').EntryPoint.at(-1), /\nexec handoff\/start\.py$/);
   for (const id of ['cache', 'web']) {
     assert.deepEqual(Object.keys(container(d, id)).sort(), ['Environment', 'Essential', 'Image', 'LogConfiguration', 'Name', 'Secrets'], id);
     assert.deepEqual(container(d, id).Secrets, []);
@@ -570,21 +570,63 @@ test('services share a named volume, which the job\'s steps find at /mnt/service
   ]);
 });
 
-test('the start script is told where the volumes are: in arguments of the runner\'s first process', async () => {
-  // Runs the container's entry point with a start script that shows its arguments.
-  const started = async (volumes) => {
-    const t = setup({ plan: { report: { services: [{ ...redis, ...(volumes && { volumes }) }] } } });
+// What makes the volumes writable, before any service that has one starts.
+const OPENER = '0-volumes';
+
+test('a container of its own makes the volumes writable before the services that mount them start', async () => {
+  const t = setup({ plan: { report: { services: [
+    { ...redis, id: 'web', volumes: ['site:/www:ro', 'data:/data'], env: { TOKEN: 's3cret' } },
+    { ...redis, id: 'db', ports: [], volumes: ['data:/x'], options: '--health-cmd true' },
+    { ...redis, id: 'plain', ports: [] },
+  ] } } });
+  await t.deliver();
+  const d = t.definition();
+  // Nothing else in it: no secret, no value, no role, no right that a service hasn't.
+  const { LogConfiguration, ...opener } = container(d, OPENER);
+  assert.deepEqual(opener, {
+    Name: OPENER, Image: ENV.RUNNER_IMAGE, Essential: false, User: '0',
+    EntryPoint: ['find', '/mnt/services/site', '/mnt/services/data', '-maxdepth', '0', '-perm', '/007', '-exec', 'chmod', 'a+rwx', '{}', '+'],
+    MountPoints: [{ SourceVolume: 'site', ContainerPath: '/mnt/services/site' }, { SourceVolume: 'data', ContainerPath: '/mnt/services/data' }],
+  });
+  assert.deepEqual(LogConfiguration, container(d, 'web').LogConfiguration);
+  for (const id of ['web', 'db']) assert.deepEqual(container(d, id).DependsOn, [{ ContainerName: OPENER, Condition: 'SUCCESS' }], id);
+  assert.ok(!('DependsOn' in container(d, 'plain')));
+  // The runner waits for the services only, and the hook knows of them only.
+  assert.deepEqual(container(d, 'runner').DependsOn.map((x) => x.ContainerName), ['web', 'db', 'plain']);
+  assert.deepEqual(JSON.parse(container(d, 'runner').Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value).map((x) => x.id), ['web', 'db', 'plain']);
+});
+
+test('only a volume\'s top directory is opened, and not one that its image keeps closed to other users', async () => {
+  const t = setup({ plan: { report: { services: [{ ...redis, volumes: ['fresh:/a', 'image:/b', 'sticky:/c', 'closed:/d', 'group:/e'] }] } } });
+  await t.deliver();
+  // Its command, on folders with the modes that volumes have on Fargate.
+  const volumes = path.join(t.tmp, 'volumes');
+  const modes = { fresh: 0o755, image: 0o750 | 0o001, sticky: 0o1777, closed: 0o700, group: 0o770 };
+  for (const [name, mode] of Object.entries({ ...modes, 'fresh/inside': 0o755 })) {
+    fs.mkdirSync(path.join(volumes, name), { recursive: true });
+    fs.chmodSync(path.join(volumes, name), mode);
+  }
+  const [program, ...args] = container(t.definition(), OPENER).EntryPoint.map((a) => a.replace('/mnt/services', volumes));
+  execFileSync(program, args);
+  const mode = (name) => (fs.statSync(path.join(volumes, name)).mode & 0o7777).toString(8);
+  assert.deepEqual([...Object.keys(modes), 'fresh/inside'].map(mode), ['777', '777', '1777', '700', '770', '755']);
+  fs.rmSync(path.join(volumes, 'fresh'), { recursive: true });
+  assert.throws(() => execFileSync(program, args, { stdio: 'ignore' }), 'it fails if it can\'t open one');
+});
+
+test('a task has room for 9 services, or 8 with volumes', async () => {
+  for (const [length, volumes] of [[9, undefined], [8, ['a:/a']]]) {
+    const t = setup({ plan: { report: { services: Array.from({ length }, (_, i) => ({ ...redis, id: `s${i}`, ports: [], volumes })) } } });
     await t.deliver();
-    const { EntryPoint, Command = [] } = container(t.definition(), 'runner');
-    const [program, ...args] = [...EntryPoint, ...Command];
-    const dir = fs.mkdtempSync(path.join(t.tmp, 'task-'));
-    fs.mkdirSync(path.join(dir, 'handoff'));
-    fs.writeFileSync(path.join(dir, 'handoff/start.py'), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
-    // Only the last line runs: the others download the runner.
-    return execFileSync(program, args.map((a) => a.split('\n').at(-1)), { cwd: dir, encoding: 'utf8' }).trim();
-  };
-  assert.equal(await started(['a:/x', 'b-2:/y']), '/mnt/services/a\n/mnt/services/b-2');
-  assert.equal(await started(), '');
+    assert.equal(t.definition().ContainerDefinitions.length, 10);
+  }
+});
+
+test('a job without volumes gets no container but its services\' and the runner\'s', async () => {
+  const t = setup({ plan: { report: { services: [redis, { ...redis, id: 'none', ports: [], volumes: [] }] } } });
+  await t.deliver();
+  assert.deepEqual(t.definition().ContainerDefinitions.map((c) => c.Name), ['runner', 'cache', 'none']);
+  assert.ok(!('Volumes' in t.definition()));
 });
 
 // A job that can't run with its services: what it is failed with on GitHub.
@@ -657,6 +699,11 @@ const REFUSED = [
   ['UDP', { report: { services: [{ ...redis, id: 'dns', ports: ['53:53/udp'] }] } }, cant('the service dns sets ports with UDP')],
   ['a port out of range', { report: { services: [{ ...redis, ports: ['70000'] }] } }, cant('the service cache sets ports that are not like 6379 or 6379:6379')],
   ['two services on one port', { report: { services: [redis, { ...redis, id: 'other', ports: ['6379:6379'] }] } }, cant('the services cache and other use the same port')],
+  // GitHub's ids start with a letter or _.
+  // ECS takes 10 containers in a task.
+  ['more services than a task holds', { report: { services: Array.from({ length: 10 }, (_, i) => ({ ...redis, id: `s${i}`, ports: [] })) } }, cant('it has 10 services, and a task holds at most 9')],
+  ['more services than a task with volumes holds', { report: { services: Array.from({ length: 9 }, (_, i) => ({ ...redis, id: `s${i}`, ports: [], ...(i === 5 && { volumes: ['a:/a'] }) })) } }, cant('it has 9 services, and a task holds at most 8 if one has volumes')],
+  ['a service named as the container that opens the volumes', { report: { services: [{ ...redis, id: '0-volumes' }] } }, cant('a service can\'t be named 0-volumes')],
   ['a service named as our own container', { report: { services: [{ ...redis, id: 'runner' }] } }, cant('a service can\'t be named runner')],
   // CloudFormation would resolve it, with the launcher's rights.
   ['a CloudFormation reference as an image', { report: { services: [{ ...redis, image: '{{resolve:secretsmanager:ci-runner/github-app}}' }] } }, cant('the image of the service cache is not a valid name')],
@@ -791,6 +838,40 @@ test('when two services can\'t be started, both are named, whichever of them ECS
     await t.deliver();
     assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
   }
+});
+
+// ECS keeps such a task as long as a service that doesn't wait for the volumes runs:
+// seen live on 2026-12-25.
+const opening = (opener, more = {}) => ({ desiredStatus: 'RUNNING', lastStatus: 'PENDING', ...more, containers: [
+  { name: 'runner', lastStatus: 'PENDING' }, { name: OPENER, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN', ...opener }, { name: 'cache', lastStatus: 'PENDING' }, { name: 'db', lastStatus: 'RUNNING', healthStatus: 'HEALTHY' },
+] });
+const withVolume = { report: { services: [{ ...redis, volumes: ['a:/a'] }, { ...redis, id: 'db', ports: [], options: '--health-cmd true' }] } };
+const NOT_OPENED = 'The volumes of this job\'s services could not be made writable, so its steps didn\'t run';
+for (const [what, task, why] of [
+  ['ends with an error, while a service still runs', opening({ exitCode: 1 }), `${NOT_OPENED}: 0-volumes ended with code 1`],
+  ['ends with an error, and the task with it', opening({ exitCode: 1 }, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Task failed to start' }), `${NOT_OPENED}: 0-volumes ended with code 1`],
+  ['can\'t start', opening({ reason: cannotStart('exec: "chmod": executable file not found in $PATH') }), `${NOT_OPENED}: ${cannotStart('exec: "chmod": executable file not found in $PATH')}`],
+  // Killed, or without its image, while the task goes on.
+  ['is killed', opening({ exitCode: 137 }), `${NOT_OPENED}: 0-volumes ended with code 137`],
+  ['alone gets no image', opening({ reason: PULL }), `${NOT_OPENED}: ${PULL}`],
+  // Not its fault.
+  ['is stopped with its task', opening({ exitCode: 143 }, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'SpotInterruption', stoppedReason: 'Your Spot Task was interrupted.' }), 'The job\'s task ended before its first step: Your Spot Task was interrupted.'],
+  ['has no image, like the runner', opening({ reason: PULL }, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: PULL }), `The job's task ended before its first step: ${PULL}`],
+]) {
+  test(`a job whose container for the volumes ${what} fails before its first step, and its task is stopped`, async () => {
+    const t = setup({ plan: withVolume, watch: Infinity, task });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.failed(), why);
+    assert.deepEqual(t.of('stopTask').map((s) => s.task), [TASK]);
+    assert.equal(t.logs[0].handoff, 'failed');
+  });
+}
+
+test('the container for the volumes, done, is no service that the job waits for', async () => {
+  const t = setup({ plan: withVolume, task: opening({ exitCode: 0 }) });
+  await t.deliver();
+  assert.equal(t.logs[0].handoff, 'taken over');
+  assert.ok(t.saw().includes('release'), 'its only service with a health check is healthy');
 });
 
 // What ECS says of a task whose runner waits for its services' health checks, as

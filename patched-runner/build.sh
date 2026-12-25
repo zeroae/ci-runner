@@ -10,7 +10,7 @@
 #
 # A version is two files, of the same bytes wherever they overlap:
 #   task.tar.gz      GitHub's archive with our Runner.Listener.dll, plus handoff/
-#                    (start.py, volumes.py and hook.js)
+#                    (start.py and hook.js)
 #   launcher.tar.gz  only what the listener loads, under bin/
 # Everything in them but our listener and handoff/ is GitHub's own build.
 set -euo pipefail
@@ -20,7 +20,7 @@ out=$(dirname "$here")/build/patched-runner
 # shellcheck source=release.env
 . "$here/release.env"
 # The hash covers every file that decides what a version holds.
-hash=$(cd "$here" && sha256sum release.env listener.patch start.py volumes.py hook.js build.sh | sha256sum | cut -c1-12)
+hash=$(cd "$here" && sha256sum release.env listener.patch start.py hook.js build.sh | sha256sum | cut -c1-12)
 version=$RUNNER_VERSION-$hash
 src=$out/src
 
@@ -64,7 +64,7 @@ build() {
   tar -xzf "$tgz" -C "$task"
   cp "$src/_layout/bin/Runner.Listener.dll" "$task/bin/"
   install -D -m 0755 -t "$task/handoff" "$here/start.py"
-  install -m 0644 -t "$task/handoff" "$here/hook.js" "$here/volumes.py"
+  install -m 0644 -t "$task/handoff" "$here/hook.js"
 
   # The listener's own list of what it loads, all of it in bin/.
   jq -r '.targets[][] | (.runtime // {}), (.native // {}) | keys[] | split("/")[-1]' "$task/bin/Runner.Listener.deps.json" \
