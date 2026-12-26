@@ -42,6 +42,16 @@ async function runnerBucket(aws) {
     const out = await cli('s3api', 'list-objects-v2', '--bucket', name, '--query', 'Contents[].Key', '--output', 'json');
     return JSON.parse(out || 'null') || [];
   };
+  // Published versions, oldest first. S3 dates objects to the second, so each
+  // waits for the next one.
+  async function published(archives, versions) {
+    for (const [i, v] of versions.entries()) {
+      if (i) await new Promise((r) => setTimeout(r, 1100));
+      const dir = temp('version-');
+      for (const f of archives) fs.writeFileSync(path.join(dir, `${f}.tar.gz`), `${f} of ${v}`);
+      await cli('s3', 'cp', '--only-show-errors', '--recursive', dir, `s3://${name}/versions/${v}/`);
+    }
+  }
   return {
     // publish.sh with these arguments; publishWith adds to its environment.
     publish: (...args) => run(script, args),
@@ -63,16 +73,9 @@ async function runnerBucket(aws) {
     keys,
     read: (key) => cli('s3', 'cp', '--only-show-errors', `s3://${name}/${key}`, '-'),
     remove: (key) => cli('s3api', 'delete-object', '--bucket', name, '--key', key),
-    // Published versions, oldest first. S3 dates objects to the second, so each
-    // waits for the next one.
-    async published(...versions) {
-      for (const [i, v] of versions.entries()) {
-        if (i) await new Promise((r) => setTimeout(r, 1100));
-        const dir = temp('version-');
-        for (const f of ['task', 'launcher']) fs.writeFileSync(path.join(dir, `${f}.tar.gz`), `${f} of ${v}`);
-        await cli('s3', 'cp', '--only-show-errors', '--recursive', dir, `s3://${name}/versions/${v}/`);
-      }
-    },
+    published: (...versions) => published(['task', 'task-arm64', 'launcher'], versions),
+    // The same from before a version had an arm64 archive.
+    publishedForX64: (...versions) => published(['task', 'launcher'], versions),
   };
 }
 

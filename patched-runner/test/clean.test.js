@@ -46,6 +46,27 @@ describe('removing old versions', { skip, concurrency: 4 }, () => {
     assert.deepEqual(await left(b), [A, C]);
   });
 
+  test('versions from before there was an arm64 archive are listed, go live again and are removed like the others', async () => {
+    const b = await runnerBucket(aws);
+    await b.publishedForX64(A, B);
+    await b.published(C);
+    for (const v of [B, C]) ok(await b.publish('live', v));
+    ok(await b.publish('candidate', B));
+    assert.match(ok(await b.publish('list')), new RegExp(`^${A} \\S+\n${B} \\S+ candidate\n${C} \\S+ live\n$`));
+
+    ok(await b.publish('live', B));
+    assert.equal(await b.read('live'), `${B}\n`);
+    assert.match(ok(await b.publish('list')), new RegExp(`^${A} \\S+\n${B} \\S+ live candidate\n${C} \\S+ refused\n$`));
+
+    assert.equal(ok(await cleanAfter(b, 91)), `removed ${A}\n`);
+    assert.deepEqual(await left(b), [B, C]);
+    // And a version with an arm64 archive leaves none of it behind.
+    await b.publishedForX64(D);
+    for (const v of [C, B, D]) ok(await b.publish('live', v));
+    assert.equal(ok(await cleanAfter(b, 91)), `removed ${C}\n`);
+    assert.deepEqual(await left(b), [B, D]);
+  });
+
   test('a refused version stays refused once it is removed', async () => {
     const b = await runnerBucket(aws);
     await b.published(A, B, C);

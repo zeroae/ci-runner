@@ -30,7 +30,9 @@
 #
 # In the stack's RunnerBucketName bucket:
 #   versions/<version>/launcher.tar.gz   what the launcher needs
-#   versions/<version>/task.tar.gz       what the job's task needs
+#   versions/<version>/task.tar.gz       what the job's task needs, on x64
+#   versions/<version>/task-arm64.tar.gz the same on arm64. Older versions have none, and
+#                                        are published all the same
 #   versions/<version>/release.json      the GitHub release it was built from
 #   live                                 the live version's name, and a newline
 #   candidate                            the same for the version under test, if there is one
@@ -282,6 +284,7 @@ case ${1:-} in
     fi
     upload "$version" release.json "$dir"
     upload "$version" task.tar.gz "$dir"
+    upload "$version" task-arm64.tar.gz "$dir"
     upload "$version" launcher.tar.gz "$dir"
     echo "published: $version" ;;
   candidate) candidate "${2:-}" ;;
