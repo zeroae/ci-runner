@@ -307,7 +307,7 @@ const BY_SIGNAL = [137, 143];
 function notOpened(task, services) {
   const { reason, exitCode } = ((task && task.containers) || []).find((c) => c.name === OPENER) || {};
   const ending = task && (task.desiredStatus === 'STOPPED' || task.stopCode);
-  const withTask = reason ? reason.startsWith('CannotPull') : BY_SIGNAL.includes(exitCode);
+  const withTask = reason ? reason.startsWith('CannotPull') || isOfTask(reason) : BY_SIGNAL.includes(exitCode);
   if (!(reason || exitCode) || (ending && withTask)) return undefined;
   return `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? withoutValues(reason, services) : `${OPENER} ended with code ${exitCode}`}`;
 }
@@ -384,18 +384,26 @@ const KINDS = [
   ['limit', /^(?:\w+: )?You.ve reached the limit on the number of /i],
 ];
 const kindOf = (reason) => (KINDS.find(([, words]) => words.test(reason)) || ['other'])[0];
+// The kinds that are about the whole task, also where ECS gives one for a container.
+const isOfTask = (reason) => ['capacity', 'limit'].includes(kindOf(reason));
 // AWS's reason, with a word on what it means where it could be taken for a shortage.
 const explained = (reason, text = reason) => (kindOf(reason) === 'limit' ? `${text} (this is the AWS account's own limit, not a lack of capacity: re-run the job later, or have the limit raised)` : text);
 
 // Whether ECS has had a machine for the task. ECS documents PENDING as waiting for one,
 // and pulls the images only after it, in ACTIVATING; but Fargate shows a task as
 // PENDING until all its containers have started, so the pull or a container tells too.
-const hadCapacity = (task) => Boolean(task.pullStartedAt) || ['ACTIVATING', 'RUNNING'].includes(task.lastStatus)
-  || (task.containers || []).some((c) => hasRun(c) || (c.reason && kindOf(c.reason) !== 'capacity'));
+// Of the reasons that ECS gives for a container, only these need a machine. The notifier
+// has a copy.
+const hadMachine = (task) => Boolean(task.pullStartedAt) || ['ACTIVATING', 'RUNNING'].includes(task.lastStatus)
+  || (task.containers || []).some((c) => c.lastStatus === 'RUNNING' || Number.isInteger(c.exitCode) || /^Cannot(?:Pull|Create|Start)ContainerError/.test(c.reason));
 // The reason of a task that ECS stops because there is no capacity for it, or nothing.
-// It is one that never had a machine: AWS gives SpotInterruption for a reclaim too.
-const lackOf = (task) => (kindOf(task.stoppedReason || '') === 'capacity' || task.stopCode === 'SpotInterruption'
-  ? task.stoppedReason || task.stopCode : undefined);
+// It is one that never had a machine: AWS gives SpotInterruption for a reclaim too. The
+// task may say only that it failed to start, and a container why.
+function lackOf(task) {
+  const { stopCode, stoppedReason, desiredStatus, containers = [] } = task;
+  const reasons = [stoppedReason, ...(desiredStatus === 'STOPPED' ? containers.map((c) => c.reason) : [])];
+  return reasons.find((reason) => kindOf(reason) === 'capacity') || (stopCode === 'SpotInterruption' ? stoppedReason || stopCode : undefined);
+}
 
 // What a job is failed with when capacity didn't come back: `capacity` is its label, and
 // `other` the other Fargate one's, if the job fits there.
@@ -417,22 +425,25 @@ const exitOf = ({ name, exitCode }) => `${name} exited with code ${exitCode}`;
 
 // How a service failed, as ECS shows its container, or nothing: { name, kind, say, ran,
 // blamed }. `kind` is the kind of ECS's reason, or without one `exit` or `unhealthy`.
-// `say(cut)` tells it, with AWS's text as `cut` leaves it. One that isn't `blamed` has no
+// `say(cut)` tells it, with AWS's text as `cut` leaves it; a reason about the whole task
+// is none of the service's. One that isn't `blamed` has no
 // health check and exited, which by itself never fails the job: it may be a one-off
 // that prepares files. So it is only told of if ECS gives a reason.
 function failureOf(c, { checked, services }) {
   const exited = Number.isInteger(c.exitCode);
   const blamed = checked.includes(c.name) || !exited;
-  const kind = c.reason ? kindOf(c.reason) : exited ? 'exit' : 'unhealthy';
-  if (!c.reason && !(exited ? blamed : c.healthStatus === 'UNHEALTHY')) return undefined;
-  const reason = withoutValues(c.reason || '', services);
+  const own = c.reason && !isOfTask(c.reason) ? c.reason : '';
+  const kind = own ? kindOf(own) : exited ? 'exit' : 'unhealthy';
+  if (!own && !(exited ? blamed : c.healthStatus === 'UNHEALTHY')) return undefined;
+  const reason = withoutValues(own, services);
+  // Any other kind, one that KINDS gets later too, is told in ECS's words.
+  const other = (cut) => (exited ? `${exitOf(c)} (${cut(reason)})${blamed ? '' : ', which by itself doesn\'t fail the job'}` : `${c.name}: ${cut(reason)}`);
   const say = {
     image: (cut) => `the image of the service ${c.name} could not be pulled: ${cut(reason)}`,
     start: (cut) => unstartable(c, services) || `${c.name}: ${cut(reason)}`,
     exit: () => exitOf(c),
     unhealthy: () => `${c.name} is unhealthy: its --health-cmd kept failing`,
-    other: (cut) => (exited ? `${exitOf(c)} (${cut(reason)})${blamed ? '' : ', which by itself doesn\'t fail the job'}` : `${c.name}: ${cut(reason)}`),
-  }[kind];
+  }[kind] || other;
   return { name: c.name, kind, say, blamed, ran: !['image', 'start'].includes(kind) && hasRun(c) };
 }
 const hasRun = (c) => Number.isInteger(c.exitCode) || c.lastStatus === 'RUNNING';
@@ -484,13 +495,16 @@ function endOf(task, about) {
   const containers = task.containers || [];
   const failures = failuresIn(task, about);
   const reasons = failures.filter((f) => f.kind !== 'exit');
-  const others = containers.filter((c) => c.reason && !services.some(({ id }) => id === c.name));
+  const others = containers.filter((c) => c.reason && !isOfTask(c.reason) && !services.some(({ id }) => id === c.name));
   // The task repeats the reason of the container it failed for, not always all of it. A
   // service's is told with its name instead.
   const { stoppedReason } = task;
   const repeats = (c) => c.reason && stoppedReason && !others.includes(c)
     && (c.reason.includes(stoppedReason) || (unstartable(c, services) && stoppedReason.includes(c.reason)));
-  const ownReason = containers.some(repeats) ? '' : stoppedReason || task.stopCode || 'no reason given';
+  // One about the whole task is told once, wherever ECS gives it, and in full if one of
+  // them is cut off.
+  const [ofTask] = [stoppedReason, ...containers.map((c) => c.reason)].filter(isOfTask).sort((a, b) => b.length - a.length);
+  const ownReason = isOfTask(stoppedReason) || containers.some(repeats) ? '' : stoppedReason || task.stopCode || 'no reason given';
 
   // ECS ends a task that it can't start the runner in, for a service it waited for
   // stopped, and says neither that nor which: by then it has stopped them all. A
@@ -501,7 +515,7 @@ function endOf(task, about) {
   const shown = ({ name }) => containers.find((c) => c.name === name);
   const bySignal = (f) => BY_SIGNAL.includes(shown(f).exitCode);
   let stopped = '';
-  if (others.length || reasons.some((f) => f.blamed)) {
+  if (ofTask || others.length || reasons.some((f) => f.blamed)) {
     // Something else ended it. Only an error may be a failure of the service's own.
     exits = exits.filter((f) => shown(f).exitCode !== 0 && !bySignal(f))
       .map((f) => ({ ...f, say: (cut) => `${f.say(cut)}, maybe only because the task ended` }));
@@ -512,7 +526,8 @@ function endOf(task, about) {
   }
   const { exitCode } = shown({ name: RUNNER }) || {};
   const what = (cut) => [
-    cut(explained(ownReason, withoutValues(ownReason, services))),
+    cut(withoutValues(ownReason, services)),
+    ofTask && explained(ofTask, cut(withoutValues(ofTask, services))),
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
     Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
@@ -778,7 +793,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // The task is read first: a job with no step after its task's end gets none.
       const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }, callMs()).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
       seen = shown || seen;
-      if (shown && hadCapacity(shown)) placed ??= now();
+      if (shown && hadMachine(shown)) placed ??= now();
       const lack = shown && !placed && lackOf(shown);
       if (!lack) end = endOf(shown, about) || end;
       const health = checkedIn(shown, checked);
@@ -787,7 +802,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // runner, for which all of them were healthy.
       if (shown && (shown.containers || []).some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING')) waiting = [];
       release();
-      unopened ||= notOpened(shown, services);
+      unopened ||= lack ? undefined : notOpened(shown, services);
       const job = await readJob().catch(() => null);
       if (cancelled(job)) return { handoff: 'cancelled' };
       if (started(job) && job.runner_id === runnerId) return { handoff: 'taken over' };

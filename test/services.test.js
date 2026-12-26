@@ -13,6 +13,7 @@ const { gunzipSync } = require('node:zlib');
 const { archive, jitConfig } = require('./patched-runner.js');
 const launcher = require('../functions/launcher.js');
 const { fakeTable } = require('./waiting-table.js');
+const machineCases = require('./machine-cases.js');
 const { createServices } = require('../functions/services.js');
 const sweeper = require('../functions/sweeper.js');
 const notifier = require('../functions/notifier.js');
@@ -909,6 +910,66 @@ for (const [what, given, why] of [
     assert.equal(t.logs.find((l) => l.handoff).why, why);
   });
 }
+
+for (const [sign, task, had] of machineCases) {
+  test(`a task stopped as a Spot interruption, with ${sign}, ${had ? 'fails its job: it was reclaimed' : 'is a shortage, and is tried again'}`, async () => {
+    const t = setup({ plan: withCache, timed: true, task: (_, n) => (n === 1 ? task : running), ...(had && { watch: Infinity }) });
+    await t.deliver();
+    assert.equal(t.of('runTask').length, had ? 1 : 2);
+    assert.deepEqual(t.logs.filter((l) => l.handoff).map((l) => l.handoff), [had ? 'failed' : 'taken over']);
+  });
+}
+
+// ECS may say why no machine came of a container too, or only there.
+const because = (stoppedReason, reason, ...more) => unplaced({ stoppedReason, containers: [{ name: 'runner', lastStatus: 'STOPPED' }, { name: 'cache', lastStatus: 'STOPPED', reason }, ...more] });
+test('a task whose container alone says that there was no capacity is a shortage, and is tried again', async () => {
+  for (const reason of [NO_CAPACITY, `ResourceError: ${NO_CAPACITY}`]) {
+    const t = setup({ plan: withCache, timed: true, task: (_, n) => (n < 3 ? because('Task failed to start', reason) : running) });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.failed(), '');
+    assert.equal(t.of('runTask').length, 3);
+    assert.deepEqual(wait(t.logs).map((l) => l.reason), [reason, reason]);
+  }
+});
+
+test('the account\'s limit is said once, and as its own, wherever ECS gives it', async () => {
+  const full = `${LIMIT_REACHED}.`;
+  const ended = 'The job\'s task ended before its first step: ';
+  for (const plan of [withCache, checked('cache')]) {
+    for (const [task, why] of [
+      [because(full, full), `${ended}${full} ${OWN}`],
+      [because(full, full, { name: 'other', reason: full }), `${ended}${full} ${OWN}`],
+      // One may be cut off, or go on.
+      [because(LIMIT_REACHED, full), `${ended}${full} ${OWN}`],
+      [because(full, LIMIT_REACHED), `${ended}${full} ${OWN}`],
+      [because('Task failed to start', full), `${ended}Task failed to start; ${full} ${OWN}`],
+    ]) {
+      const t = setup({ plan, timed: true, watch: Infinity, task });
+      assert.equal(await t.deliver(), 0);
+      assert.equal(t.failed(), why);
+      assert.equal(t.of('runTask').length, 1);
+    }
+  }
+});
+
+test('the container for the volumes is not blamed for a reason that is about the whole task', async () => {
+  const plan = { report: { services: [{ ...redis, volumes: ['data:/data'] }] } };
+  for (const task of [because('Task failed to start', NO_CAPACITY, { name: '0-volumes', reason: NO_CAPACITY }),
+    unplaced({ stopCode: 'SpotInterruption', stoppedReason: 'Your Spot Task was interrupted.', containers: [{ name: '0-volumes', reason: 'Your Spot Task was interrupted.' }] })]) {
+    const short = setup({ plan, timed: true, task: (_, n) => (n === 1 ? task : running) });
+    await short.deliver();
+    assert.deepEqual([short.failed(), short.of('runTask').length], ['', 2]);
+  }
+  const t = setup({ plan, timed: true, watch: Infinity, task: because(LIMIT_REACHED, LIMIT_REACHED, { name: '0-volumes', reason: LIMIT_REACHED }) });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: ${LIMIT_REACHED} ${OWN}`);
+});
+
+test('a service that ran and failed is still named beside a reason that is about the whole task', async () => {
+  const t = setup({ plan: checked('cache'), timed: true, watch: Infinity, task: unplaced({ stoppedReason: 'Task failed to start', containers: [{ name: 'runner' }, { name: 'cache', exitCode: 3, reason: LIMIT_REACHED }] }) });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: Task failed to start; ${LIMIT_REACHED} ${OWN}\ncache exited with code 3, maybe only because the task ended. Its log: ${logOf('cache')}`);
+});
 
 test('the line of a new attempt has the reason as ECS gave it, without the values of the services', async () => {
   for (const given of [{ run: (n) => (n === 1 ? refused(`${NO_CAPACITY} for s3cret`) : MADE) }, { task: (_, n) => (n === 1 ? unplaced({ stoppedReason: `${NO_CAPACITY} for s3cret` }) : running) }]) {

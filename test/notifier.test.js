@@ -3,6 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { createHandler } = require('../functions/notifier.js');
+const machineCases = require('./machine-cases.js');
 
 const T0 = Date.parse('2026-11-12T12:00:00Z');
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -350,11 +351,8 @@ for (const [why, tasks] of [
 // service job then waits for capacity, or is failed for the lack of it, by the launcher.
 const never = { lastStatus: 'STOPPED', containers: [{ name: 'runner', lastStatus: 'STOPPED' }, { name: 'db', lastStatus: 'STOPPED' }] };
 for (const [what, shown, reported] of [
-  ['a task that never had a machine', never, false],
+  ...machineCases.map(([sign, shown, had]) => [`a task with ${sign}`, shown, had]),
   ['a task that never had a machine, still taken down', { ...never, lastStatus: 'DEPROVISIONING' }, false],
-  ['a task that never had a machine, with that as its containers\' reason', { ...never, containers: [{ name: 'runner', lastStatus: 'STOPPED', reason: 'Capacity is unavailable at this time.' }] }, false],
-  ['a stopped task that had pulled its images', { ...never, pullStartedAt: new Date(T0) }, true],
-  ['a stopped task of which a container ran', { ...never, containers: [{ name: 'runner', lastStatus: 'STOPPED', exitCode: 143 }] }, true],
   ['a task whose services were starting', { lastStatus: 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }, { name: 'db', lastStatus: 'RUNNING' }] }, true],
 ]) {
   test(`${what}, stopped by ECS as a Spot interruption, is ${reported ? '' : 'not '}reported as a reclaim`, async () => {

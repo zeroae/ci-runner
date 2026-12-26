@@ -22,10 +22,9 @@ function appJwt(appId, pem, nowMs) {
 // keyed without the ci-runner: prefix.
 const tagsOf = (tags) => Object.fromEntries((tags || []).map((x) => [(x.Key ?? x.key).replace(/^ci-runner:/, ''), x.Value ?? x.value]));
 
-// Whether the task ever had a machine to lose. The launcher's service module has a
-// copy with more to it.
+// Whether the task ever had a machine to lose: a copy of the one in ./services.js.
 const hadMachine = (task) => Boolean(task.pullStartedAt) || ['ACTIVATING', 'RUNNING'].includes(task.lastStatus)
-  || (task.containers || []).some((c) => c.lastStatus === 'RUNNING' || Number.isInteger(c.exitCode));
+  || (task.containers || []).some((c) => c.lastStatus === 'RUNNING' || Number.isInteger(c.exitCode) || /^Cannot(?:Pull|Create|Start)ContainerError/.test(c.reason));
 
 const RECLAIMED_TITLE = 'Spot capacity reclaimed: re-run this job';
 const SURVIVED_TITLE = 'The job finished despite the Spot reclaim warning';
