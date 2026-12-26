@@ -346,6 +346,25 @@ for (const [why, tasks] of [
   });
 }
 
+// ECS gives SpotInterruption also to a task for which there was no Spot capacity. A
+// service job then waits for capacity, or is failed for the lack of it, by the launcher.
+const never = { lastStatus: 'STOPPED', containers: [{ name: 'runner', lastStatus: 'STOPPED' }, { name: 'db', lastStatus: 'STOPPED' }] };
+for (const [what, shown, reported] of [
+  ['a task that never had a machine', never, false],
+  ['a task that never had a machine, still taken down', { ...never, lastStatus: 'DEPROVISIONING' }, false],
+  ['a task that never had a machine, with that as its containers\' reason', { ...never, containers: [{ name: 'runner', lastStatus: 'STOPPED', reason: 'Capacity is unavailable at this time.' }] }, false],
+  ['a stopped task that had pulled its images', { ...never, pullStartedAt: new Date(T0) }, true],
+  ['a stopped task of which a container ran', { ...never, containers: [{ name: 'runner', lastStatus: 'STOPPED', exitCode: 143 }] }, true],
+  ['a task whose services were starting', { lastStatus: 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }, { name: 'db', lastStatus: 'RUNNING' }] }, true],
+]) {
+  test(`${what}, stopped by ECS as a Spot interruption, is ${reported ? '' : 'not '}reported as a reclaim`, async () => {
+    const { handler, gh, logs } = setup({ inst: null, tasks: [{ ...task(TASK_TAGS), ...shown }], gh: fakeGitHub({ jobs: [TASK_JOB] }) });
+    await handler(TASK_EVENT);
+    assert.equal(gh.keys().includes('POST /repos/zeroae/app/check-runs'), reported);
+    if (!reported) assert.deepEqual(logs, ['ignored 0f1e2d3c4b5a69788796a5b4c3d2e1f0: AWS had no Spot capacity for it, so its runner never started']);
+  });
+}
+
 // A task's runner is named for its launch job too, so the same rules hold.
 
 for (const [why, job] of [
