@@ -1,9 +1,9 @@
 diff --git a/src/Runner.Listener/Handoff.cs b/src/Runner.Listener/Handoff.cs
 new file mode 100644
-index 0000000..d482335
+index 0000000..ba10914
 --- /dev/null
 +++ b/src/Runner.Listener/Handoff.cs
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,248 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -33,6 +33,7 @@ index 0000000..d482335
 +    //   failed   (theirs) report the job failed with this file's text; written elsewhere, then renamed
 +    //   done     (theirs) the task has taken over: stop renewing and exit
 +    //   stopped  (ours)   the job is no longer held here
++    // CI_TASK_ARCH, x64 or arm64, is the architecture of that task, if it can differ from this runner's.
 +    // With CI_RESUME_JOB=1, the runner takes the job in .assigned-job as if GitHub had just sent it.
 +    internal sealed class Handoff
 +    {
@@ -195,7 +196,7 @@ index 0000000..d482335
 +            var runner = new DictionaryContextData
 +            {
 +                ["os"] = new StringContextData(VarUtil.OS),
-+                ["arch"] = new StringContextData(VarUtil.OSArchitecture),
++                ["arch"] = new StringContextData(TaskArchitecture()),
 +                ["name"] = new StringContextData(runnerName),
 +                ["tool_cache"] = new StringContextData(TaskToolCache),
 +                ["temp"] = new StringContextData($"{work}/{Constants.Path.TempDirectory}"),
@@ -222,6 +223,19 @@ index 0000000..d482335
 +            }
 +
 +            return result;
++        }
++
++        // As `runner.arch` gives it in the task.
++        private static string TaskArchitecture()
++        {
++            var told = Environment.GetEnvironmentVariable("CI_TASK_ARCH");
++            return told switch
++            {
++                null or "" => VarUtil.OSArchitecture,
++                "x64" => "X64",
++                "arm64" => "ARM64",
++                _ => throw new InvalidOperationException($"CI_TASK_ARCH is '{told}', and must be x64 or arm64"),
++            };
 +        }
 +
 +        // Set as a secret, or as a variable if there is no such secret.
@@ -433,10 +447,10 @@ index a3693f8..9d33314 100644
                                      runOnceJobCompleted = true;
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..594f345
+index 0000000..3768f32
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,689 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -491,6 +505,7 @@ index 0000000..594f345
 +        {
 +            Environment.SetEnvironmentVariable("CI_HANDOFF_DIR", null);
 +            Environment.SetEnvironmentVariable("CI_RESUME_JOB", null);
++            Environment.SetEnvironmentVariable("CI_TASK_ARCH", null);
 +            Directory.Delete(_dir, true);
 +        }
 +
@@ -605,6 +620,38 @@ index 0000000..594f345
 +                "Linux", VarUtil.OSArchitecture, "ci-runner-1", "self-hosted", expected, "/home/runner/_work/_temp", "/opt/hostedtoolcache",
 +                "/home/runner/_work/example", "/home/runner/_work/example/example", "tests", "99",
 +            }, names.Select(x => (string)report["services"][0]["env"][x]));
++        }
++
++        // The task may have another architecture than the launcher, which then says so.
++        [Theory]
++        [InlineData("x64", "X64")]
++        [InlineData("arm64", "ARM64")]
++        [InlineData("", null)]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task EnvSeesTheArchitectureOfTheTask(string told, string expected)
++        {
++            Environment.SetEnvironmentVariable("CI_TASK_ARCH", told);
++
++            var report = await ReportAsync(Map(("db", Map(("image", Text("postgres:17")), ("env", Map(("ARCH", Expr("runner.arch"))))))));
++
++            Assert.Equal(JTokenType.Null, report["error"].Type);
++            Assert.Equal(expected ?? VarUtil.OSArchitecture, (string)report["services"][0]["env"]["ARCH"]);
++        }
++
++        [Theory]
++        [InlineData("amd64")]
++        [InlineData("ARM64")]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AnArchitectureItDoesNotKnowIsAnError(string told)
++        {
++            Environment.SetEnvironmentVariable("CI_TASK_ARCH", told);
++
++            var report = await ReportAsync(Map(("db", Map(("image", Text("postgres:17"))))));
++
++            Assert.Empty(report["services"]);
++            Assert.Equal($"CI_TASK_ARCH is '{told}', and must be x64 or arm64", (string)report["error"]);
 +        }
 +
 +        [Fact]
