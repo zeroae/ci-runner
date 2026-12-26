@@ -13,6 +13,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { skip, startEmulator, network, taskDefinition } = require('./aws-emulator.js');
 const launcher = require('../functions/launcher.js');
+const { fakeTable } = require('./waiting-table.js');
 const sweeper = require('../functions/sweeper.js');
 const notifier = require('../functions/notifier.js');
 
@@ -115,6 +116,7 @@ function fakeGitHub(runners = [], job = {}) {
 async function launch(now = Date.now) {
   const logs = [];
   const h = launcher.createHandler({
+    dynamodb: fakeTable(),
     secret, fetch: fakeGitHub().fetch, ecs, ec2: {}, sqs: { sendMessage: async () => ({}) }, now, env, log: (l) => logs.push(l),
   });
   const body = JSON.stringify({

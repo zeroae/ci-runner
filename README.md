@@ -39,10 +39,11 @@ one size label and one architecture label: neither has a default, so a job
 without them waits for a runner that never comes. A job that used to name only
 its capacity got 4 vCPUs and `x64`; add `ci-cpu-4` and `x64` to keep that shape.
 
-The CI runners hold at most 24 Spot, 8 On-Demand, 48 Fargate Spot and 8
-Fargate On-Demand vCPUs at once, across all repos (six, two, twelve and two
-`ci-cpu-4` runners). A job that would go over that waits in
-a queue until enough finish. If an EC2 Spot reclaim kills
+The CI runners hold at most 128 Spot, 8 On-Demand, 112 Fargate Spot and 8
+Fargate On-Demand vCPUs at once, across all repos (32, two, 28 and two
+`ci-cpu-4` runners). A job that would go over that waits until enough finish, and
+waiting jobs start in the order they came: a small one doesn't overtake a large
+one on the same capacity. If an EC2 Spot reclaim kills
 a job, a failed check run named `ci-runner / <job name>` appears on its
 commit. Nothing retries it automatically: a person re-runs it.
 

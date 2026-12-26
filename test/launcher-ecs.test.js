@@ -7,6 +7,7 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { skip, startEmulator, network, taskDefinition } = require('./aws-emulator.js');
 const { createHandler } = require('../functions/launcher.js');
+const { fakeTable } = require('./waiting-table.js');
 
 let aws;
 const ecsCall = (op, input) => aws.ecs(op, input);
@@ -62,6 +63,7 @@ const { privateKey } = require('node:crypto').generateKeyPairSync('rsa', { modul
 function launcher(gh) {
   const logs = [];
   const handler = createHandler({
+    dynamodb: fakeTable(),
     secret: { get: async () => ({ app_id: 42, private_key: privateKey.export({ type: 'pkcs1', format: 'pem' }) }) },
     fetch: gh.fetch, ecs, ec2: {}, sqs: { sendMessage: async () => ({}) }, now: Date.now, env, log: (l) => logs.push(l),
   });
