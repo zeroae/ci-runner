@@ -746,7 +746,7 @@ What it does, in order:
    runner's configuration, and a link to `task.tar.gz`, signed for 15 minutes.
 6. Checks that GitHub still has the job in progress on this runner, then calls
    `RunTask`. A job cancelled by then gets no task. If ECS has no capacity, it does
-   steps 5 and 6 again for up to 5 minutes ("Waiting for capacity", below).
+   this step again for up to 5 minutes ("Waiting for capacity", below).
 7. Looks at the task and the job every 3 s until a step has started on this
    runner. Until then the patched runner keeps renewing the job. It is told to
    release its session once ECS has a machine for the task, and, if a service has a
@@ -783,7 +783,7 @@ GitHub never queues an accepted job again, so the launcher waits it out.
   after the first. One made by then may still get its capacity until 60 s after its
   own start. After that the job fails with a message that names the
   capacity, says how often and for how long it was asked for, and names `other` if there
-  is one. If something else ended the wait, such as throttling, the job's secret or the launcher's time,
+  is one. If something else ended the wait, such as throttling or the launcher's time,
   the message adds what went wrong last. The launcher never moves a job itself.
 - **Never two tasks.** Each attempt has a client token of its own, `<stamp>-<job
   id>-<n>`; ECS answers a token it knows with what it did the first time, a refusal
@@ -799,12 +799,11 @@ GitHub never queues an accepted job again, so the launcher waits it out.
 - A new attempt waits until `DescribeTasks` shows the earlier task as `STOPPED`, which
   ECS documents as its end. In `DEPROVISIONING` its network is still taken down. While ECS can't be read, there is no
   new attempt.
-- Before each attempt the secret is written again with a new link, and then the job is read
-  from GitHub again. The link is signed for as long as the launcher can run, so it can't end
-  before the launcher stops waiting for the task. It also ends with the temporary
-  credentials that signed it, and a new one does not get newer credentials: Lambda gives
-  them to a copy of the launcher in its environment, and nothing is known to change them
-  during a run. No task can be starting from the secret when it is written.
+- Before each attempt the job is read from GitHub again. The secret is written once, for
+  all attempts: its link is signed for 15 minutes, as long as the launcher can run, so its
+  time can't run out while the launcher waits for a task. The link also ends with the
+  temporary credentials that sign it. The launcher has the same ones for its whole run, so
+  signing it again later would not make it last longer.
 - A read of the job that fails costs only time: there is no new attempt without a good one,
   but the launcher goes on reading until the 5 minutes end. Before the first attempt, 10
   failed reads fail the job.

@@ -75,10 +75,9 @@ const MSG = {
 // way as the error `lost`, after ECS did `made`, if that is given. As ECS does, a client
 // token that is used again gets its first answer again. `listed` is what it lists as
 // started by the job stack, if not that, and `late` the list from which on it shows it.
-// `secretFails` tells, by its number, whether a write of the job's secret fails.
 // GitHub also answers 502 to every read of the job while `outage`, given the seconds that
 // went by since the first request for its task, says so; with 'missing', it answers 404.
-function setup({ outage = () => false, secretFails = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0 } = {}) {
+function setup({ outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0 } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -90,7 +89,6 @@ function setup({ outage = () => false, secretFails = () => false, plan = {}, wat
   const job = { status: 'queued', steps: [] };
   let clock = T0 + spent;
   let reads = 0;
-  let links = 0;
   const left = () => T0 + LIMIT - clock;
   const timeLeft = remaining || (timed ? left : () => LIMIT);
   // A call that isn't given a time ends after 30 s for GitHub, and never for ECS.
@@ -203,7 +201,7 @@ function setup({ outage = () => false, secretFails = () => false, plan = {}, wat
   const launchServiceJob = createServices({
     s3: {
       get: async (key, ms = Infinity) => { call('s3.get', key); hang(ms, hangs.aws); if (!(key in objects)) throw new Error('NoSuchKey'); return Buffer.from(objects[key]); },
-      link: async (key, seconds) => { links++; return `https://signed.example/${key}?for=${seconds}${links > 1 ? `&n=${links}` : ''}`; },
+      link: async (key, seconds) => `https://signed.example/${key}?for=${seconds}`,
     },
     cloudformation: {
       createStack: async (i, ms = Infinity) => { call('createStack', i); hang(ms, hangs.aws); if (stack[0] instanceof Error) throw stack[0]; return {}; },
@@ -221,11 +219,7 @@ function setup({ outage = () => false, secretFails = () => false, plan = {}, wat
         { LogicalResourceId: 'TaskDefinition', ResourceStatus: 'CREATE_IN_PROGRESS' },
       ] }),
     },
-    jobSecret: { put: async (i, ms = Infinity) => {
-      call('putSecret', i);
-      hang(ms, hangs.aws);
-      if (secretFails(of('putSecret').length)) throw awsError('InternalServiceError', 500, 'An error occurred on the server side.');
-    } },
+    jobSecret: { put: async (i, ms = Infinity) => { call('putSecret', i); hang(ms, hangs.aws); } },
     ecs, env: ENV, tmp,
     // A wait takes a moment. If the test needs time to pass, it takes none and the
     // clock moves on, but not while the patched runner has something to do.
@@ -941,7 +935,6 @@ test('a wait for capacity that ends for another reason still says that there was
     [{ run: (n) => { if (n < 4) return refused(); throw lost; } }, 'ECS did not say whether it started the job\'s task: Service Unavailable'],
     // A job stack that took long leaves less time than the 5 minutes.
     [{ run: refused(), spent: 700e3 }, 'no time left to start the task'],
-    [{ run: refused(), secretFails: (n) => n === 3 }, 'An error occurred on the server side'],
   ]) {
     const t = setup({ plan: withCache, timed: true, watch: Infinity, ...given });
     assert.equal(await t.deliver(), 0);
@@ -1219,17 +1212,14 @@ test('the patched runner keeps its session until ECS has a machine for the task'
   }
 });
 
-test('each attempt has a new link to the runner\'s archive, in the one secret of the job', async () => {
-  // How long each link is needed for: from its signing to the end of its attempt.
+test('every attempt starts from the one secret, written once, whose link lasts as long as the launcher can run', async () => {
   const t = setup({ plan: withCache, timed: true, run: (n) => (n < 3 ? refused() : MADE) });
   await t.deliver();
-  const puts = t.of('putSecret');
-  assert.deepEqual([...new Set(puts.map((p) => p.SecretId))], ['arn:secret']);
-  assert.equal(new Set(puts.map((p) => runnerEntry(p).archive)).size, 3);
-  // Written before each request, and never between a request and its answer.
-  assert.deepEqual(t.calls.map(([op]) => op).filter((op) => ['putSecret', 'runTask'].includes(op)), ['putSecret', 'runTask', 'putSecret', 'runTask', 'putSecret', 'runTask']);
-  const { archive: first, ...rest } = runnerEntry(puts[0]);
-  for (const p of puts) { const { archive: link, ...same } = runnerEntry(p); assert.deepEqual(same, rest); }
+  assert.deepEqual(t.calls.map(([op]) => op).filter((op) => ['putSecret', 'runTask'].includes(op)), ['putSecret', 'runTask', 'runTask', 'runTask']);
+  // So it can't end before a task that the launcher still waits for has used it.
+  const [, limit] = /FunctionName: !Sub "\$\{AWS::StackName\}-launcher"[^]*?\n {6}Timeout: (\d+)/.exec(fs.readFileSync(path.join(__dirname, '../template.yaml'), 'utf8'));
+  const [, seconds] = /\?for=(\d+)$/.exec(runnerEntry(t.of('putSecret')[0]).archive);
+  assert.ok(Number(seconds) >= Number(limit), `${seconds} s of at least ${limit}`);
 });
 
 test('the services have 6 minutes from when their task has its machine, however long ECS took to find one', async () => {

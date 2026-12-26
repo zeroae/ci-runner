@@ -59,8 +59,10 @@ const LAST_CALL_MS = 5e3;
 // What reporting a job failed leaves for reading what GitHub made of it.
 const REPORTED_MARGIN_MS = 25e3;
 // The signed link to the task's archive is used as soon as the task's runner starts,
-// once the services are healthy. It is signed in the launcher's own run, and lasts as
-// long as that may take, so it can't end before the launcher stops waiting for the task.
+// once the services are healthy. One serves every attempt: it is signed in the launcher's
+// own run and for as long as that may take, so its time can't run out while the launcher
+// waits for the task. It also ends with the credentials that sign it, but the launcher
+// has the same ones for its whole run, so a later link would last no longer.
 const LINK_SECONDS = 15 * 60;
 
 // The tags a job stack takes from its task's: they name the main stack, and the
@@ -1016,10 +1018,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (refused) throw new Error(refused);
       const { services } = report;
       const archive = `versions/${version}/task.tar.gz`;
-      const newSecret = async () => secretOf(held.bootstrap(await s3.link(archive, LINK_SECONDS)), services);
       // Before the stack is made: it may be too large.
-      let secret = await newSecret();
+      const secret = secretOf(held.bootstrap(await s3.link(archive, LINK_SECONDS)), services);
       const stack = await createJobStack(stackName, services, request, timed);
+      await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
 
       // Before each request: a job cancelled or lost meanwhile gets no task, so this throws.
       // While the job waits for ECS, until `end`, a read that fails costs only time: there
@@ -1050,14 +1052,6 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       for (;;) {
         const last = first + SHORTAGE_MS;
         if (lack && now() >= last) throw short();
-        // A new link for each attempt. No task starts from the secret now: the attempt
-        // before made none, or has ended.
-        try {
-          if (lack) secret = await newSecret();
-          await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
-        } catch (e) {
-          throw lack ? short(String(e.message || e)) : e;
-        }
         const stopped = await check(lack && last);
         if (stopped) throw lack ? short(stopped) : new Error(stopped);
         if (lack && now() >= last) throw short();
