@@ -775,18 +775,23 @@ GitHub never queues an accepted job again, so the launcher waits it out.
   ways: `RunTask` answers `Capacity is unavailable at this time`, or ECS stops the
   task before it ever had a machine, for that reason or as `SpotInterruption`, which
   [AWS gives](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/spot-interruption-errors.html)
-  for no Spot capacity as well as for a reclaim. Any other reason fails the job at
+  for no Spot capacity as well as for a reclaim. The task may also say only
+  `Task failed to start`, and one of its containers the reason. Any other reason fails the job at
   once: a wrong image, or one the launcher doesn't know, as ECS gave it. The account's own vCPU limit does
   too, and the message says that it is the account's.
 - A new attempt starts 15 s after the last one ended, and none later than 5 minutes
   after the first. One made by then may still get its capacity until 60 s after its
   own start. After that the job fails with a message that names the
-  capacity, and `other` if there is one. The launcher never moves a job itself.
+  capacity, says how often and for how long it was asked for, and names `other` if there
+  is one. If something else ended the wait, such as throttling or the launcher's time,
+  the message adds what went wrong last. The launcher never moves a job itself.
 - **Never two tasks.** Each attempt has a client token of its own, `<stamp>-<job
   id>-<n>`; ECS answers a token it knows with what it did the first time, a refusal
   too. After a timeout, a 5xx, a `ConflictException` or a request that was cut off, there may be a
   task, so the launcher sends the same request with the same token, until ECS says.
-  Throttling is a clear no, and is sent again the same way. If ECS never says, the job
+  Throttling is a clear no: the request is sent again the same way, but not later than 5
+  minutes after the first one. Only a repeat after an uncertain answer may be, since it is no
+  new attempt. If ECS never says, the job
   fails, and the launcher looks for the task by its `startedBy`, the job stack's name,
   and stops it, or logs in `unstopped` that it found none. The client for this has
   the SDK's own retries off: they keep the token, but their last answer could
@@ -794,25 +799,33 @@ GitHub never queues an accepted job again, so the launcher waits it out.
 - A new attempt waits until `DescribeTasks` shows the earlier task as `STOPPED`, which
   ECS documents as its end. In `DEPROVISIONING` its network is still taken down. While ECS can't be read, there is no
   new attempt.
-- Before each attempt the job is read from GitHub again, and the secret is written
-  again with a new link. The link ends with the launcher's temporary credentials, however long it was signed for, so
-  each is only as old as its attempt. No task can be starting from the secret then.
-- `hadCapacity()` tells when ECS has a machine: `pullStartedAt` is set, the task is
-  `ACTIVATING` or `RUNNING`, or one of its containers has run. `PENDING` alone doesn't
-  say it. Only then may the patched runner release its session, so until then GitHub
+- Before each attempt the secret is written again with a new link, and then the job is read
+  from GitHub again. The link ends with the launcher's temporary credentials, however long it was signed for, so
+  each attempt has its own. No task can be starting from the secret then.
+- A read of the job that fails costs only time: there is no new attempt without a good one,
+  but the launcher goes on reading until the 5 minutes end. Before the first attempt, 10
+  failed reads fail the job.
+- `hadMachine()` tells when ECS has a machine: `pullStartedAt` is set, the task is
+  `ACTIVATING` or `RUNNING`, or one of its containers has run, or could not be pulled,
+  created or started. Any other reason of a container doesn't say it, nor does `PENDING`
+  alone. The notifier has a copy. Only then may the patched runner release its session, so until then GitHub
   can tell it of a cancellation, which ends the wait at once.
 - All attempts share one job stack and one version of the patched runner.
 
 **The launcher's 900 s**, the most Lambda allows, for a service job:
 
-| Part | At most |
+| Part | Allowed for |
 |---|---|
-| The job stack and the secret | 30 s |
+| The job stack and the secret | 30 s (about 10 s usual) |
 | From the first attempt to the last | 300 s |
 | The last attempt gets its capacity | 60 s |
 | Its services become healthy | 360 s |
 | Failing the job and stopping its task | 65 s |
 | **Total** | 815 s |
+
+Nothing holds the job stack to its 30 s: the launcher waits for it until 90 s before its
+own end, and then fails the job. What it takes beyond them comes off the 85 s to spare,
+then off the services' time, and at worst off the wait for capacity.
 
 The other 85 s are for GitHub to hand the job over, which takes seconds, and for an
 uncertain answer to the last attempt, 60 s at most. A hand-over at its worst takes 210 s (180 s until the launcher
@@ -862,6 +875,8 @@ log stream, made of the region, the log group and the stream only.
 - One without a health check that exits is left out, since it may be a one-off that
   prepares files. If ECS gives a reason, such as `OutOfMemoryError`, it is told of, with
   a word that this by itself doesn't fail the job.
+- A reason about the whole task, a lack of capacity or the account's limit, is told once
+  and blames no service, though ECS may give it for a container.
 - If something else ended the task, such as a wrong image, a service with a health check
   that exited with an error is told of too, "maybe only because the task ended".
 
@@ -1001,7 +1016,8 @@ For each event it:
    `ci-runner:stack=<stack>`, `ci-runner:head-sha`, `ci-runner:job-id` and a
    `ci-runner:repo` in `GITHUB_ORG`: the launcher's tags. An instance from
    `make hand-launch` or a task run by hand has no job tags and is ignored,
-   as is a task whose tags are gone. A task that never had a machine is ignored too:
+   as is a task whose tags are gone. A task that never had a machine (`hadMachine()`, as in
+   the launcher) is ignored too:
    ECS stops one with the same `SpotInterruption` when it has no Spot capacity for it
    ("Waiting for capacity", above).
 2. Signs an App JWT, finds the repo's installation

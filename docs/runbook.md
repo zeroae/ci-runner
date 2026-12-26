@@ -336,8 +336,13 @@ notifier's log for a line `reported <instance or task id>: <repo> job <id>`
 CI runner ran no job when the warning came. An instance from `make hand-launch`,
 or a task run by hand, carries no job tags, so the notifier ignores it and logs
 `ignored: <instance> is no job instance of this stack` (`... no job task
-...` for a task). A task's stop code is in `describe-tasks` (below):
-`SpotInterruption` is a reclaim. A job that sits
+...` for a task). A line `ignored <id>: AWS had no Spot capacity for it, so its runner
+never started` means the task never had a machine, so nothing was reclaimed: the launcher
+tries a service job again ("Read the logs", below). A task's stop code is in
+`describe-tasks` (below): `SpotInterruption` is a reclaim if the task ever had a machine
+(it has a `pullStartedAt`, or a container with an exit code or a
+`Cannot...ContainerError`), and otherwise means that
+there was no Spot capacity for it. A job that sits
 *Waiting for a runner* is not lost: see [traps.md](traps.md), then the launcher's
 log.
 
@@ -403,7 +408,7 @@ insights 'filter handoff in ["failed", "not seen"] | fields @timestamp, repo, jo
 ```
 
 To count the shortages of capacity: how many jobs met one, how often each asked again,
-and the longest wait; and how many of them ran out of time:
+and the longest wait; and how many of them failed for it:
 
 ```bash
 insights 'filter ispresent(no_capacity) | stats count_distinct(job_id) as jobs, count(*) as retries, max(waited_s) as longest_s by no_capacity, bin(1d)'
