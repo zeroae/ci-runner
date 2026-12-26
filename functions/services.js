@@ -61,8 +61,9 @@ const REPORTED_MARGIN_MS = 25e3;
 // The signed link to the task's archive is used as soon as the task's runner starts,
 // once the services are healthy. One serves every attempt: it is signed in the launcher's
 // own run and for as long as that may take, so its time can't run out while the launcher
-// waits for the task. It also ends with the credentials that sign it, but the launcher
-// has the same ones for its whole run, so a later link would last no longer.
+// waits for the task. It also ends with the credentials that sign it. The SDK takes those
+// from the launcher's environment, which nothing is known to change during a run, so a
+// later link would last no longer.
 const LINK_SECONDS = 15 * 60;
 
 // The tags a job stack takes from its task's: they name the main stack, and the

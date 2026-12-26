@@ -802,8 +802,9 @@ GitHub never queues an accepted job again, so the launcher waits it out.
 - Before each attempt the job is read from GitHub again. The secret is written once, for
   all attempts: its link is signed for 15 minutes, as long as the launcher can run, so its
   time can't run out while the launcher waits for a task. The link also ends with the
-  temporary credentials that sign it. The launcher has the same ones for its whole run, so
-  signing it again later would not make it last longer.
+  temporary credentials that sign it. The SDK takes those from the launcher's environment,
+  which nothing is known to change during a run, so signing it again later would not make
+  it last longer.
 - A read of the job that fails costs only time: there is no new attempt without a good one,
   but the launcher goes on reading until the 5 minutes end. Before the first attempt, 10
   failed reads fail the job.
