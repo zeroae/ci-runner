@@ -59,9 +59,8 @@ const LAST_CALL_MS = 5e3;
 // What reporting a job failed leaves for reading what GitHub made of it.
 const REPORTED_MARGIN_MS = 25e3;
 // The signed link to the task's archive is used as soon as the task's runner starts,
-// once the services are healthy. Each attempt gets a new one, so it must outlast one
-// attempt only, with the wait for GitHub to be readable before it: at most
-// SHORTAGE_MS + LATE_MS + SERVICES_MS.
+// once the services are healthy. It is signed in the launcher's own run, and lasts as
+// long as that may take, so it can't end before the launcher stops waiting for the task.
 const LINK_SECONDS = 15 * 60;
 
 // The tags a job stack takes from its task's: they name the main stack, and the
@@ -1053,8 +1052,12 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         if (lack && now() >= last) throw short();
         // A new link for each attempt. No task starts from the secret now: the attempt
         // before made none, or has ended.
-        if (lack) secret = await newSecret();
-        await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
+        try {
+          if (lack) secret = await newSecret();
+          await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
+        } catch (e) {
+          throw lack ? short(String(e.message || e)) : e;
+        }
         const stopped = await check(lack && last);
         if (stopped) throw lack ? short(stopped) : new Error(stopped);
         if (lack && now() >= last) throw short();

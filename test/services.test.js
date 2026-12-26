@@ -75,9 +75,10 @@ const MSG = {
 // way as the error `lost`, after ECS did `made`, if that is given. As ECS does, a client
 // token that is used again gets its first answer again. `listed` is what it lists as
 // started by the job stack, if not that, and `late` the list from which on it shows it.
+// `secretFails` tells, by its number, whether a write of the job's secret fails.
 // GitHub also answers 502 to every read of the job while `outage`, given the seconds that
 // went by since the first request for its task, says so; with 'missing', it answers 404.
-function setup({ outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0 } = {}) {
+function setup({ outage = () => false, secretFails = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0 } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -220,7 +221,11 @@ function setup({ outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN
         { LogicalResourceId: 'TaskDefinition', ResourceStatus: 'CREATE_IN_PROGRESS' },
       ] }),
     },
-    jobSecret: { put: async (i, ms = Infinity) => { call('putSecret', i); hang(ms, hangs.aws); } },
+    jobSecret: { put: async (i, ms = Infinity) => {
+      call('putSecret', i);
+      hang(ms, hangs.aws);
+      if (secretFails(of('putSecret').length)) throw awsError('InternalServiceError', 500, 'An error occurred on the server side.');
+    } },
     ecs, env: ENV, tmp,
     // A wait takes a moment. If the test needs time to pass, it takes none and the
     // clock moves on, but not while the patched runner has something to do.
@@ -916,14 +921,15 @@ test('a job whose GitHub can\'t be read until the 5 minutes end is failed for th
 });
 
 test('a job cancelled while GitHub can\'t be read and there is no capacity ends promptly', async () => {
-  for (const hangs of [undefined, {}]) {
+  // A cancellation is noticed once the read under way has ended, and then read from GitHub.
+  for (const [most, hangs] of [[10, { from: 0 }], [35, { from: LIMIT - 60e3, slow: true }]]) {
     let at;
-    const t = setup({ plan: { ...withCache, cancelled: 'cancel' }, timed: true, run: refused(), hangs: { from: 0, ...hangs }, outage: (s) => {
+    const t = setup({ plan: { ...withCache, cancelled: 'cancel' }, timed: true, run: refused(), hangs, outage: (s) => {
       if (s > 100 && !at) { at = t.waited(); fs.writeFileSync(t.file('cancel'), ''); }
       return s > 20 && t.saw().at(-1) !== 'cancelled';
     } });
     await t.deliver();
-    assert.ok(t.waited() - at <= 10, `${t.waited() - at} s`);
+    assert.ok(t.waited() - at <= most, `${t.waited() - at} s`);
     assert.equal(t.logs.at(-1).handoff, 'cancelled');
   }
 });
@@ -935,6 +941,7 @@ test('a wait for capacity that ends for another reason still says that there was
     [{ run: (n) => { if (n < 4) return refused(); throw lost; } }, 'ECS did not say whether it started the job\'s task: Service Unavailable'],
     // A job stack that took long leaves less time than the 5 minutes.
     [{ run: refused(), spent: 700e3 }, 'no time left to start the task'],
+    [{ run: refused(), secretFails: (n) => n === 3 }, 'An error occurred on the server side'],
   ]) {
     const t = setup({ plan: withCache, timed: true, watch: Infinity, ...given });
     assert.equal(await t.deliver(), 0);
