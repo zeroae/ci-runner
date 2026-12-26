@@ -57,6 +57,10 @@ _Avoid_: reassignment, takeover
 The most vCPUs that the CI runners of one capacity may hold at once. A job that would go over it waits.
 _Avoid_: "cap" in prose (that was the old runner count). The parameters that set the budgets are still named `*VcpuCap` (`SpotVcpuCap`, `OnDemandVcpuCap`, `FargateSpotVcpuCap`, `FargateVcpuCap`).
 
+**Waiting line**:
+The jobs that wait for room in one capacity's **vCPU budget**, in the order they came, and the launches whose machine isn't listed yet. Each has a **place** in it. A job launches only when there is room for it, for every job before it and for every such launch.
+_Avoid_: queue (the SQS queue, which keeps no order), priority
+
 **Spot reclaim**:
 AWS taking back Spot capacity, EC2 or Fargate, while a job runs. The job is lost, unless it finishes inside AWS's 2-minute warning, and a lost job is reported as a reclaim on its commit.
 
