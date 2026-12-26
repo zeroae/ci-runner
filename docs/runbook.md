@@ -541,7 +541,11 @@ The **patched runner** is GitHub's runner with our patch, for service jobs
 stack's bucket `RunnerBucketName`. The object `live` names the one in use, and
 `candidate` the one under test, which only the canary repo's service jobs use.
 None of this deploys the stack. Publishing needs Docker, for the .NET SDK, and
-works from an x64 or an arm64 machine.
+works from an x64 or an arm64 machine: either builds a version for both.
+
+**`make runner-test` and `make runner-publish` test only the architecture of the machine
+they run on.** The weekly update and a pull request test both, each on a machine of its
+own.
 
 **GitHub sets a deadline.** It stops giving jobs to a runner 63 days after a
 newer version is available, or sooner for a critical security fix. The weekly
@@ -736,7 +740,9 @@ this order:
 
 ### Publish by hand
 
-Build, test and publish a version, in about 6 minutes. Nobody uses it yet:
+Build, test and publish a version, in about 7 minutes. Nobody uses it yet. The tests
+cover only your machine's architecture. To test the other one too, run `make runner-test`
+on a machine of that one, or let `make runner-update` do it all:
 
 ```bash
 make runner-publish                    # GitHub's newest release; ends with "published: <version>"
@@ -751,7 +757,7 @@ version is never overwritten: publishing it again is refused, by the script
 and by the bucket's policy.
 
 **Trace a version, or build it again.** Each one keeps the GitHub release it was
-built from, with its commit and the archive's checksum. `build.sh` takes that record
+built from, with its commit and the checksum of each architecture's archive. `build.sh` takes that record
 and builds from exactly the same. Check out the commit of this repo that made the
 hash first; `build.sh version` shows it:
 
@@ -762,6 +768,9 @@ RECORD=$($AWS s3 cp "s3://$RUNNERS/versions/<version>/release.json" -)
 patched-runner/build.sh version "$RECORD"
 patched-runner/build.sh build "$RECORD"
 ```
+
+`this record is from before versions had an arm64 archive` means that you are on a newer
+commit than the one that made the version: check that one out.
 
 If the patch no longer applies, or a test fails, nothing is published and the
 live version stays. "Mend the patch" above says how to go on.
@@ -852,6 +861,8 @@ On a version made from `main` as it was before [#92](https://github.com/zeroae/c
 (merged on 2026-12-25), a job whose
 services set `env:`, `options:`, `command:`, `entrypoint:` or `volumes:` fails before its
 first step, and so does the proof.
+
+A version from before there was an `arm64` archive serves `x64` service jobs as ever.
 
 Going back marks the version you leave as **refused**: the weekly update never makes
 it live again. The mark is on that exact version, so a new GitHub release or a change

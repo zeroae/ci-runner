@@ -996,8 +996,8 @@ prove or roll back the patched runner" has the commands.
   `HandoffL0.cs`, inside GitHub's own suite.
 - **`start.py`** and **`hook.js`** run in the task (below).
 - **`build.sh`** makes a version, of GitHub's newest full release or of one it is
-  given. It asks GitHub for the release's commit and its x64 archive's SHA-256,
-  and checks both. It also says whether `main` has newer ones of the files that decide
+  given. It asks GitHub for the release's commit and the SHA-256 of its x64 and arm64
+  archives, and checks them all. A machine of either architecture builds both. It also says whether `main` has newer ones of the files that decide
   a version. **`publish.sh`** publishes a version, which moves no pointer,
   and moves the pointers.
 - **`prove.js`** proves a version, **`update.js`** decides what the weekly
@@ -1009,19 +1009,25 @@ prove or roll back the patched runner" has the commands.
   Makefile, the S3 emulator's), it runs only the scripts' tests, so a GitHub
   release that our patch doesn't fit can't fail them.
 
-**A version** is two archives, because the listener runs without the worker and
-is a quarter of the size, and a record of the release. Everything in the archives
+**A version** serves both architectures: an archive for the launcher, which is `x64`,
+one for the task on each architecture, and a record of the release they all come from.
+The launcher has its own because the listener runs without the worker and is a quarter
+of the size. Each architecture has its own listener, built for it. Everything in the archives
 is GitHub's own build, but for our `Runner.Listener.dll` and `handoff/`:
 
 | Object in `RunnerBucketName` | Holds |
 |---|---|
 | `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
-| `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
-| `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256}`, the last of the x64 archive. `build.sh` takes this JSON in place of a release, and then builds from exactly that. The versions made before the weekly update have none |
+| `versions/<version>/task.tar.gz` (142 MB) | for a task on `x64`: GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
+| `versions/<version>/task-arm64.tar.gz` (92 MB) | the same for a task on `arm64`. The versions made before service jobs could use `arm64` have none; they are published all the same, and serve `x64` |
+| `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256: {x64, arm64}}`, the last of GitHub's archives. `build.sh` takes this JSON in place of a release, and then builds from exactly that. It refuses a record whose `sha256` is one string: that version has no `arm64` archive, and only the commit that made it builds it again. The versions made before the weekly update have none |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab`. Its metadata holds what the record says of it (below) |
 | `candidate` | the same for the version under test. There is no such object when nothing is |
 | `refused/<version>` | nothing: the mark itself says that someone rolled back from this version. `publish.sh live` writes it when a person goes to an older GitHub release or, of the same release, to a version published earlier or live before. The first move forward after a rollback writes none; a second one, to a version of the same release that was live before and isn't refused itself, marks the version it leaves |
 | `record/<number>` | one entry per time a version went live, from `000001`. JSON: `{version, replaced, at, by}`, where `by` is `person` or `update`, and `replaced` is `none` for a first version. An entry that can't be written is a warning, since the version is live by then. The next change of version adds it from the pointer's metadata, and until then no old version is removed |
+
+`launcher.tar.gz` goes up last, so a version that has it is whole, and any other is an
+upload that stopped halfway: it can be neither live nor the candidate.
 
 **Its name** is `<release>-<hash>`. The hash covers our own files that decide what
 it holds (`listener.patch`, `start.py`, `hook.js` and `build.sh`) and nothing of
@@ -1169,7 +1175,8 @@ with `CI_HANDOFF_DIR` naming an empty folder, and with
 `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` where there is no ICU, as in Lambda.
 The runner's root is the folder that holds `bin/`: it writes `.runner`,
 `.credentials` and `.credentials_rsaparams` there, so each job needs its own
-root. It never starts a worker. The two sides talk through files in the folder:
+root. `CI_TASK_ARCH`, `x64` or `arm64`, tells it the architecture of the job's task, for
+`runner.arch` (below). It never starts a worker. The two sides talk through files in the folder:
 
 | File | Written by | Meaning |
 |---|---|---|
@@ -1189,7 +1196,16 @@ In `services`, GitHub's evaluator has run, with the contexts the worker gives
 it. A service's `env:` may read `runner` and `github.workspace`, so the patch fills
 them in as the task's runner will: `/home/runner` and `/opt/hostedtoolcache` are
 written into `Handoff.cs`, and must follow `START` and the image. A missing value
-would evaluate to an empty string without an error. `container` says whether the job declares `container:`. `ports` are as
+would evaluate to an empty string without an error.
+
+`runner.arch` is the one that the launcher must give, since its own architecture can
+differ from the task's: with `CI_TASK_ARCH=arm64` it is `ARM64`, with `x64` it is `X64`.
+Without the variable, or with an empty one, it is the architecture of the listener
+itself. Any other value, `ARM64` too, is an `error` in `services` that names it, whether
+or not the job reads `runner.arch`. A version from before the variable ignores it. The
+launcher doesn't set it yet, since it takes `x64` service jobs only.
+
+`container` says whether the job declares `container:`. `ports` are as
 declared (`6379:6379` or `6379`). `env` is an object of strings, `volumes` a list,
 and `options`, `entrypoint` and `command` are the strings the job gives, not split.
 Each of these five is there only if the service sets it, so a launcher that
