@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Builds the patched runner from GitHub's release and our patch. Needs git,
-# curl, jq, GNU tar, and Docker for the .NET SDK (any architecture: the
-# result is always linux-x64).
+# curl, jq, GNU tar, and Docker for the .NET SDK. A machine of either architecture
+# builds a version for both, but `test` runs only on the machine's own.
 #
 #   build.sh release [<release>]  print which GitHub release that is, as one line of JSON:
-#                                 its version, its commit and its x64 archive's SHA-256
+#                                 its version, its commit and the SHA-256 of its
+#                                 x64 and arm64 archives
 #   build.sh version [<release>]  print the version these files make of it: <release>-<hash>
 #   build.sh source [<release>]   leave the patched source in build/patched-runner/src, to edit the patch
 #   build.sh test [<release>]     run GitHub's unit tests, ours among them, on the patched source
@@ -16,13 +17,14 @@
 # <release> is a GitHub release, such as 2.339.1; without one it is GitHub's
 # newest, never a pre-release. It can also be the JSON that `release` prints,
 # which each published version keeps: then nothing is looked up, and the build
-# fails unless the commit and the archive are still those.
+# fails unless the commit and the archives are still those.
 #
-# A version is three files, the archives of the same bytes wherever they overlap:
-#   task.tar.gz      GitHub's archive with our Runner.Listener.dll, plus handoff/
-#                    (start.py and hook.js)
-#   launcher.tar.gz  only what the listener loads, under bin/
-#   release.json     the GitHub release it was built from
+# A version is four files, the x64 archives of the same bytes wherever they overlap:
+#   task.tar.gz        GitHub's x64 archive with our Runner.Listener.dll, plus handoff/
+#                      (start.py and hook.js)
+#   task-arm64.tar.gz  the same of GitHub's arm64 archive
+#   launcher.tar.gz    only what the listener loads, under bin/, for x64
+#   release.json       the GitHub release they were built from
 # Everything in the archives but our listener and handoff/ is GitHub's own build.
 #
 # Environment: GITHUB_TOKEN, optional. GitHub answers more questions an hour with one.
@@ -36,6 +38,8 @@ out=$(dirname "$here")/build/patched-runner
 src=$out/src
 # Every file of ours that decides what a version holds.
 ours=(listener.patch start.py hook.js build.sh)
+# The architectures of a task, as GitHub's archives name them.
+architectures=(x64 arm64)
 
 github() { # <path under the runner's repo>
   curl -fsSL --retry 3 --config - "https://api.github.com/repos/actions/runner/$1" \
@@ -51,15 +55,21 @@ find_release() { # [<release>]
     about=$(github "$path") || { echo "GitHub didn't say what its release ${found:-latest} is" >&2; return 1; }
     name=$(jq -r '.tag_name | ltrimstr("v")' <<<"$about")
     if jq -e '.prerelease or .draft' <<<"$about" >/dev/null; then echo "GitHub's $name is not a full release" >&2; return 1; fi
-    found=$(github "commits/v$name" | jq -c --arg name "$name" --argjson about "$about" '{
-      release: $name,
-      commit: .sha,
-      sha256: ($about.assets[] | select(.name == "actions-runner-linux-x64-\($name).tar.gz") | .digest // "" | ltrimstr("sha256:"))
-    }') || { echo "GitHub didn't say what the commit of $name is" >&2; return 1; }
+    local sums lacks
+    sums=$(jq -c --arg name "$name" '[$ARGS.positional[] as $arch | {key: $arch, value: (
+      [.assets[] | select(.name == "actions-runner-linux-\($arch)-\($name).tar.gz") | .digest // empty | ltrimstr("sha256:")] | first)}]
+      | from_entries' --args "${architectures[@]}" <<<"$about")
+    lacks=$(jq -r '[to_entries[] | select(.value == null) | .key] | join(" and no ")' <<<"$sums")
+    [[ -z $lacks ]] || { echo "GitHub's $name has no $lacks archive with a checksum" >&2; return 1; }
+    found=$(github "commits/v$name" | jq -c --arg name "$name" --argjson sums "$sums" '{release: $name, commit: .sha, sha256: $sums}') \
+      || { echo "GitHub didn't say what the commit of $name is" >&2; return 1; }
   fi
-  jq -ce '{release, commit, sha256} | select(
-    (.release | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and (.commit | test("^[0-9a-f]{40}$")) and (.sha256 | test("^[0-9a-f]{64}$")))' <<<"$found" \
-    || { echo "a release needs a version, a commit and the SHA-256 of its x64 archive, not: $found" >&2; return 1; }
+  if jq -e '.sha256 | type == "string"' <<<"$found" >/dev/null 2>&1; then
+    echo "this record is from before versions had an arm64 archive. To build its version again, check out the commit that made it: $found" >&2; return 1
+  fi
+  jq -ce '{release, commit, sha256: {x64: .sha256.x64, arm64: .sha256.arm64}} | select(
+    (.release | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and (.commit | test("^[0-9a-f]{40}$")) and all(.sha256[]; test("^[0-9a-f]{64}$")))' <<<"$found" \
+    || { echo "a release needs a version, a commit and the SHA-256 of its x64 and arm64 archives, not: $found" >&2; return 1; }
 }
 
 source_tree() {
@@ -87,34 +97,48 @@ archive() { # <file.tar.gz> <directory>
   tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u+rwX,go+rX,go-w -C "$2" -cf - . | gzip -9n > "$1"
 }
 
-build() {
-  local tgz=$out/actions-runner-linux-x64-$RUNNER_VERSION.tar.gz task=$out/task launcher=$out/launcher
+# GitHub's archive for an architecture, once its checksum is right.
+fetch() { # <architecture>
+  local tgz=$out/actions-runner-linux-$1-$RUNNER_VERSION.tar.gz
   [[ -e $tgz ]] || curl -fsSL --retry 3 -o "$tgz" \
     "https://github.com/actions/runner/releases/download/v$RUNNER_VERSION/${tgz##*/}"
-  sha256sum --quiet -c <<<"$RUNNER_X64_SHA256  $tgz" || { rm -f "$tgz"; exit 1; }
+  sha256sum --quiet -c <<<"$(jq -r --arg arch "$1" '.sha256[$arch]' <<<"$release")  $tgz" >&2 || { rm -f "$tgz"; return 1; }
+}
 
+# What a task of an architecture runs: GitHub's archive with our listener and handoff/.
+task_tree() { # <architecture> <directory>
+  # Emptied, so that a listener is never the one built for the other architecture.
+  rm -rf "$2" "$src/_layout"
   # GitHub's own build target, so our listener asks for the assembly versions
   # that GitHub's archive holds.
-  sdk dotnet msbuild dir.proj -t:Build -p:BUILDCONFIG=Release -p:PackageRuntime=linux-x64 -p:RunnerVersion="$RUNNER_VERSION" >&2
+  sdk dotnet msbuild dir.proj -t:Build -p:BUILDCONFIG=Release -p:PackageRuntime="linux-$1" -p:RunnerVersion="$RUNNER_VERSION" >&2
+  mkdir -p "$2"
+  tar -xzf "$out/actions-runner-linux-$1-$RUNNER_VERSION.tar.gz" -C "$2"
+  cp "$src/_layout/bin/Runner.Listener.dll" "$2/bin/"
+  install -D -m 0755 -t "$2/handoff" "$here/start.py"
+  install -m 0644 -t "$2/handoff" "$here/hook.js"
+}
 
-  rm -rf "$task" "$launcher" "${out:?}/$version"
-  mkdir -p "$task" "$launcher/bin" "$out/$version"
-  tar -xzf "$tgz" -C "$task"
-  cp "$src/_layout/bin/Runner.Listener.dll" "$task/bin/"
-  install -D -m 0755 -t "$task/handoff" "$here/start.py"
-  install -m 0644 -t "$task/handoff" "$here/hook.js"
+build() {
+  local arch task=$out/task launcher=$out/launcher
+  for arch in "${architectures[@]}"; do fetch "$arch"; done
+  for arch in "${architectures[@]}"; do task_tree "$arch" "$task-$arch"; done
 
-  # The listener's own list of what it loads, all of it in bin/.
-  jq -r '.targets[][] | (.runtime // {}), (.native // {}) | keys[] | split("/")[-1]' "$task/bin/Runner.Listener.deps.json" \
+  rm -rf "$launcher" "${out:?}/$version"
+  mkdir -p "$launcher/bin" "$out/$version"
+  # The listener's own list of what it loads, all of it in bin/. A Lambda is x64.
+  jq -r '.targets[][] | (.runtime // {}), (.native // {}) | keys[] | split("/")[-1]' "$task-x64/bin/Runner.Listener.deps.json" \
     | grep -vxE 'createdump|libmscordaccore\.so|libmscordbi\.so' \
     | (cat; printf 'Runner.Listener%s\n' '' .deps.json .runtimeconfig.json) | sort -u \
-    | (cd "$task/bin" && xargs cp -t "$launcher/bin")
+    | (cd "$task-x64/bin" && xargs cp -t "$launcher/bin")
 
-  archive "$out/$version/task.tar.gz" "$task"
+  # The names of the x64 ones are those that every launcher knows.
+  archive "$out/$version/task.tar.gz" "$task-x64"
+  archive "$out/$version/task-arm64.tar.gz" "$task-arm64"
   archive "$out/$version/launcher.tar.gz" "$launcher"
   echo "$release" > "$out/$version/release.json"
-  rm -rf "$task" "$launcher"
-  (cd "$out/$version" && ls -l launcher.tar.gz task.tar.gz >&2)
+  rm -rf "$task-x64" "$task-arm64" "$launcher"
+  (cd "$out/$version" && ls -l ./*.tar.gz >&2)
   echo "$out/$version"
 }
 
@@ -139,7 +163,6 @@ esac
 release=$(find_release "${2:-}")
 RUNNER_VERSION=$(jq -r .release <<<"$release")
 RUNNER_COMMIT=$(jq -r .commit <<<"$release")
-RUNNER_X64_SHA256=$(jq -r .sha256 <<<"$release")
 # The hash covers nothing of GitHub's: two versions with the same one differ only
 # by the release.
 hash=$(cd "$here" && sha256sum "${ours[@]}" | sha256sum | cut -c1-12)
