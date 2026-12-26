@@ -60,7 +60,8 @@ const LAST_CALL_MS = 5e3;
 const REPORTED_MARGIN_MS = 25e3;
 // The signed link to the task's archive is used as soon as the task's runner starts,
 // once the services are healthy. Each attempt gets a new one, so it must outlast one
-// attempt only: at most SHORTAGE_MS + SERVICES_MS.
+// attempt only, with the wait for GitHub to be readable before it: at most
+// SHORTAGE_MS + LATE_MS + SERVICES_MS.
 const LINK_SECONDS = 15 * 60;
 
 // The tags a job stack takes from its task's: they name the main stack, and the
@@ -400,14 +401,15 @@ const hadMachine = (task) => Boolean(task.pullStartedAt) || ['ACTIVATING', 'RUNN
 // It is one that never had a machine: AWS gives SpotInterruption for a reclaim too. The
 // task may say only that it failed to start, and a container why.
 function lackOf(task) {
-  const { stopCode, stoppedReason, desiredStatus, containers = [] } = task;
-  const reasons = [stoppedReason, ...(desiredStatus === 'STOPPED' ? containers.map((c) => c.reason) : [])];
+  const { stopCode, stoppedReason, containers = [] } = task;
+  const reasons = [stoppedReason, ...containers.map((c) => c.reason)];
   return reasons.find((reason) => kindOf(reason) === 'capacity') || (stopCode === 'SpotInterruption' ? stoppedReason || stopCode : undefined);
 }
 
 // What a job is failed with when capacity didn't come back: `capacity` is its label, and
-// `other` the other Fargate one's, if the job fits there.
-const noCapacity = ({ capacity, other }, tries, ms) => new Error(`AWS had no ${capacity} capacity for this job: its CI runner asked for it ${tries === 1 ? 'once' : `${tries} times`} in ${Math.round(ms / 1000)} s. ${other
+// `other` the other Fargate one's, if the job fits there. `ending` is what went
+// wrong last, if that wasn't a lack of capacity.
+const noCapacity = ({ capacity, other }, tries, ms, ending) => new Error(`AWS had no ${capacity} capacity for this job: its CI runner asked for it ${tries === 1 ? 'once' : `${tries} times`} in ${Math.round(ms / 1000)} s. ${ending ? `What went wrong last: ${ending.replace(/\.$/, '')}. ` : ''}${other
   ? `Re-run it later, or with ${other} in its runs-on, which has capacity of its own.` : 'Re-run it later.'}`);
 
 // What an error of RunTask says of the task. AWS answers with a 4xx when it did nothing,
@@ -827,11 +829,11 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     if (!released && end) throw new Error(end);
     if (!placed) throw seen ? unplaced() : new Error(`ECS did not show the job's task for ${Math.round((now() - began) / 1000)} s after it was started, so the job could not be handed to it`);
     if (!released) {
-      const seconds = Math.round((now() - began) / 1000);
+      const seconds = Math.round((now() - placed) / 1000);
       const failures = failuresIn(seen, about);
       const late = waiting.filter((id) => !failures.some((f) => f.name === id))
         .map((name) => ({ name, say: () => `${name} is still not healthy`, ran: checkedIn(seen, [name]).some(hasRun) }));
-      throw new Error(messageOf(() => `The job's services were not all healthy ${seconds} s after its task was started, and a CI runner can't wait longer:`, [...failures, ...late], about));
+      throw new Error(messageOf(() => `The job's services were not all healthy ${seconds} s after AWS had a machine for its task, and a CI runner can't wait longer:`, [...failures, ...late], about));
     }
     // Its task may still take it over, as long as the assignment lasts.
     return { handoff: 'not seen', why: 'no step had started when the launcher\'s time ran out' };
@@ -849,13 +851,16 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     }
   }
 
-  // Asks ECS for the job's task: { task }, or { lack }, its reason, if it has no capacity.
-  // Throws any other reason. Without a sure answer the same request is sent again, with its
-  // token, for which ECS starts no second task; until one comes, `attempt.unsure` says that
-  // there may be a task. `check` throws if the job is no longer ours, and `pause` waits.
+  // Asks ECS for the job's task: { task }, or { lack }, its reason, if it has no capacity,
+  // or { ending }, what went wrong last if it can't go on asking. Throws any other reason.
+  // Without a sure answer the same request is sent again, with its token, for which ECS
+  // starts no second task; until one comes, `attempt.unsure` says that there may be a task.
+  // No request is sent after `last`, but for one that repeats an unsure
+  // one: that is no new attempt, and may go out until `lastRepeat`. `check` is the launch's,
+  // and `pause` waits.
   // The launcher's client for this sends each request once: if the SDK repeated it, the
   // last answer could be a refusal of the repeat, and hide that the first had none.
-  async function requestTask(attempt, input, { services, check, pause, until: end, remaining, callMs }) {
+  async function requestTask(attempt, input, { services, check, pause, last, lastRepeat, remaining, callMs }) {
     for (let wait = GITHUB_MS; ; wait = Math.min(2 * wait, ATTEMPT_MS)) {
       let error;
       try {
@@ -875,8 +880,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         else if (kind === 'limit' || (kind !== 'capacity' && !isThrottle(e))) throw new Error(error);
       }
       await pause(wait);
-      await check();
-      if (now() >= end() || remaining() <= WATCH_MARGIN_MS) throw new Error(attempt.unsure || error);
+      const end = attempt.unsure ? lastRepeat : last;
+      const stopped = await check(end);
+      if (stopped || now() >= end || remaining() <= WATCH_MARGIN_MS) return { ending: [attempt.unsure || error, stopped].filter(Boolean).join('; ') };
     }
   }
 
@@ -999,10 +1005,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       held = start(runner.dir, jitConfig);
       const ours = (j) => Boolean(j && j.status === 'in_progress' && j.runner_id === runnerId);
       // The job, after a moment if GitHub doesn't show it with this runner yet.
-      const latest = async () => {
-        const j = await readThroughErrors(readJob, remaining);
-        return ours(j) || completed(j) ? j : readUntil(readJob, ours, remaining);
-      };
+      const settled = (j) => (ours(j) || completed(j) ? j : readUntil(readJob, ours, remaining));
+      const latest = async () => settled(await readThroughErrors(readJob, remaining));
       const wait = await waitForJob(held, latest, runnerId);
       given = wait.given;
       if (!given) return { failure: wait.why, unassigned: wait.unassigned };
@@ -1018,12 +1022,21 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       let secret = await newSecret();
       const stack = await createJobStack(stackName, services, request, timed);
 
-      // A job cancelled or lost meanwhile gets no task.
-      const check = async () => {
-        const job = await latest();
-        if (!held.running()) throw died(held);
-        if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
-        if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
+      // Before each request: a job cancelled or lost meanwhile gets no task, so this throws.
+      // While the job waits for ECS, until `end`, a read that fails costs only time: there
+      // is no request without a good one. Answers why there can be none, or nothing.
+      const check = async (end) => {
+        for (;;) {
+          let job;
+          let unread = 'it did not show the job';
+          try { job = await (end ? readJob().then(settled) : latest()); } catch (e) { if (!end) throw e; unread = e.message || e; }
+          if (!held.running()) throw died(held);
+          if ((job || !end) && !ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
+          const late = remaining() < LAUNCH_MARGIN_MS;
+          if (job) return late ? 'no time left to start the task' : undefined;
+          if (late || now() >= end) return `GitHub could not be read, to tell whether the job was still this CI runner's: ${unread}`;
+          await pause(GITHUB_MS);
+        }
       };
       // A runner that is told of a cancellation stops, so the wait ends then.
       const pause = async (ms) => {
@@ -1032,25 +1045,32 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       };
       let first;
       let lack;
-      for (let n = 1; ; n++) {
-        const over = () => noCapacity(launch, n - 1, now() - first);
-        const last = () => first + SHORTAGE_MS;
-        if (lack && now() >= last()) throw over();
+      // How many attempts there were, and what the job is failed with if they were in vain.
+      let tries = 0;
+      const short = (ending) => noCapacity(launch, tries, now() - first, ending);
+      for (;;) {
+        const last = first + SHORTAGE_MS;
+        if (lack && now() >= last) throw short();
         // A new link for each attempt. No task starts from the secret now: the attempt
         // before made none, or has ended.
         if (lack) secret = await newSecret();
         await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
-        await check();
-        if (lack && now() >= last()) throw over();
-        if (lack) retrying({ no_capacity: launch.capacity, reason: withoutValues(lack, services), attempt: n, waited_s: Math.round((now() - first) / 1000) });
+        const stopped = await check(lack && last);
+        if (stopped) throw lack ? short(stopped) : new Error(stopped);
+        if (lack && now() >= last) throw short();
+        tries++;
+        if (lack) retrying({ no_capacity: launch.capacity, reason: withoutValues(lack, services), attempt: tries, waited_s: Math.round((now() - first) / 1000) });
         const began = now();
         first ??= began;
+        const lastly = first + SHORTAGE_MS;
         // ECS gives a token its first answer again, a refusal too, so each attempt has its
         // own. A runner's name is used once, so its part here makes the token one job's.
-        const input = { ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName, clientToken: `${launchId}-${n}` };
-        ({ task: attempt.task, lack } = await requestTask(attempt, input, { services, check, pause, until: () => Math.max(last(), began + LATE_MS), remaining, callMs }));
+        const input = { ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName, clientToken: `${launchId}-${tries}` };
+        const answer = await requestTask(attempt, input, { services, check, pause, last: lastly, lastRepeat: Math.max(lastly, began + LATE_MS), remaining, callMs });
+        if (answer.ending) throw lack ? short(answer.ending) : new Error(answer.ending);
+        ({ task: attempt.task, lack } = answer);
         if (attempt.task) {
-          const outcome = await takeover(held, attempt.task, services, { ...timed, lastly: last(), unplaced: () => noCapacity(launch, n, now() - first) });
+          const outcome = await takeover(held, attempt.task, services, { ...timed, lastly, unplaced: short });
           if (!outcome.lack) return await ended(outcome);
           lack = outcome.lack;
           attempt = {};

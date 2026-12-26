@@ -75,7 +75,9 @@ const MSG = {
 // way as the error `lost`, after ECS did `made`, if that is given. As ECS does, a client
 // token that is used again gets its first answer again. `listed` is what it lists as
 // started by the job stack, if not that, and `late` the list from which on it shows it.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0 } = {}) {
+// GitHub also answers 502 to every read of the job while `outage`, given the seconds that
+// went by since the first request for its task, says so; with 'missing', it answers 404.
+function setup({ outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0 } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -117,6 +119,8 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       if (fs.existsSync(seen)) {
         reads++;
         if (unreadable.includes(reads)) return res(502, { message: 'Bad Gateway' });
+        const out = times.length && outage((clock - times[0]) / 1e3);
+        if (out) return out === 'missing' ? res(404, { message: 'Not Found' }) : res(502, { message: 'Bad Gateway' });
         if (arrives && reads === arrives.on) {
           fs.writeFileSync(plan.unassigned, '');
           await held();
@@ -876,6 +880,82 @@ test('a job is failed when capacity does not come back in 5 minutes, and no atte
   }
 });
 
+// How the message for a shortage begins, for this many attempts.
+const shortOf = (tries) => `AWS had no ci-fargate-spot capacity for this job: its CI runner asked for it ${tries === 1 ? 'once' : `${tries} times`} in `;
+const HINT = 'Re-run it later, or with ci-fargate in its runs-on, which has capacity of its own.';
+const UNREAD = 'GET /repos/zeroae/app/actions/jobs/555: 502 Bad Gateway';
+// A throttled request, which ECS did nothing for.
+const throttled = awsError('ThrottlingException', 400, 'Rate exceeded');
+
+test('a GitHub that can\'t be read costs a job that waits for capacity only time', async () => {
+  for (const [what, given] of [
+    ['between attempts', { run: (n) => (n < 3 ? refused() : MADE) }],
+    ['between attempts, as if the job were gone', { run: (n) => (n < 3 ? refused() : MADE), as: 'missing' }],
+    ['once ECS stopped the task', { task: (_, n) => (n < 3 ? unplaced() : running) }],
+    ['while ECS throttles', { run: (n) => (n < 3 ? throttled : MADE) }],
+  ]) {
+    const t = setup({ plan: withCache, timed: true, outage: (s) => s > 1 && s < 200 && (given.as || true), ...given });
+    assert.equal(await t.deliver(), 0);
+    const times = requestTimes(t);
+    assert.ok(times.length === 3 && times[1] >= 200 && times[1] < 210, `${what}: ${times}`);
+    assert.equal(t.logs.find((l) => l.handoff).handoff, 'taken over', what);
+  }
+});
+
+test('a job whose GitHub can\'t be read until the 5 minutes end is failed for the shortage, with that as the last thing that went wrong', async () => {
+  for (const [given, tries, last] of [
+    [{ run: refused(), outage: (s) => s > 40 && s < 303 }, 3, UNREAD],
+    [{ run: refused(), outage: (s) => s > 1 && s < 303 && 'missing' }, 1, 'it did not show the job'],
+  ]) {
+    const t = setup({ plan: withCache, timed: true, ...given });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.of('runTask').length, tries);
+    assert.match(t.failed().replace(shortOf(tries), ''), /^30\d s\. /);
+    assert.ok(t.failed().startsWith(shortOf(tries)) && t.failed().endsWith(` s. What went wrong last: GitHub could not be read, to tell whether the job was still this CI runner's: ${last}. ${HINT}`), t.failed());
+  }
+});
+
+test('a job cancelled while GitHub can\'t be read and there is no capacity ends promptly', async () => {
+  for (const hangs of [undefined, {}]) {
+    let at;
+    const t = setup({ plan: { ...withCache, cancelled: 'cancel' }, timed: true, run: refused(), hangs: { from: 0, ...hangs }, outage: (s) => {
+      if (s > 100 && !at) { at = t.waited(); fs.writeFileSync(t.file('cancel'), ''); }
+      return s > 20 && t.saw().at(-1) !== 'cancelled';
+    } });
+    await t.deliver();
+    assert.ok(t.waited() - at <= 10, `${t.waited() - at} s`);
+    assert.equal(t.logs.at(-1).handoff, 'cancelled');
+  }
+});
+
+test('a wait for capacity that ends for another reason still says that there was none, how often it was asked for, and what to try', async () => {
+  const lost = awsError('ServerException', 500, 'Service Unavailable.');
+  for (const [given, last] of [
+    [{ run: (n) => (n < 4 ? refused() : throttled) }, 'Rate exceeded'],
+    [{ run: (n) => { if (n < 4) return refused(); throw lost; } }, 'ECS did not say whether it started the job\'s task: Service Unavailable'],
+    // A job stack that took long leaves less time than the 5 minutes.
+    [{ run: refused(), spent: 700e3 }, 'no time left to start the task'],
+  ]) {
+    const t = setup({ plan: withCache, timed: true, watch: Infinity, ...given });
+    assert.equal(await t.deliver(), 0);
+    const tries = new Set(t.of('runTask').map((i) => i.clientToken)).size;
+    assert.ok(t.failed().startsWith(shortOf(tries)) && t.failed().endsWith(` s. What went wrong last: ${last}. ${HINT}`), t.failed());
+    assert.equal(t.logs.find((l) => l.handoff).why, t.failed());
+  }
+});
+
+test('a throttled request is not sent later than 5 minutes after the first one', async () => {
+  for (const first of [1, 5, 18, 19, 20, 21]) {
+    const t = setup({ plan: withCache, timed: true, watch: Infinity, run: (n) => (n < first ? refused() : throttled) });
+    await t.deliver();
+    assert.ok(requestTimes(t).at(-1) <= 300 && requestTimes(t).at(-1) >= 270, `from the request ${first} on: ${requestTimes(t).at(-1)} s`);
+  }
+  // It may be about a task that ECS has: this is no new attempt.
+  const t = setup({ plan: withCache, timed: true, watch: Infinity, listed: [], run: (n) => { if (n < 20) return refused(); throw n === 20 ? awsError('ServerException', 500) : throttled; } });
+  await t.deliver();
+  assert.ok(requestTimes(t).at(-1) > 300, `${requestTimes(t).at(-1)} s`);
+});
+
 test('the other Fargate capacity is suggested only to a job that fits its whole vCPU budget', async () => {
   // The budgets of these tests: 24 for ci-fargate-spot, 8 for ci-fargate.
   for (const [label, vcpus, hint] of [
@@ -1050,7 +1130,6 @@ test('a lost answer that was a refusal comes again with its token, and only then
 });
 
 test('a throttled request is a clear no: it is sent again, and ECS is not searched for a task', async () => {
-  const throttled = awsError('ThrottlingException', 400, 'Rate exceeded');
   const t = setup({ plan: withCache, timed: true, run: (n) => (n < 4 ? throttled : MADE) });
   await t.deliver();
   assert.equal(new Set(t.of('runTask').map((i) => i.clientToken)).size, 1);
@@ -1162,7 +1241,8 @@ test('the services have 6 minutes from when their task has its machine, however 
     } });
     await t.deliver();
     const had = t.waited() - since - (given.place || 0);
-    assert.match(t.failed(), /^The job's services were not all healthy \d+ s after its task was started/);
+    const [, said] = /^The job's services were not all healthy (\d+) s after AWS had a machine for its task, and a CI runner can't wait longer:/.exec(t.failed()) || assert.fail(t.failed());
+    assert.ok(said >= 355 && said <= 375, `the message says ${said} s`);
     assert.ok(had >= 355 && had <= 375, `${had} s for the services`);
     assert.ok(t.waited() <= longest, `${t.waited()} s in all`);
   }
@@ -1529,7 +1609,7 @@ test('a service that is still not healthy when the launcher\'s time runs out fai
     const t = setup({ plan: checked('db', 'cache'), watch: Infinity, task: () => { time -= 100e3; if (task instanceof Error) throw task; return task; }, remaining: () => time });
     assert.equal(await t.deliver(), 0);
     const [what, ...rest] = t.failed().split('\n');
-    assert.match(what, /^The job's services were not all healthy \d+ s after its task was started, and a CI runner can't wait longer:$/);
+    assert.match(what, /^The job's services were not all healthy \d+ s after AWS had a machine for its task, and a CI runner can't wait longer:$/);
     assert.deepEqual(rest, lines);
     assert.deepEqual(t.of('stopTask'), stopped);
     assert.deepEqual(t.logs.map((l) => [l.handoff, l.why, l.unreported]), [['failed', t.failed(), undefined]]);
@@ -1571,21 +1651,24 @@ test('a job is failed, and its task stopped, before the launcher\'s own time run
     'the job stack': { plan: withCache, stack: ['CREATE_IN_PROGRESS'] },
     'capacity, refused': { plan: withCache, run: refused() },
     'capacity, with a task': { plan: withCache, task: pending },
+    'capacity, throttled': { plan: withCache, run: throttled },
+    'capacity, refused and then throttled': { plan: withCache, run: late(throttled) },
     'the end of an attempt': { plan: withCache, task: unplaced({ lastStatus: 'DEPROVISIONING' }) },
     'a sure answer': { plan: withCache, run: () => ({ lost }), listed: [TASK] },
     'the services after all of these': { plan: checked('db'), run: late(MADE), task: waitingFor({ db: 'UNKNOWN' }) },
   };
   const slow = {
     nothing: { hangs: { from: 0 } },
+    'GitHub fails': { hangs: { from: 0 }, outage: () => true },
     'GitHub hangs': { hangs: {} },
     'all hang': { hangs: { ecs: true, aws: true } },
     'all answer late': { hangs: { ecs: true, aws: true, slow: true } },
   };
-  await Promise.all(Object.entries(waits).flatMap(([wait, given]) => Object.entries(slow).flatMap(([what, { hangs }]) => (
+  await Promise.all(Object.entries(waits).flatMap(([wait, given]) => Object.entries(slow).flatMap(([what, { hangs, outage }]) => (
     // From the start on, in the middle of a wait, and about when the watch ends.
     'from' in hangs ? [0] : [685, 660, 420, 390, 130, 95, 74, 66, 61, 55, 48]
   ).map((seconds) => all.test(`${wait}: ${what} from ${seconds} s before`, async () => {
-    const t = setup({ watch: Infinity, timed: true, spent: 210e3, ...given, plan: { ...given.plan, deaf: 'from' in hangs ? undefined : true }, hangs: { from: seconds * 1e3, ...hangs } });
+    const t = setup({ watch: Infinity, timed: true, spent: 210e3, ...given, plan: { ...given.plan, deaf: 'from' in hangs ? undefined : true }, hangs: { from: seconds * 1e3, ...hangs }, outage });
     assert.equal(await t.deliver(), 0);
     assert.ok(t.left() >= 5e3, `${t.left()} ms left`);
     const lines = t.logs.filter((l) => l.handoff);
