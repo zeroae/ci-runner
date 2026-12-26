@@ -58,7 +58,7 @@ const RETRY_SECONDS = 120;
 // waiting job's, well past its next check 60 s on; a launching job's, past the
 // longest the launcher can run (its Timeout in the template); and a launched
 // job's, until its machine is surely listed.
-const PLACE_SECONDS = { waiting: 240, launching: 480, launched: 30 };
+const PLACE_SECONDS = { waiting: 240, launching: 930, launched: 30 };
 // The most a call for the waiting line may take, its tries included.
 const LINE_CALL_MS = 3e3;
 
@@ -213,9 +213,17 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
   // One Fargate task holding the job and its services (./services.js), or
   // nothing for a job that ended on GitHub before its task took it over.
   async function launchServiceTask(m, name, runnerId, jitConfig, { readJob, remaining }) {
-    const { failure, unassigned, ...outcome } = await launchServiceJob({ name, runnerId, jitConfig, arch: shapeOf(m).arch, request: taskRequest(m, name, runnerId), readJob, remaining });
+    const job = { repo: m.repo, job_id: m.job_id };
+    const { vcpus, arch } = shapeOf(m);
+    const { failure, unassigned, ...outcome } = await launchServiceJob({
+      name, runnerId, jitConfig, arch, request: taskRequest(m, name, runnerId), readJob, remaining,
+      // A job larger than a budget would wait there until it is given up (#83).
+      capacity: m.label, other: Object.keys(PROVIDER).find((l) => l !== m.label && vcpus <= Number(budgets[CAPACITY[l]])),
+      // Without `handoff`, by which the runbook counts one line for each job.
+      retrying: (retry) => log(JSON.stringify({ ...job, ...retry })),
+    });
     if (failure) throw Object.assign(new Error(failure), { unassigned });
-    log(JSON.stringify({ repo: m.repo, job_id: m.job_id, ...outcome }));
+    log(JSON.stringify({ ...job, ...outcome }));
     return ['failed', 'cancelled'].includes(outcome.handoff) ? undefined : outcome.task;
   }
 
@@ -510,7 +518,8 @@ module.exports = { createHandler };
 
 // The service path's own adapters, made at the first service job of this copy,
 // so that ordinary jobs never wait for their SDK clients to load.
-function liveServices(ecs) {
+function liveServices(ecs, within) {
+  const ECS = require('@aws-sdk/client-ecs');
   const S3 = require('@aws-sdk/client-s3');
   const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
   const CF = require('@aws-sdk/client-cloudformation');
@@ -519,19 +528,25 @@ function liveServices(ecs) {
   // An accepted job is lost if a call for it is throttled for good.
   const cfc = new CF.CloudFormationClient({ maxAttempts: 8 });
   const smc = new sm.SecretsManagerClient({ maxAttempts: 8 });
+  // The service module repeats a request itself, to know what became of each.
+  const once = new ECS.ECSClient({ maxAttempts: 1 });
   const object = (Key) => new S3.GetObjectCommand({ Bucket: process.env.RUNNER_BUCKET, Key });
   return createServices({
     s3: {
-      get: async (key) => Buffer.from(await (await s3c.send(object(key))).Body.transformToByteArray()),
+      // The time is for the body too, which the SDK's signal may not cover.
+      get: (key, ms) => new Promise((resolve, reject) => {
+        const late = setTimeout(() => reject(new Error(`reading ${key} took more than ${ms / 1000} s`)), ms);
+        s3c.send(object(key), within(ms)).then((r) => r.Body.transformToByteArray()).then((b) => resolve(Buffer.from(b)), reject).finally(() => clearTimeout(late));
+      }),
       link: (key, expiresIn) => getSignedUrl(s3c, object(key), { expiresIn }),
     },
     cloudformation: {
-      createStack: (i) => cfc.send(new CF.CreateStackCommand(i)),
-      describeStacks: (i) => cfc.send(new CF.DescribeStacksCommand(i)),
-      describeStackEvents: (i) => cfc.send(new CF.DescribeStackEventsCommand(i)),
+      createStack: (i, ms) => cfc.send(new CF.CreateStackCommand(i), within(ms)),
+      describeStacks: (i, ms) => cfc.send(new CF.DescribeStacksCommand(i), within(ms)),
+      describeStackEvents: (i, ms) => cfc.send(new CF.DescribeStackEventsCommand(i), within(ms)),
     },
-    jobSecret: { put: (i) => smc.send(new sm.PutSecretValueCommand(i)) },
-    ecs,
+    jobSecret: { put: (i, ms) => smc.send(new sm.PutSecretValueCommand(i), within(ms)) },
+    ecs: { ...ecs, runTask: (i, ms) => once.send(new ECS.RunTaskCommand(i), within(ms)) },
     env: process.env,
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
@@ -557,7 +572,7 @@ module.exports.handler = async (event, context) => {
     const within = (ms) => (ms ? { abortSignal: AbortSignal.timeout(ms) } : {});
     const ecs = {
       runTask: (i) => ecsc.send(new ECS.RunTaskCommand(i)),
-      listTasks: (i) => ecsc.send(new ECS.ListTasksCommand(i)),
+      listTasks: (i, ms) => ecsc.send(new ECS.ListTasksCommand(i), within(ms)),
       describeTasks: (i, ms) => ecsc.send(new ECS.DescribeTasksCommand(i), within(ms)),
       stopTask: (i, ms) => ecsc.send(new ECS.StopTaskCommand(i), within(ms)),
     };
@@ -580,7 +595,7 @@ module.exports.handler = async (event, context) => {
         sendMessage: (i) => sqsc.send(new SQS.SendMessageCommand(i)),
         changeMessageVisibility: (i) => sqsc.send(new SQS.ChangeMessageVisibilityCommand(i)),
       },
-      launchServiceJob: (i) => (services ??= liveServices(ecs))(i),
+      launchServiceJob: (i) => (services ??= liveServices(ecs, within))(i),
       now: Date.now,
       env: process.env,
     });

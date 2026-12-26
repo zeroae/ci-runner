@@ -35,20 +35,32 @@ const ACCEPT_MS = 180e3;
 // How long the patched runner may take to report a failed job, and to exit.
 const REPORT_MS = 30e3;
 const EXIT_MS = 5e3;
+// How long a job waits out a lack of capacity: from the first request for its task to
+// the last new one, and between two. An attempt already made may still get its capacity
+// then, or its answer from ECS, for a while after it was made: Fargate takes 13 to 21 s
+// to place a task when it has the capacity.
+const SHORTAGE_MS = 300e3;
+const ATTEMPT_MS = 15e3;
+const LATE_MS = 60e3;
+// How long the services have to become healthy, once their task has its capacity.
+const SERVICES_MS = 360e3;
 // The launcher's time left below which no task is started, so that it can still
 // report the job failed, and below which it stops watching for the takeover.
 const LAUNCH_MARGIN_MS = 90e3;
-const WATCH_MARGIN_MS = 60e3;
+const WATCH_MARGIN_MS = 65e3;
 // What a call to GitHub or ECS may take: 30 s, but 5 s once more would eat into the
 // margin above. So the job is still failed, and its task stopped, if every call hangs:
-// the last look begins with 60 s left and ends with 47 (5 + 5, and 3 of waiting), a
-// read and the report leave 25, and a read, the stop and the runner's exit leave 10.
+// the last look begins with 65 s left and ends with 52 (5 + 5, and 3 of waiting), a
+// read and the report leave 25, and a read, the search for a task that may have been
+// started, the stop and the runner's exit leave 5. The launcher then gives up the job's
+// place in line, which takes 3 at most.
 const CALL_MS = 30e3;
 const LAST_CALL_MS = 5e3;
 // What reporting a job failed leaves for reading what GitHub made of it.
 const REPORTED_MARGIN_MS = 25e3;
-// The signed link to the task's archive is used as soon as the task starts,
-// after ECS has pulled the services' images.
+// The signed link to the task's archive is used as soon as the task's runner starts,
+// once the services are healthy. Each attempt gets a new one, so it must outlast one
+// attempt only: at most SHORTAGE_MS + SERVICES_MS.
 const LINK_SECONDS = 15 * 60;
 
 // The tags a job stack takes from its task's: they name the main stack, and the
@@ -274,12 +286,13 @@ function refusal({ container, services, error }, arch, token) {
   return reason && `${CANT}: ${reason}. ${ELSEWHERE}`;
 }
 
-// The ARN of the task that RunTask started, or its reasons for none, thrown,
-// without the values of the task's services, if it has any.
-function startedTask({ tasks, failures }, services = []) {
-  if (tasks && tasks[0]) return tasks[0].taskArn;
-  const why = new Set((failures || []).map((f) => withoutValues(`${f.reason}${f.detail ? `: ${f.detail}` : ''}`, services)));
-  throw new Error(`no task launched: ${[...why].join('; ') || 'no failure given'}`);
+// Why RunTask started no task, in ECS's words.
+const refusalsIn = ({ failures }) => [...new Set((failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`))].join('; ') || 'no failure given';
+
+// The ARN of the task that RunTask started, or its reasons for none, thrown.
+function startedTask(answer) {
+  if (answer.tasks && answer.tasks[0]) return answer.tasks[0].taskArn;
+  throw new Error(`no task launched: ${refusalsIn(answer)}`);
 }
 
 // A task's containers that the runner waits for: `checked` names the services with
@@ -362,12 +375,41 @@ function withoutValues(reason, services) {
 const quotingNone = (call, services) => call.catch((e) => { throw new Error(withoutValues(String(e.message || e), services)); });
 
 // The kinds of reason that AWS gives, by its words: the one place that tells them
-// apart. Any other reason is `other`.
+// apart. Any other reason is `other`. AWS documents its words neither for a lack of
+// capacity nor for the account's limit: these are the ones known.
 const KINDS = [
   ['image', /^CannotPullContainerError/],
   ['start', /^Cannot(?:Start|Create)ContainerError/],
+  ['capacity', /^(?:\w+: )?Capacity is unavailable/i],
+  ['limit', /^(?:\w+: )?You.ve reached the limit on the number of /i],
 ];
 const kindOf = (reason) => (KINDS.find(([, words]) => words.test(reason)) || ['other'])[0];
+// AWS's reason, with a word on what it means where it could be taken for a shortage.
+const explained = (reason, text = reason) => (kindOf(reason) === 'limit' ? `${text} (this is the AWS account's own limit, not a lack of capacity: re-run the job later, or have the limit raised)` : text);
+
+// Whether ECS has had a machine for the task. ECS documents PENDING as waiting for one,
+// and pulls the images only after it, in ACTIVATING; but Fargate shows a task as
+// PENDING until all its containers have started, so the pull or a container tells too.
+const hadCapacity = (task) => Boolean(task.pullStartedAt) || ['ACTIVATING', 'RUNNING'].includes(task.lastStatus)
+  || (task.containers || []).some((c) => hasRun(c) || (c.reason && kindOf(c.reason) !== 'capacity'));
+// The reason of a task that ECS stops because there is no capacity for it, or nothing.
+// It is one that never had a machine: AWS gives SpotInterruption for a reclaim too.
+const lackOf = (task) => (kindOf(task.stoppedReason || '') === 'capacity' || task.stopCode === 'SpotInterruption'
+  ? task.stoppedReason || task.stopCode : undefined);
+
+// What a job is failed with when capacity didn't come back: `capacity` is its label, and
+// `other` the other Fargate one's, if the job fits there.
+const noCapacity = ({ capacity, other }, tries, ms) => new Error(`AWS had no ${capacity} capacity for this job: its CI runner asked for it ${tries === 1 ? 'once' : `${tries} times`} in ${Math.round(ms / 1000)} s. ${other
+  ? `Re-run it later, or with ${other} in its runs-on, which has capacity of its own.` : 'Re-run it later.'}`);
+
+// What an error of RunTask says of the task. AWS answers with a 4xx when it did nothing,
+// a throttled request included. After a 5xx, or no answer in time, the task may have
+// been started: ECS's docs say to repeat the request with its token. So may it after two
+// 4xx: ConflictException is about a task that the token already has, and
+// RequestAbortedException is a request cut off before its answer.
+const UNSURE = ['ConflictException', 'RequestAbortedException', 'RequestTimeoutException', 'RequestTimeout'];
+const isThrottle = ({ name, $metadata }) => $metadata?.httpStatusCode === 429 || /Throttl|TooManyRequests|RequestLimitExceeded/.test(name);
+const isRefusal = ({ name, $metadata }) => $metadata?.httpStatusCode >= 400 && $metadata.httpStatusCode < 500 && !UNSURE.includes(name);
 
 // What is said of a service that exited, wherever it is said: the place for a word on
 // its image, where that may be why, as on another architecture.
@@ -470,7 +512,7 @@ function endOf(task, about) {
   }
   const { exitCode } = shown({ name: RUNNER }) || {};
   const what = (cut) => [
-    cut(withoutValues(ownReason, services)),
+    cut(explained(ownReason, withoutValues(ownReason, services))),
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
     Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
@@ -575,8 +617,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // then rather than when the copy starts, so ordinary jobs never wait for it.
   function patchedRunner() {
     fetched ??= (async () => {
-      const version = (await s3.get('live')).toString().trim();
-      const archive = await s3.get(`versions/${version}/launcher.tar.gz`);
+      const version = (await s3.get('live', CALL_MS)).toString().trim();
+      const archive = await s3.get(`versions/${version}/launcher.tar.gz`, CALL_MS);
       // What a copy that was cut off left in this same place.
       fs.rmSync(work, { recursive: true, force: true });
       const dir = path.join(work, version);
@@ -661,7 +703,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
   // Creates the job stack and answers its outputs. A stack that fails is left
   // as it is: only the sweeper deletes job stacks.
-  async function createJobStack(name, services, { overrides, tags }, remaining) {
+  async function createJobStack(name, services, { overrides, tags }, { remaining, callMs }) {
     const body = JSON.stringify(jobTemplate(name, services, overrides, env));
     if (Buffer.byteLength(body) > TEMPLATE_LIMIT) {
       throw tooLarge(`${Buffer.byteLength(body)} bytes of at most 51,200 in its CloudFormation template`);
@@ -670,13 +712,13 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // With the token, a call sent twice makes one stack and no error.
       StackName: name, ClientRequestToken: name, TemplateBody: body, OnFailure: 'DO_NOTHING',
       Tags: tags.filter((t) => STACK_TAGS.includes(t.key)).map((t) => ({ Key: t.key, Value: t.value })),
-    }), services);
+    }, callMs()), services);
     for (;;) {
-      const [stack] = (await quotingNone(cloudformation.describeStacks({ StackName: name }), services)).Stacks;
+      const [stack] = (await quotingNone(cloudformation.describeStacks({ StackName: name }, callMs()), services)).Stacks;
       if (stack.StackStatus === 'CREATE_COMPLETE') return Object.fromEntries(stack.Outputs.map((o) => [o.OutputKey, o.OutputValue]));
       if (stack.StackStatus !== 'CREATE_IN_PROGRESS') {
         // The first resource that failed; the others were cancelled for it.
-        const failed = (await quotingNone(cloudformation.describeStackEvents({ StackName: name }), services)).StackEvents
+        const failed = (await quotingNone(cloudformation.describeStackEvents({ StackName: name }, callMs()), services)).StackEvents
           .filter((e) => e.ResourceStatus === 'CREATE_FAILED' && e.LogicalResourceId !== name).pop();
         const reason = (failed && failed.ResourceStatusReason) || stack.StackStatusReason || stack.StackStatus;
         // Only ECS knows how it counts a task definition, so its word is taken.
@@ -704,11 +746,14 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // the assignment still lasts for minutes, so only GitHub and the task tell how it
   // went. Answers how the handoff ended, or throws the reason if the job is still to
   // be failed.
-  // ECS starts the task's runner once the services with a health check are healthy, for which
-  // nothing in the task can fail the job. Until then this runner keeps its session
-  // too, so that GitHub tells it of a cancellation. A runner that connects before
-  // the session is released tries again 30 s later.
-  async function takeover(held, task, services, { request, runnerId, readJob, remaining, callMs }) {
+  // ECS starts the task's runner once it has a machine for the task and the services with
+  // a health check are healthy, for which nothing in the task can fail the job. Until then
+  // this runner keeps its session too, so that GitHub tells it of a cancellation. A runner
+  // that connects before the session is released tries again 30 s later.
+  // If ECS stops the task because it has no capacity for it, answers { lack }, its reason,
+  // once the task has ended: no part of it can run any more. `lastly` is when no new task
+  // would be started for the job; from then on this throws what `unplaced` makes.
+  async function takeover(held, task, services, { request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
     const about = { checked, services, group: env.RUNNER_LOG_GROUP, task };
@@ -720,17 +765,22 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     let waiting = checked;
     // Once seen it stays so, and the task's runner never starts.
     let unopened;
+    // When ECS first showed that it has a machine for the task.
+    let placed;
     const release = () => {
-      if (released || waiting.length) return;
+      if (released || !placed || waiting.length) return;
       held.release();
       released = true;
     };
-    release();
-    while (remaining() > WATCH_MARGIN_MS) {
+    // The services' time starts with the machine, however long ECS took to find one.
+    const timeLeft = () => released || now() < (placed ? placed + SERVICES_MS : Math.max(lastly, began + LATE_MS));
+    while (remaining() > WATCH_MARGIN_MS && timeLeft()) {
       // The task is read first: a job with no step after its task's end gets none.
       const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }, callMs()).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
       seen = shown || seen;
-      end = endOf(shown, about) || end;
+      if (shown && hadCapacity(shown)) placed ??= now();
+      const lack = shown && !placed && lackOf(shown);
+      if (!lack) end = endOf(shown, about) || end;
       const health = checkedIn(shown, checked);
       if (health.length) waiting = health.filter((c) => c.healthStatus !== 'HEALTHY').map((c) => c.name);
       // ECS shows a service's health up to 10 s late, but not that it started the
@@ -746,6 +796,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!released && !held.running()) throw died(held);
       // The services that wait for them never start, but ECS may keep the task for the others.
       if (unopened && job !== null) throw new Error(unopened);
+      if (lack && now() >= lastly) break;
+      // ECS documents STOPPED as the end; before it, the task's network is taken down.
+      if (lack && ['STOPPED', 'DELETED'].includes(shown.lastStatus)) return { lack };
       if (end && job !== null) throw new Error(end);
       if (health.some((c) => c.healthStatus === 'UNHEALTHY') && job !== null) {
         const failures = failuresIn(shown, about);
@@ -757,6 +810,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     // GitHub could not be read since.
     if (unopened) throw new Error(unopened);
     if (!released && end) throw new Error(end);
+    if (!placed) throw seen ? unplaced() : new Error(`ECS did not show the job's task for ${Math.round((now() - began) / 1000)} s after it was started, so the job could not be handed to it`);
     if (!released) {
       const seconds = Math.round((now() - began) / 1000);
       const failures = failuresIn(seen, about);
@@ -777,6 +831,60 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       return {};
     } catch (e) {
       return { unstopped: String(e.message || e) };
+    }
+  }
+
+  // Asks ECS for the job's task: { task }, or { lack }, its reason, if it has no capacity.
+  // Throws any other reason. Without a sure answer the same request is sent again, with its
+  // token, for which ECS starts no second task; until one comes, `attempt.unsure` says that
+  // there may be a task. `check` throws if the job is no longer ours, and `pause` waits.
+  // The launcher's client for this sends each request once: if the SDK repeated it, the
+  // last answer could be a refusal of the repeat, and hide that the first had none.
+  async function requestTask(attempt, input, { services, check, pause, until: end, remaining, callMs }) {
+    for (let wait = GITHUB_MS; ; wait = Math.min(2 * wait, ATTEMPT_MS)) {
+      let error;
+      try {
+        const answer = await ecs.runTask(input, callMs());
+        attempt.unsure = undefined;
+        if (answer.tasks && answer.tasks[0]) return { task: answer.tasks[0].taskArn };
+        const why = refusalsIn(answer);
+        if (kindOf(why) === 'capacity') return { lack: why };
+        throw Object.assign(new Error(`no task launched: ${explained(why, withoutValues(why, services))}`), { answered: true });
+      } catch (e) {
+        if (e.answered) throw e;
+        const text = String(e.message || e);
+        const kind = kindOf(text);
+        error = explained(text, withoutValues(text, services));
+        if (!isRefusal(e)) attempt.unsure = `ECS did not say whether it started the job's task: ${error}`;
+        else if (kind === 'capacity' && !attempt.unsure) return { lack: text };
+        else if (kind === 'limit' || (kind !== 'capacity' && !isThrottle(e))) throw new Error(error);
+      }
+      await pause(wait);
+      await check();
+      if (now() >= end() || remaining() <= WATCH_MARGIN_MS) throw new Error(attempt.unsure || error);
+    }
+  }
+
+  // The tasks of a job stack that ECS shows as told to run. It may show one late.
+  async function tasksOf(startedBy, { request, remaining, callMs }) {
+    for (let tries = 1; ; tries++) {
+      // ECS takes no other filter beside startedBy, and then lists only such tasks.
+      const { taskArns = [] } = await ecs.listTasks({ cluster: request.cluster, startedBy }, callMs());
+      if (taskArns.length || tries === 3 || remaining() < REPORTED_MARGIN_MS) return taskArns;
+      await sleep(GITHUB_MS);
+    }
+  }
+
+  // Stops what an attempt may have left running, for a job that ended before a task took
+  // it over. Answers the task, and why it may still run, if so.
+  async function cleanUp({ task, unsure }, startedBy, launch) {
+    if (!unsure) return { task, ...(task && await stop(task, launch)) };
+    try {
+      const [found] = await tasksOf(startedBy, launch);
+      if (found) return { task: found, ...await stop(found, launch) };
+      return { unstopped: `${unsure}. It shows none started by ${startedBy}` };
+    } catch (e) {
+      return { unstopped: `${unsure}. Its tasks can't be listed either: ${e.message || e}` };
     }
   }
 
@@ -845,14 +953,16 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   }
 
   // Launches one service job: { name, runnerId, jitConfig } is its registration,
-  // `arch` its architecture, `request` the RunTask of its task but for the task
-  // definition, `readJob(ms)` reads the job from GitHub within that time and
+  // `arch` its architecture, `capacity` its label and `other` that of the other Fargate
+  // one, if the job fits there, `request` the RunTask of its task but for the task
+  // definition, `retrying` is told of each new attempt after a lack of capacity,
+  // `readJob(ms)` reads the job from GitHub within that time and
   // `remaining` tells the milliseconds the launcher has left. Answers { handoff, why, task, version }
   // for a job that was accepted: it never queues again, and if it failed, that is
   // already reported on GitHub, unless it is `unreported`. Otherwise answers
   // { failure }, with `unassigned` for a job that wasn't given to this runner.
   return async function launchServiceJob(launch) {
-    const { name, runnerId, jitConfig, arch, request, remaining } = launch;
+    const { name, runnerId, jitConfig, arch, request, remaining, retrying } = launch;
     const callMs = () => Math.max(LAST_CALL_MS, Math.min(CALL_MS, remaining() - WATCH_MARGIN_MS));
     const readJob = () => launch.readJob(callMs());
     // The launch, whose calls to GitHub and ECS end in time.
@@ -860,9 +970,13 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     let held;
     let given = false;
     let version;
-    let task;
+    // <stack>-job-<stamp>-<job id>, from the runner's <stack>-<stamp>-<job id>.
+    const launchId = name.slice(env.STACK_NAME.length + 1);
+    const stackName = `${env.STACK_NAME}-job-${launchId}`;
+    // The one under way: its task, or that ECS hasn't said whether there is one.
+    let attempt = {};
     const ended = async (outcome) => ({
-      ...outcome, ...(task && !['taken over', 'not seen'].includes(outcome.handoff) && await stop(task, timed)), task, version,
+      ...outcome, ...(['taken over', 'not seen'].includes(outcome.handoff) ? { task: attempt.task } : await cleanUp(attempt, stackName, timed)), version,
     });
     try {
       const runner = await patchedRunner();
@@ -882,20 +996,52 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       const report = held.services();
       const refused = refusal(report, arch, held.token());
       if (refused) throw new Error(refused);
-      const secret = secretOf(held.bootstrap(await s3.link(`versions/${version}/task.tar.gz`, LINK_SECONDS)), report.services);
-
-      // <stack>-job-<stamp>-<job id>, from the runner's <stack>-<stamp>-<job id>.
-      const stackName = `${env.STACK_NAME}-job${name.slice(env.STACK_NAME.length)}`;
-      const stack = await createJobStack(stackName, report.services, request, remaining);
-      await jobSecret.put({ SecretId: stack.Secret, SecretString: secret });
+      const { services } = report;
+      const archive = `versions/${version}/task.tar.gz`;
+      const newSecret = async () => secretOf(held.bootstrap(await s3.link(archive, LINK_SECONDS)), services);
+      // Before the stack is made: it may be too large.
+      let secret = await newSecret();
+      const stack = await createJobStack(stackName, services, request, timed);
 
       // A job cancelled or lost meanwhile gets no task.
-      const job = await latest();
-      if (!held.running()) throw died(held);
-      if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
-      if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
-      task = startedTask(await quotingNone(ecs.runTask({ ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName }), report.services), report.services);
-      return await ended(await takeover(held, task, report.services, timed));
+      const check = async () => {
+        const job = await latest();
+        if (!held.running()) throw died(held);
+        if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
+        if (remaining() < LAUNCH_MARGIN_MS) throw new Error('no time left to start the task');
+      };
+      // A runner that is told of a cancellation stops, so the wait ends then.
+      const pause = async (ms) => {
+        await until(() => !held.running(), ms);
+        if (!held.running()) throw died(held);
+      };
+      let first;
+      let lack;
+      for (let n = 1; ; n++) {
+        const over = () => noCapacity(launch, n - 1, now() - first);
+        const last = () => first + SHORTAGE_MS;
+        if (lack && now() >= last()) throw over();
+        // A new link for each attempt. No task starts from the secret now: the attempt
+        // before made none, or has ended.
+        if (lack) secret = await newSecret();
+        await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
+        await check();
+        if (lack && now() >= last()) throw over();
+        if (lack) retrying({ no_capacity: launch.capacity, reason: withoutValues(lack, services), attempt: n, waited_s: Math.round((now() - first) / 1000) });
+        const began = now();
+        first ??= began;
+        // ECS gives a token its first answer again, a refusal too, so each attempt has its
+        // own. A runner's name is used once, so its part here makes the token one job's.
+        const input = { ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName, clientToken: `${launchId}-${n}` };
+        ({ task: attempt.task, lack } = await requestTask(attempt, input, { services, check, pause, until: () => Math.max(last(), began + LATE_MS), remaining, callMs }));
+        if (attempt.task) {
+          const outcome = await takeover(held, attempt.task, services, { ...timed, lastly: last(), unplaced: () => noCapacity(launch, n, now() - first) });
+          if (!outcome.lack) return await ended(outcome);
+          lack = outcome.lack;
+          attempt = {};
+        }
+        await pause(ATTEMPT_MS);
+      }
     } catch (e) {
       const why = String(e.message || e);
       return given ? await ended(await giveUp(held, why, timed)) : { failure: why };

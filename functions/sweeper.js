@@ -17,8 +17,9 @@ const RUNNER_ID_TAG = 'ci-runner:runner-id';
 // A registration is minted before its instance exists. A name carrying a UTC
 // <YYYYmmddHHMMSS> token is left alone for GRACE after that time. So is a job
 // stack after its creation, which comes before its task: GRACE is longer than
-// the launcher can run, so a launch is over by then.
-const GRACE_MS = 10 * 60 * 1000;
+// the launcher can run (15 minutes), so a launch is over by then. A service job that
+// waits for capacity may have no task for minutes, or only one that has ended.
+const GRACE_MS = 20 * 60 * 1000;
 const STAMP = /(?:^|-)(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:-|$)/;
 // How far into a run, of its 60 s, a registration's removal may still start.
 const REMOVALS_MS = 35e3;

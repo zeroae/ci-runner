@@ -217,8 +217,9 @@ jobs:
     3 retries, no start period.
   - Fargate allows an interval of 5 to 300 s, a timeout of 2 to 60 s, 1 to 10
     retries and a start period of 0 to 300 s, in whole seconds.
-  - A service has about 5 minutes from its start to become healthy, whatever its
-    settings allow, or less when GitHub is slow to hand the job over. One that takes longer, becomes unhealthy or stops first fails
+  - The services have about 6 minutes to become healthy, whatever their settings
+    allow. Pulling their images counts, but waiting for capacity doesn't. They may have
+    only 4 if GitHub was slow to hand the job over and AWS was short of capacity too. One that takes longer, becomes unhealthy or stops first fails
     the job before its first step, with a message that names it. If one stops, Fargate
     stops the others too, so the message may name several it could be.
   - That message links the log of each service it names that ran. The link opens in the AWS console, for
@@ -252,6 +253,9 @@ jobs:
 - **A service that stops doesn't stop the job** once its steps have started.
 - **It starts later** than a Fargate job without services: about a minute from
   queued to the first step.
+- **It waits up to 5 minutes for capacity** if AWS has none, then fails with a message
+  that says so. It isn't moved to another capacity by itself: re-run it later, or on the
+  other Fargate capacity if the message names that.
 
 A Postgres with its password in a secret, ready before the first step:
 

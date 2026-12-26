@@ -172,13 +172,16 @@ terminated.
 4. Removes each runner in the group that is `offline`, not busy, and has no
    instance or task (see below). One that GitHub refuses to remove is logged, and
    doesn't keep the others; one already gone (`404`) is no failure.
-5. Deletes each **job stack** (see "A service job") that is over **10 minutes**
+5. Deletes each **job stack** (see "A service job") that is over **20 minutes**
    old and has no task, or whose task has stopped. A task told to stop counts
    until it is `STOPPED`, so for this step the sweeper also lists the tasks whose
-   desired status is `STOPPED`. The 10 minutes are longer than the launcher can
-   run (450 s), so no launch is still about to start the task. Only this deletes
-   job stacks, and a finished job's stack lasts up to 10 minutes longer than its
-   task.
+   desired status is `STOPPED`. The 20 minutes are longer than the launcher can
+   run (900 s), so no launch is still about to start the task: a job that waits for
+   capacity may have no task for 5 minutes, or only ones that have stopped. Only this
+   deletes job stacks. A job's stack and secret go up to 10 minutes after its task
+   has stopped, but no sooner than 20 to 30 minutes after they were made. So those of
+   a short job last up to about 10 minutes longer than when the launcher's limit was
+   450 s and this one 10 minutes.
 
 CloudFormation deletes a stack after the run has ended. If that fails, the stack
 is `DELETE_FAILED`: the next run deletes it again, and its log line names the
@@ -220,7 +223,7 @@ Whatever launches a runner (`scripts/hand-launch.sh`, the launcher) must:
 - put a UTC `YYYYmmddHHMMSS` timestamp of the mint in the name as its own
   `-`-separated token, for example `ci-runner-20261112113000-<job id>`.
   The registration exists before its instance does, so the sweeper leaves a
-  runner alone for 10 minutes after that time. A name with no stamp gets no
+  runner alone for 20 minutes after that time. A name with no stamp gets no
   grace.
 
 Every instance not yet `terminated` counts, so a runner whose instance is
@@ -354,12 +357,13 @@ running on it). Until ADR-0004 the webhook repaired swaps instead (ADR-0003).
 Its role allows `GetSecretValue` on the secret, `SendMessage` on the queue and
 `lambda:InvokeFunction` on the notifier, and nothing on EC2 or ECS.
 
-**The queue** `${stack}-jobs` has a 600 s visibility timeout, longer than the
-launcher's 450 s, or a service job's message would be delivered again while the
+**The queue** `${stack}-jobs` has a 960 s visibility timeout, longer than the
+launcher's 900 s, or a service job's message would be delivered again while the
 launcher still holds the job. A message the launcher fails comes back after 120 s
 all the same: the launcher sets that on the message itself (`RETRY_SECONDS`, with
 `ChangeMessageVisibility`). Only one whose launcher crashed or ran out of time
-waits the 600 s. A message that
+waits the 960 s, an ordinary job's too: its next try comes 16 minutes after the last
+one began. A message that
 fails 5 receives goes to `${stack}-jobs-dlq` (kept 14 days). The outputs are
 `JobQueueUrl` and `JobDeadLetterQueueUrl`.
 
@@ -424,8 +428,16 @@ failures per message), for each job:
    | The job | Its place counts for | It lasts |
    |---|---|---|
    | waits for the budget | the jobs after it | until its next check, or 240 s without one |
-   | launches | every job | until the launch ends, which for a service job can take most of the launcher's 450 s; 480 s if the launcher is cut off |
+   | launches | every job | until the launch ends, which for a service job can take most of the launcher's 900 s; 930 s if the launcher is cut off |
    | has launched | every job, until its machine is listed | 30 s |
+
+   A service job that waits for Fargate to have capacity ("Waiting for capacity",
+   below) is launching all that time, so it holds its vCPUs of its own capacity's
+   budget. It counts once: by its place while no task of its runner's name is listed,
+   and otherwise by its task, until ECS shows that as `STOPPED`. Each attempt is a new
+   task, but only once the one before has stopped, and all carry the same name.
+   A launcher that crashes leaves its place behind, so its job's vCPUs are kept from the
+   other jobs of that capacity for up to 930 s, unless its machine is listed.
 
    The place is deleted when the job is dropped, served or waits for a relaunch,
    when its launch fails, and when a service job ends before its task takes it over.
@@ -680,13 +692,16 @@ runner's registration:
 
 ```js
 createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
-  -> launchServiceJob({ name, runnerId, jitConfig, arch, request, readJob, remaining })
+  -> launchServiceJob({ name, runnerId, jitConfig, arch, capacity, other, request, readJob, remaining, retrying })
   -> { handoff, why, unreported, unstopped, task, version } | { failure, unassigned }
 ```
 
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
   ordinary `RunTask` without a task definition and a command; `readJob(ms)` reads
   the job from GitHub within that time; `remaining` gives the milliseconds the launcher has left.
+- `capacity` is the job's capacity label, and `other` the other Fargate one, if the
+  job's vCPUs fit that one's whole budget. `retrying` is told of each new attempt after
+  a lack of capacity, for the log.
 - `handoff` is the answer for a job GitHub gave to this runner, whatever became of
   it: `taken over`, `cancelled`, `failed` or `not seen` (below), with `why` for the
   last two. `task` is the task's ARN, if one was started, and `version` the
@@ -730,12 +745,14 @@ What it does, in order:
 5. Writes the job's secret (below). The runner's entry holds the assignment, the
    runner's configuration, and a link to `task.tar.gz`, signed for 15 minutes.
 6. Checks that GitHub still has the job in progress on this runner, then calls
-   `RunTask`. A job cancelled by then gets no task.
+   `RunTask`. A job cancelled by then gets no task. If ECS has no capacity, it does
+   steps 5 and 6 again for up to 5 minutes ("Waiting for capacity", below).
 7. Looks at the task and the job every 3 s until a step has started on this
    runner. Until then the patched runner keeps renewing the job. It is told to
-   release its session at once, or, if a service has a health check, when they are
-   all healthy (below). A task that ends first (a wrong image name, no
-   capacity) fails the job with ECS's reason, and names each service that failed ("Why a
+   release its session once ECS has a machine for the task, and, if a service has a
+   health check, when they are
+   all healthy (below). A task that ends first (a wrong image name) fails the job
+   with ECS's reason, and names each service that failed ("Why a
    service job didn't start", below). For a service that can't be started,
    ECS quotes the settings, so the message names those it sets and keeps only the
    system's error, such as `permission denied`. In any other reason or error that ECS or
@@ -750,6 +767,59 @@ What it does, in order:
    first step: its services, or its wait for them, would go on. If it can't, the
    job's log line says why in `unstopped`, and the sweeper stops the task 2 hours
    after its start.
+
+**Waiting for capacity.** Fargate, Spot above all, may have no capacity for a while.
+GitHub never queues an accepted job again, so the launcher waits it out.
+
+- `lackOf()` and `kindOf()` tell a lack of capacity from every other reason. ECS says it in one of two
+  ways: `RunTask` answers `Capacity is unavailable at this time`, or ECS stops the
+  task before it ever had a machine, for that reason or as `SpotInterruption`, which
+  [AWS gives](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/spot-interruption-errors.html)
+  for no Spot capacity as well as for a reclaim. Any other reason fails the job at
+  once: a wrong image, or one the launcher doesn't know, as ECS gave it. The account's own vCPU limit does
+  too, and the message says that it is the account's.
+- A new attempt starts 15 s after the last one ended, and none later than 5 minutes
+  after the first. One made by then may still get its capacity until 60 s after its
+  own start. After that the job fails with a message that names the
+  capacity, and `other` if there is one. The launcher never moves a job itself.
+- **Never two tasks.** Each attempt has a client token of its own, `<stamp>-<job
+  id>-<n>`; ECS answers a token it knows with what it did the first time, a refusal
+  too. After a timeout, a 5xx, a `ConflictException` or a request that was cut off, there may be a
+  task, so the launcher sends the same request with the same token, until ECS says.
+  Throttling is a clear no, and is sent again the same way. If ECS never says, the job
+  fails, and the launcher looks for the task by its `startedBy`, the job stack's name,
+  and stops it, or logs in `unstopped` that it found none. The client for this has
+  the SDK's own retries off: they keep the token, but their last answer could
+  hide that an earlier one was lost.
+- A new attempt waits until `DescribeTasks` shows the earlier task as `STOPPED`, which
+  ECS documents as its end. In `DEPROVISIONING` its network is still taken down. While ECS can't be read, there is no
+  new attempt.
+- Before each attempt the job is read from GitHub again, and the secret is written
+  again with a new link. The link ends with the launcher's temporary credentials, however long it was signed for, so
+  each is only as old as its attempt. No task can be starting from the secret then.
+- `hadCapacity()` tells when ECS has a machine: `pullStartedAt` is set, the task is
+  `ACTIVATING` or `RUNNING`, or one of its containers has run. `PENDING` alone doesn't
+  say it. Only then may the patched runner release its session, so until then GitHub
+  can tell it of a cancellation, which ends the wait at once.
+- All attempts share one job stack and one version of the patched runner.
+
+**The launcher's 900 s**, the most Lambda allows, for a service job:
+
+| Part | At most |
+|---|---|
+| The job stack and the secret | 30 s |
+| From the first attempt to the last | 300 s |
+| The last attempt gets its capacity | 60 s |
+| Its services become healthy | 360 s |
+| Failing the job and stopping its task | 65 s |
+| **Total** | 815 s |
+
+The other 85 s are for GitHub to hand the job over, which takes seconds, and for an
+uncertain answer to the last attempt, 60 s at most. A hand-over at its worst takes 210 s (180 s until the launcher
+stops waiting, and 30 s more if GitHub then shows the job as given). After that and the longest wait for capacity, the
+services have about 4 minutes. Each wait ends in time to leave the last 65 s, in
+which every call is cut off after 5 s, and those for the waiting line, the launcher's last,
+after 3 s. The tests hang each part in turn, and at least 5 s are left.
 
 **Health checks.** `healthOf()` reads a service's `options:`, and `refusal()` passes on
 what it can't do. `wordsOf()` splits the string as EC2 does, where GitHub's runner
@@ -768,13 +838,12 @@ service that never gets there. The launcher does, from what `DescribeTasks` show
   error points to none. Only one that was healthy and ended by a signal (137 or 143)
   is ruled out; the message names the service that is left, or says "one of the
   services" if several are, each with its exit code.
-- One that isn't healthy 60 s before the launcher's time runs out fails the job too.
-  In those 60 s each read of GitHub, and each call to ECS, is cut off after 5 s, so the
-  job is failed and its task is stopped in time even if they all hang.
+- One that isn't healthy 6 minutes after ECS had a machine for the task fails the job
+  too, or 65 s before the launcher's time runs out, if that is sooner ("The launcher's
+  900 s", above).
   ECS sets no limit here, because `startTimeout` is left unset: the most AWS documents
-  for it, 120 s, would cut a start period of 300 s short. So a service has what is
-  left of the launcher's 450 s: about 5 minutes from its start, and up to 3 minutes
-  less if GitHub is slow to give the job to its runner.
+  for it, 120 s, would cut a start period of 300 s short. Pulling the images counts
+  towards the 6 minutes.
 
 While the services become healthy the patched runner keeps its session open, because
 GitHub sends a cancellation only to an open session, and the task's runner opens its
@@ -897,10 +966,16 @@ unreported, unstopped, task, version}`:
 | `taken over` | a step started in the task |
 | `cancelled` | GitHub ended the job as cancelled before the launcher saw a step start |
 | `failed` | lost before its first step, for the reason in `why`. With `unreported`, the reason may not be on the job in GitHub, which fails one still in progress about 10 minutes later. |
-| `not seen` | no step had started 60 s before the launcher's time ran out. The job is left to its task, which can take it over for about 10 minutes more |
+| `not seen` | no step had started 65 s before the launcher's time ran out. The job is left to its task, which can take it over for about 10 minutes more |
 
 The ordinary `launched` line follows `taken over` and `not seen`. The runbook's
 "Read the logs" has the query that counts them.
+
+Each new attempt after a lack of capacity has a line of its own, `{repo, job_id,
+no_capacity, reason, attempt, waited_s}`: the capacity's label, ECS's reason (without
+the values of the services' settings), the number of the attempt that starts now, and
+the seconds since the first. It has no `handoff`, so a job still has one line with that.
+The runbook has the query that counts the shortages.
 
 ## Reporting a Spot reclaim: the notifier
 
@@ -926,7 +1001,9 @@ For each event it:
    `ci-runner:stack=<stack>`, `ci-runner:head-sha`, `ci-runner:job-id` and a
    `ci-runner:repo` in `GITHUB_ORG`: the launcher's tags. An instance from
    `make hand-launch` or a task run by hand has no job tags and is ignored,
-   as is a task whose tags are gone.
+   as is a task whose tags are gone. A task that never had a machine is ignored too:
+   ECS stops one with the same `SpotInterruption` when it has no Spot capacity for it
+   ("Waiting for capacity", above).
 2. Signs an App JWT, finds the repo's installation
    (`GET /repos/{repo}/installation`) and gets its token.
 3. Reads the job from GitHub (`GET /repos/{repo}/actions/jobs/{job_id}`), the

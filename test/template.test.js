@@ -215,7 +215,8 @@ test('for a service job the launcher may make and read the job\'s own resources 
 test('the queue hides a message for longer than the launcher can run', () => {
   const visibility = Number(resource('JobQueue').match(/VisibilityTimeout: (\d+)/)[1]);
   const timeout = Number(resource('LauncherFunction').match(/\n {6}Timeout: (\d+)/)[1]);
-  assert.equal(timeout, 450);
+  // Lambda's most: a service job may wait 5 minutes for capacity.
+  assert.equal(timeout, 900);
   assert.ok(visibility > timeout, `${visibility} <= ${timeout}`);
 });
 
