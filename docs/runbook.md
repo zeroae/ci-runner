@@ -642,10 +642,10 @@ The issue names the step. Its link leads to the run, whose log says why:
 
 | Step | What to do |
 |---|---|
-| finding the release | GitHub didn't answer, or its release has no checksum or commit yet. Start again: `make runner-update`. If a release was named, check its number: `gh release list --repo actions/runner` |
+| finding the release | GitHub didn't answer, or its release has no commit yet, or lacks an archive or its checksum, and the log says for which architecture. Start again: `make runner-update`. If a release was named, check its number: `gh release list --repo actions/runner` |
 | reading the published versions | the workflow can't read the bucket. Check the repo variables `RUNNER_BUCKET` and `AWS_IMAGE_PUSH_ROLE_ARN` (`gh variable list`), and that the stack with the role's rights is deployed (`make deploy`). If the log says that the run's files could not be compared with `main`'s, GitHub didn't answer. Then `make runner-update` |
 | applying the patch | GitHub changed the code that we patch. Mend the patch (below) |
-| testing | see which test fails: `make runner-test RELEASE=<release>`. If GitHub changed what we patch, mend the patch (below) |
+| testing | the run shows which architecture failed, `test (x64, …)` or `test (arm64, …)`, and its log which test. `make runner-test RELEASE=<release>` runs them again, for your machine's architecture only. If a test of GitHub's that has nothing to do with our patch failed, it may be one that fails now and then under load, such as `CanceledBackgroundStepDoesNotAffectJobResult`: `make runner-update`. If GitHub changed what we patch, mend the patch (below) |
 | building | `make runner-build RELEASE=<release>` shows the same error. If the patch no longer compiles, mend it (below) |
 | publishing | an upload or the candidate pointer failed. `make runner-update` goes on from there, and replaces half an upload |
 | proving | the canary repo's service job failed, or didn't finish in 20 minutes: `make canary-runs` lists it. See "A failed proof" below. If the log says that the job could not be cancelled, it may still run: cancel it in the canary repo |

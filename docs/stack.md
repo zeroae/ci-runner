@@ -1005,7 +1005,7 @@ prove or roll back the patched runner" has the commands.
   below). **`github.js`** holds their calls to GitHub.
 - **`.github/workflows/patched-runner.yml`** runs the update on `main`. On a pull
   request that touches `patched-runner/` or the workflow, it runs the scripts'
-  tests and GitHub's suite, and builds. For the other files it watches (the
+  tests and GitHub's suite, and builds, all on a native machine of each architecture. For the other files it watches (the
   Makefile, the S3 emulator's), it runs only the scripts' tests, so a GitHub
   release that our patch doesn't fit can't fail them.
 
@@ -1085,8 +1085,8 @@ credential hold it:
 | `find` | finds the release, and names the version it makes with our files | none |
 | `decide` | stops the run if `main` has newer files of ours. Else looks at the bucket: the version is live or refused (nothing more happens, but a candidate that still names it is cleared), published but not live (it is proved again), or new | publishing role |
 | `patch` | applies the patch | none |
-| `test` | the scripts' tests, and GitHub's suite with ours in it | none |
-| `build` | builds the version | none |
+| `test` | the scripts' tests, and GitHub's suite with ours in it, on a native machine of each architecture. It passes only if both do | none |
+| `build` | builds the version, for both architectures | none |
 | `publish` | uploads it, unless an earlier run did, and makes it the candidate | publishing role |
 | `prove` | runs `prove.js`, and `prove.js cancel` unless that passed | the proof's App |
 | `live` | puts it live, only after a passed proof, and only if `main` still has the same files of ours and no newer GitHub release is live, unless a person named this one | publishing role |
