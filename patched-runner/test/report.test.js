@@ -45,6 +45,13 @@ for (const [step, broken, words] of [
   });
 }
 
+test('a suite that fails on one architecture alone is named as the step "testing"', async () => {
+  for (const arch of ['x64', 'arm64']) {
+    const { body } = await theIssue({ broken: `test on ${arch}` });
+    assert.ok(body.includes('2.340.0 failed at **testing**.'), body);
+  }
+});
+
 test('a second proof that is cancelled is named, not the steps it skipped', async () => {
   const issue = await theIssue({ published: [LIVE, NEW] }, { cancelled: 'prove' });
   assert.match(issue.body, /stopped at \*\*proving\*\*/);
