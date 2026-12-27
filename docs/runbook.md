@@ -359,7 +359,7 @@ gh api repos/zeroae/<repo>/commits/<sha>/check-runs \
   --jq '.check_runs[] | select(.name | startswith("ci-runner /")) | [.name, .conclusion, .output.title] | @tsv'
 ```
 
-A job lost **without** that check run wasn't a Spot reclaim. Look in the
+A job lost **without** that check run most likely wasn't a Spot reclaim. Look in the
 notifier's log for a line `reported <instance or task id>: <repo> job <id>`
 (or `already reported ...`, or `survived: ...`). A line
 `ignored <id>: its runner is not running job <id> (...)` means the machine's
@@ -378,10 +378,12 @@ capacity for it. The launcher and the notifier also count a network interface th
 afterwards: a stopped task shows its interface as `DELETED`. The notifier looks anew at
 each event, so it may miss one that is gone by then, and log `had no Spot capacity` for a
 reclaim. If it also logged `reported` for the task, that line is the right one. For a
-service job, trust the launcher's log over both, since it remembers the interface: a
-`no_capacity` line, or a `why` that starts with `AWS had no`, is a shortage, and a `why`
-that starts with `The job's task ended before its first step: Your Spot Task was
-interrupted` is a reclaim. A job that sits
+service job lost before its first step, trust the launcher's log over `had no Spot
+capacity` and over `describe-tasks`, since it remembers the interface. Go by the job's
+`handoff` line, since a `no_capacity` line is about an earlier attempt: a `why` that
+starts with `AWS had no` is a shortage, and one that starts with `The job's task ended
+before its first step: Your Spot Task was interrupted` is a reclaim. After `taken over`,
+the task had a machine, so a `SpotInterruption` is a reclaim. A job that sits
 *Waiting for a runner* is not lost: see [traps.md](traps.md), then the launcher's
 log.
 
@@ -757,9 +759,9 @@ again. Find out which of these it is:
     Nothing is left to tell GitHub, so only the launcher's line has this message
     (`"unreported": true`), and GitHub fails the job about 10 minutes later.
   - `the patched runner stopped before it held the job` or `the patched runner did not take
-    the job GitHub gave it`: most likely the patch too: mend it. With `"unreported": true`,
-    the message may not be on the job's page, and GitHub fails a job that is still in
-    progress about 10 minutes later.
+    the job GitHub gave it`: most likely the patch too: mend it. The first is never on the
+    job's page, and the second may be missing there (`"unreported": true`). GitHub then
+    fails a job that is still in progress about 10 minutes later.
   - `the runner exited with code ...`: the version's runner failed inside the task, so
     suspect the patch. Read the task's log.
   - a service that failed to start: read the reason, and its log if the message links to
