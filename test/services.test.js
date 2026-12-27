@@ -1903,6 +1903,9 @@ for (const [what, services, task, why] of [
   ['that of the one service whose image was not pulled', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM } }), noVersion('java', IBM)],
   ['that of two of three services', [redis, { ...redis, id: 'db', ports: [] }, java], notPulled({ cache: { ...none, image: 'redis' }, db: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM } }),
     `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
+  // Its container has another reason: that is no doubt about whose image it is.
+  ['that of the one service whose image was not pulled, and which has another reason too', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM, reason: 'ResourceInitializationError: unable to pull secrets' } }),
+    `${noVersion('java', IBM)}; java: ResourceInitializationError: unable to pull secrets`],
   ['none of its services\', which were all pulled', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM, imageDigest: 'sha256:2' } }), NO_PLATFORM],
   // Not a service's: ECS says so of the runner.
   ['the runner\'s own', [java], notPulled({ java: none }, { reason: NO_PLATFORM }), NO_PLATFORM],
