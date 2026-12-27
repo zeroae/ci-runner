@@ -1932,7 +1932,8 @@ for (const [arch, m, , , may] of [[...ARCHES[0], ''], [...ARCHES[1], MAY]]) {
     const waited = 'stopped while the job waited for its services to be healthy:';
     // 255 is how an image built for x64 only ended on arm64 (#95), but any program may.
     for (const [task, why] of [
-      ...[255, 1, 0].map((exitCode) => [failedToStart({ db: { exitCode, healthStatus: 'UNKNOWN' } }), `${ended}the service db ${waited}\ndb exited with code ${exitCode}${may}. Its log: ${logOf('db')}`]),
+      // One that ended without an error did run, and so may one that a signal stopped.
+      ...[[255, may], [1, may], [0, ''], [137, ''], [143, '']].map(([exitCode, said]) => [failedToStart({ db: { exitCode, healthStatus: 'UNKNOWN' } }), `${ended}the service db ${waited}\ndb exited with code ${exitCode}${said}. Its log: ${logOf('db')}`]),
       // ECS says why, or has shown that its program ran.
       [failedToStart({ db: { exitCode: 137, reason: 'OutOfMemoryError: container killed', healthStatus: 'UNKNOWN' } }), `The job's task ended before its first step: Task failed to start\ndb exited with code 137 (OutOfMemoryError: container killed). Its log: ${logOf('db')}`],
       [failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' } }), `${ended}the service db ${waited}\ndb exited with code 2. Its log: ${logOf('db')}`],

@@ -806,7 +806,7 @@ capacity's budget and waiting line, and the wait for capacity.
   | The image | What ECS shows | The message |
   |---|---|---|
   | published for a list of architectures without `arm64` | `does not contain descriptor matching platform` as the task's reason, with neither the image nor the container: the kind `platform` in `KINDS` | names the image if the job has one service, a container shows the reason or only one service's image has no `imageDigest`, else lists the services whose image has none. If every service's image has one, AWS's words stay |
-  | built for `x64` only, with no list | the service ends with exit code 255, which any program may; its log says `exec format error`, and the launcher may not read that | gives the exit code, and says that the image may have no `arm64` version (`exitOf()`), unless ECS gives a reason or had shown the service as healthy |
+  | built for `x64` only, with no list | the service ends with exit code 255, which any program may; its log says `exec format error`, and the launcher may not read that | gives the exit code, and says that the image may have no `arm64` version (`exitOf()`), unless ECS gives a reason or had shown the service as healthy. Nor is it said of code 0, or of 137 and 143, a signal's: that program ran, or ECS stopped it |
 
   The second fails the job only if the service has a health check. Else the job starts
   without its service. On `x64` no message speaks of `arm64`, and AWS's words stay as they are.

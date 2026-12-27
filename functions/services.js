@@ -456,10 +456,12 @@ const lacksArm64 = (reason, arch) => arch === 'arm64' && kindOf(reason) === 'pla
 
 // What is said of a service that exited, wherever it is said. On arm64 its image may be
 // why: one built for x64 only is started all the same, and its program then ends at once.
-// The code doesn't tell: that one is 255, which any program may end with (#95). Nothing is
-// said of the image where ECS gives a reason, or has shown the service as healthy.
+// The code doesn't tell: that one is 255, which any program may end with (#95), and a script
+// in the image may give another error. But a program that ended with 0 did run, and one that
+// a signal ended ran or was stopped by ECS. So nothing is said of the image then, nor where
+// ECS gives a reason, or has shown the service as healthy.
 const exitOf = ({ name, exitCode, reason, healthStatus }, arch) => `${name} exited with code ${exitCode}${
-  arch === 'arm64' && !reason && healthStatus !== 'HEALTHY' ? ` (its image ${MAY_LACK})` : ''}`;
+  arch === 'arm64' && ![0, ...BY_SIGNAL].includes(exitCode) && !reason && healthStatus !== 'HEALTHY' ? ` (its image ${MAY_LACK})` : ''}`;
 
 // How a service failed, as ECS shows its container, or nothing: { name, kind, say, ran,
 // blamed }. `kind` is the kind of ECS's reason, or without one `exit` or `unhealthy`.
@@ -601,8 +603,8 @@ function endOf(ended, about) {
     exits = exits.filter((f) => shown(f).exitCode !== 0 && !bySignal(f))
       .map((f) => ({ ...f, say: (cut) => `${f.say(cut)}, maybe only because the task ended` }));
   } else if (exits.length) {
-    const suspects = exits.filter((f) => !(shown(f).healthStatus === 'HEALTHY' && bySignal(f)));
-    if (suspects.length) exits = suspects;
+    const named = exits.filter((f) => !(shown(f).healthStatus === 'HEALTHY' && bySignal(f)));
+    if (named.length) exits = named;
     stopped = `${exits.length > 1 ? 'one of the services' : `the service ${exits[0].name}`} stopped while the job waited for its services to be healthy:`;
   }
   const { exitCode } = shown({ name: RUNNER }) || {};
