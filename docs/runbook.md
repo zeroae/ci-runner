@@ -129,7 +129,9 @@ repo. Whoever deploys a branch owns the stack until they report back.
   changes, not an older stack.
 - **Review twice.** Deploy only code that has had its `/code-review`, and
   read the CloudFormation change set before executing it: in-place updates
-  only, nothing replaced or deleted.
+  only, nothing replaced or deleted. The two task definitions are the exception: any
+  change to one, such as to `fargate/hook.js`, shows as a replacement and makes a new
+  revision.
 - **Keep shared budgets.** Consumer jobs draw on the same budgets, so prove a
   deferral on On-Demand at a low budget, not by lowering Spot. Restore every
   parameter you override from the same script, with a `trap`, so a failure
@@ -666,6 +668,10 @@ workflow:
 
 If you didn't, the proof most likely fails and the live version stays. Do them then, and
 start an update: `make runner-update`.
+
+If the updates are held (above), keep them held from the copy until the merge. Until then
+an update builds `main`'s files, which may not pass the new proof, and an issue opens for
+nothing. Turn the workflow on just before you merge, so that the merge starts the update.
 
 **GitHub turns the schedule off after 60 days without activity in a public repo.**
 `gh workflow list --all` then shows `disabled_inactivity`. Turn it on again, and
