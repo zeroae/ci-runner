@@ -819,7 +819,7 @@ GitHub never queues an accepted job again, so the launcher waits it out.
   `ACTIVATING` or `RUNNING`, or one of its containers has run, or could not be pulled,
   created or started. While Fargate pulls the images, only the interface tells: it shows
   `pullStartedAt` and `connectivity` once the pull is over (seen live on 2026-12-27, for a
-  pull that took over a minute). Any other reason of a container doesn't say it, nor does `PENDING`
+  pull that took over a minute). AWS lists the interface's states but doesn't define them. Any other reason of a container doesn't say it, nor does `PENDING`
   alone. The notifier has a copy. Only then may the patched runner release its session, so until then GitHub
   can tell it of a cancellation, which ends the wait at once.
 - All attempts share one job stack and one version of the patched runner.
@@ -885,8 +885,10 @@ log stream, made of the region, the log group and the stream only.
 - A service whose image can't be pulled, or that can't be started, never ran, so it gets
   no link.
 - Fargate gives the reason of a failed pull for the task alone (seen live on 2026-12-27).
-  `withPullReason()` finds the service by the image that the reason names, or else by which
-  image has no `imageDigest`. If that leaves several, the message lists them. ECS tries the
+  `withPullReason()` finds the service by the image that the reason names, in full or by its
+  repository, first among those without an `imageDigest`, which ECS shows of an image
+  that was pulled. If that leaves several, or the reason names none, so that it may be
+  about the runner's own, the message says "maybe" and lists the services. ECS tries the
   pull again for over a minute before it stops the task for a wrong tag.
 - One without a health check that exits is left out, since it may be a one-off that
   prepares files. If ECS gives a reason, such as `OutOfMemoryError`, it is told of, with

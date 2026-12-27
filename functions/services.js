@@ -492,33 +492,33 @@ function messageOf(what, failures, where) {
   return message;
 }
 
-// An image as the registry's errors name it: { repository, whole }, where Docker Hub's
-// short names are written out.
+// An image as the registry's errors name it, in full and by its repository's path alone,
+// where Docker Hub's short names are written out.
 function imageOf(image) {
   const [, path, version = ':latest'] = /^(.*?)((?::[^:/@]+)?(?:@.+)?)$/.exec(image).map((part) => part || undefined);
   const parts = path.split('/');
-  const registry = parts.length > 1 && /[.:]|^localhost$/.test(parts[0]) ? parts.shift() : 'docker.io';
+  const registry = parts.length > 1 && /[.:]/.test(parts[0]) ? parts.shift() : 'docker.io';
   const repository = [...(registry === 'docker.io' && parts.length === 1 ? ['library'] : []), ...parts].join('/');
-  return { repository, whole: `${registry}/${repository}${version}` };
+  return { whole: `${registry}/${repository}${version}`, repository: `/${repository}` };
 }
 
 // The task, with the reason that an image couldn't be pulled at each container with that
-// image: Fargate gives it for the task alone. An error may name the image in full, or
-// only its repository (a rate limit), or not at all (an image for another platform). Then it
-// is about an image that ECS shows no digest of; not the runner's, which every job uses.
+// image: Fargate gives it for the task alone. An error may name the image in full, or only
+// its repository (a rate limit), or not at all (an image for another platform). ECS shows a
+// digest of each image that was pulled. Where that leaves a doubt, the reason says "maybe".
 function withPullReason(task, services) {
   const { stoppedReason: reason, containers = [] } = task;
   if (kindOf(reason) !== 'image' || containers.some((c) => kindOf(c.reason) === 'image')) return task;
-  const named = (text) => new RegExp(`${text.replace(/[^\w]/g, '\\$&')}(?![\\w.-])`).test(reason);
+  const names = (text) => new RegExp(`(?:(?<![\\w.-])|(?=/))${text.replace(/[^\w]/g, '\\$&')}(?![\\w.-])`).test(reason);
   const images = containers.filter((c) => c.image).map((c) => ({ ...c, ...imageOf(c.image) }));
-  let failed = images.filter((c) => named(c.whole));
-  if (!failed.length) failed = images.filter((c) => named(`/${c.repository}`));
-  if (!failed.length) {
-    failed = images.filter((c) => !c.imageDigest && services.some(({ id }) => id === c.name));
-    if (failed.length > 1) return { ...task, stoppedReason: `${reason} (the image of one of these services: ${failed.map((c) => c.name).join(', ')})` };
+  const unpulled = images.filter((c) => !c.imageDigest);
+  const known = [unpulled, images].flatMap((of) => ['whole', 'repository'].map((part) => of.filter((c) => names(c[part])))).find((of) => of.length) || [];
+  if (known.length === 1 || (known.length && known.every((c) => names(c.whole)))) {
+    return { ...task, containers: containers.map((c) => (known.some(({ name }) => name === c.name) ? { ...c, reason } : c)) };
   }
-  const names = failed.map((c) => c.name);
-  return { ...task, containers: containers.map((c) => (names.includes(c.name) && !c.reason ? { ...c, reason } : c)) };
+  const maybe = (known.length ? known : unpulled).map((c) => c.name).filter((name) => services.some(({ id }) => id === name));
+  if (!maybe.length) return task;
+  return { ...task, stoppedReason: `${reason} (maybe the image of ${maybe.length > 1 ? 'one of the services' : 'the service'} ${maybe.join(', ')})` };
 }
 
 // Why a task that has ended did, as the message for its job, or nothing for one that
