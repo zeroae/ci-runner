@@ -88,7 +88,7 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
     if (conclusion === 'success') return;
     if (conclusion) throw new Failure(`the proof job ended as ${conclusion}`);
     const waited = await neverStarted(run, token);
-    // For the update's issue, which must not blame a version that nothing tried.
+    // For the update's issue: a job that waited behind others is not the version's fault.
     if (waited && env.GITHUB_OUTPUT) try { fs.appendFileSync(env.GITHUB_OUTPUT, 'runner=none\n'); } catch { /* the log still says it */ }
     // Left alone, it could still take a runner.
     throw new Failure(`the proof job ${waited ? 'never got a runner in' : 'had not finished after'} 20 minutes, and ${await cancelRun(run, token) ? 'was' : 'could not be'} cancelled`);

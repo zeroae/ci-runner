@@ -3,7 +3,8 @@
 // Creates the GitHub App that lets the weekly update start the canary repo's proof
 // job, and puts its key in this repo's GitHub environment, which only `main` may use.
 //
-//   proof-app.js    run it, do what it says in the browser, and run it again
+//   proof-app.js          run it, do what it says in the browser, and run it again
+//   proof-app.js clear    give up: delete the temporary stack, and the key if it has one
 //
 // Only an owner of the org can create and install an App, so each run goes as far as
 // it can, says what the owner does next, and ends. A temporary stack
@@ -11,7 +12,7 @@
 // this script has moved it. The script then deletes that stack.
 //
 // Exit status: 0 done, or it waits for the owner; 1 a failure. Nothing it prints holds
-// the key or names the canary repo. The key goes from one command's output to
+// the key or names the canary repo, but an error of `aws` can name the account. The key goes from one command's output to
 // another's input, and never to a file or a command line.
 //
 // Environment: CI_RUNNER_CANARY_REPO, the canary repo's name without the org. PROFILE
@@ -27,10 +28,10 @@ const STACK = 'ci-runner-proof-app';
 const SECRET = `${STACK}/github-app`;
 const APP_NAME = 'zeroae-ci-runner-proof';
 const ENVIRONMENT = `repos/${ORG}/ci-runner/environments/runner-proof`;
-const HAS = ['PROOF_APP_ID', 'PROOF_APP_PRIVATE_KEY', 'PROOF_CANARY_REPO'];
+const SETTINGS = ['PROOF_APP_ID', 'PROOF_APP_PRIVATE_KEY', 'PROOF_CANARY_REPO'];
 // What proof-app.yaml asks for, and what GitHub adds.
 const RIGHTS = { actions: 'write', metadata: 'read', organization_self_hosted_runners: 'read' };
-const APPS = `https://github.com/organizations/${ORG}/settings`;
+const ORG_SETTINGS = `https://github.com/organizations/${ORG}/settings`;
 
 // `run(command, args, input)` answers what the command printed, and throws if it failed.
 function createProofApp({ run, fetch, env, now, print, explain, template }) {
@@ -53,39 +54,44 @@ function createProofApp({ run, fetch, env, now, print, explain, template }) {
   function settings() {
     const environments = ghJson([`repos/${ORG}/ci-runner/environments`]).environments.map((e) => e.name);
     if (!environments.includes('runner-proof')) return [];
-    return ['variables', 'secrets'].flatMap((kind) => ghJson([`${ENVIRONMENT}/${kind}`])[kind].map((s) => s.name)).filter((n) => HAS.includes(n)).sort();
+    return ['variables', 'secrets'].flatMap((kind) => ghJson([`${ENVIRONMENT}/${kind}`])[kind].map((s) => s.name)).filter((n) => SETTINGS.includes(n)).sort();
   }
-  const isSet = () => isDeepStrictEqual(settings(), [...HAS].sort());
+  const isSet = () => isDeepStrictEqual(settings(), [...SETTINGS].sort());
 
   // The App must be in the canary repo and nowhere else, with these rights and no
-  // others. Answers false while it isn't installed at all.
-  async function isInstalled(app) {
+  // others. Answers that repo's name as GitHub writes it, or nothing while the App
+  // isn't installed at all.
+  async function installedIn(app) {
     const github = createGitHub({ fetch, env: { PROOF_APP_ID: app.app_id, PROOF_APP_PRIVATE_KEY: app.private_key }, now });
-    const installations = await github.gh('reading where the App is installed', 'GET', '/app/installations', github.asApp());
-    if (!installations.length) return false;
+    const installations = await github.gh('reading where the App is installed', 'GET', '/app/installations', github.asApp())
+      .catch((e) => { throw new Failure(`${reason(e)}. If the App was deleted on GitHub, run \`make runner-proof-app-clear\` and start again`); });
+    if (!installations.length) return undefined;
     const [{ id, account, repository_selection: selection, permissions, events, suspended_at: suspended }] = installations;
     if (installations.length > 1 || account.login !== ORG) throw new Failure(`the App is installed outside ${ORG}: remove it there`);
-    const change = `${APPS}/installations/${id}`;
+    const change = `${ORG_SETTINGS}/installations/${id}`;
     if (suspended) throw new Failure(`the App is suspended: ${change}`);
     if (!isDeepStrictEqual(permissions, RIGHTS) || events.length) throw new Failure(`the App may do something else than it should: ${JSON.stringify({ permissions, events })}`);
     const token = await github.appToken(`/orgs/${ORG}`, { permissions: { actions: 'read' } });
     const { repositories = [] } = await github.gh('reading the App\'s repos', 'GET', '/installation/repositories', token);
-    if (selection !== 'selected' || repositories.length !== 1 || repositories[0].name !== env.CI_RUNNER_CANARY_REPO) {
+    if (selection !== 'selected' || repositories.length !== 1 || repositories[0].name.toLowerCase() !== env.CI_RUNNER_CANARY_REPO.toLowerCase()) {
       throw new Failure(`the App must be in the canary repo and in no other. Change it here, then run this again: ${change}`);
     }
-    return true;
+    return repositories[0].name;
   }
 
-  // Only main's jobs may use it, and that is so before the key goes in.
-  function fillEnvironment(app) {
+  // Only main's jobs may use it, and that is so before the key goes in. The id goes in
+  // last, and an old one goes first, so that all three are there only once they belong
+  // together: the next run would then delete the stack, and with it the key.
+  function fillEnvironment(app, repo) {
     ghJson(['-X', 'PUT', ENVIRONMENT, '--input', '-'], JSON.stringify({ deployment_branch_policy: { protected_branches: false, custom_branch_policies: true } }));
     const admits = () => ghJson([`${ENVIRONMENT}/deployment-branch-policies`]).branch_policies.map((p) => `${p.type} ${p.name}`);
     if (!admits().length) ghJson(['-X', 'POST', `${ENVIRONMENT}/deployment-branch-policies`, '--input', '-'], JSON.stringify({ name: 'main', type: 'branch' }));
     if (!isDeepStrictEqual(admits(), ['branch main'])) throw new Failure('the environment runner-proof admits something else than main: remove that in this repo\'s settings');
-    const set = (kind, name, value) => gh([kind, 'set', name, '--repo', `${ORG}/ci-runner`, '--env', 'runner-proof'], String(value));
-    set('variable', 'PROOF_APP_ID', app.app_id);
-    set('secret', 'PROOF_APP_PRIVATE_KEY', app.private_key);
-    set('secret', 'PROOF_CANARY_REPO', env.CI_RUNNER_CANARY_REPO);
+    const change = (kind, verb, name, value) => gh([kind, verb, name, '--repo', `${ORG}/ci-runner`, '--env', 'runner-proof'], value);
+    if (settings().includes('PROOF_APP_ID')) change('variable', 'delete', 'PROOF_APP_ID');
+    change('secret', 'set', 'PROOF_APP_PRIVATE_KEY', app.private_key);
+    change('secret', 'set', 'PROOF_CANARY_REPO', repo);
+    change('variable', 'set', 'PROOF_APP_ID', String(app.app_id));
     if (!isSet()) throw new Failure('the environment runner-proof does not have all three settings');
   }
 
@@ -99,8 +105,9 @@ function createProofApp({ run, fetch, env, now, print, explain, template }) {
    Choose ${ORG}, then "Only select repositories", then the canary repo alone, and press "Install".
 Then run this again.
 
-If the page after the button says anything else, GitHub has the App and nobody has its key.
-Delete it, and start again at 1: ${APPS}/apps/${APP_NAME}/advanced`);
+If the page says "already set up", the App is stored: go on with 2.
+If it says anything else after the button, GitHub has the App and nobody has its key.
+Delete it, and start again at 1: ${ORG_SETTINGS}/apps/${APP_NAME}/advanced`);
   }
 
   async function advance() {
@@ -116,39 +123,51 @@ Delete it, and start again at 1: ${APPS}/apps/${APP_NAME}/advanced`);
       print('making the temporary stack, in about a minute');
       aws('cloudformation', 'deploy', '--stack-name', STACK, '--template-file', template(), '--capabilities', 'CAPABILITY_NAMED_IAM');
       stack = findStack();
+    } else if (stack.StackStatus === 'CREATE_IN_PROGRESS') {
+      aws('cloudformation', 'wait', 'stack-create-complete', '--stack-name', STACK);
+      stack = findStack();
     }
-    if (stack.StackStatus !== 'CREATE_COMPLETE') throw new Failure(`the stack ${STACK} is ${stack.StackStatus}: delete it, then run this again`);
+    if (stack.StackStatus !== 'CREATE_COMPLETE') throw new Failure(`the stack ${STACK} is ${stack.StackStatus}: run \`make runner-proof-app-clear\`, then this again`);
     const app = JSON.parse(JSON.parse(aws('secretsmanager', 'get-secret-value', '--secret-id', SECRET, '--output', 'json')).SecretString);
     if (!app.private_key) { askForApp(stack.Outputs.find((o) => o.OutputKey === 'SetupUrl').OutputValue); return; }
 
-    if (!await isInstalled(app)) {
+    const repo = await installedIn(app);
+    if (!repo) {
       print(`The App is there, and is not installed yet. An owner of ${ORG} opens
 https://github.com/apps/${encodeURIComponent(app.app_slug)}/installations/new
 and chooses ${ORG}, then "Only select repositories", then the canary repo alone. Then run this again.`);
       return;
     }
-    fillEnvironment(app);
+    fillEnvironment(app, repo);
     removeStack();
     print(`done: the environment runner-proof has the App ${app.app_id}, and the temporary stack is gone`);
   }
 
-  // Answers the exit status.
-  return async () => {
+  function clear() {
+    if (findStack()) removeStack();
+    print(`The temporary stack is gone. If the App was created and its key is not in the environment
+runner-proof, delete the App too: ${ORG_SETTINGS}/apps`);
+  }
+
+  // Each answers the exit status.
+  const command = (work) => async () => {
     try {
-      await advance();
+      await work();
       return 0;
     } catch (e) {
       explain(reason(e));
       return 1;
     }
   };
+  return { advance: command(advance), clear: command(clear) };
 }
 
 module.exports = { createProofApp };
 
 if (require.main === module) {
   const { PROFILE = 'zeroae-code/ZAEPowerUserAccess', REGION = 'us-east-1' } = process.env;
-  createProofApp({
+  const [what = 'advance', ...more] = process.argv.slice(2);
+  const proofApp = createProofApp({
     // What a command prints on its error output is shown. `args` never holds a secret.
     run(command, args, input = '') {
       const all = command === 'aws' ? ['--profile', PROFILE, '--region', REGION, ...args] : args;
@@ -167,5 +186,7 @@ if (require.main === module) {
     now: Date.now,
     print: console.log,
     explain: console.error,
-  })().then((status) => { process.exitCode = status; });
+  });
+  if (Object.hasOwn(proofApp, what) && !more.length) proofApp[what]().then((status) => { process.exitCode = status; });
+  else { console.error('usage: proof-app.js [clear]'); process.exitCode = 2; }
 }

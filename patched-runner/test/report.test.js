@@ -45,10 +45,10 @@ for (const [step, broken, words] of [
   });
 }
 
-test('a proof whose job never got a runner: the issue says so, and blames no version', async () => {
+test('a proof whose job never got a runner: the issue says so, and that the version need not be at fault', async () => {
   const issue = await theIssue({ proof: () => ({ ...failed('no'), runner: 'none' }) });
   assert.match(issue.body, /failed at \*\*proving\*\*/);
-  assert.match(issue.body, /never got a runner.*says nothing against the version/);
+  assert.match(issue.body, /never got a runner.*version need not be at fault/);
   for (const proof of [() => failed('no'), () => ({ ...failed('no'), runner: 'canary](https://x)' })]) {
     assert.doesNotMatch((await theIssue({ proof })).body, /never got a runner|canary\]/);
   }
