@@ -557,9 +557,11 @@ Docker daemon** (ADR-0002-001). The template's Fargate resources:
   output (`Listening for Jobs`, `Running job`), one stream per task
   (`runner/runner/<task id>`). GitHub's image also sets
   `ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1`, so the output holds the runner's
-  diagnostic log with the whole job message: a service's plain `env:` values, the
-  repo's variables, the matrix and earlier jobs' outputs can be read there. Each
-  secret is `***`. This is accepted (#94): only secrets must stay out.
+  diagnostic log with the whole job message: a service's plain `env:` values, its
+  matrix values, and the repo variables and earlier jobs' outputs that the job uses
+  can be read there. In this stream each secret is `***`. This is accepted (#94):
+  only secrets must stay out of it. A service's own stream isn't masked (see "A
+  service job").
 
 The outputs `ClusterName`, `TaskDefinitionArn` and `Arm64TaskDefinitionArn`
 are what a hand-run task needs.
@@ -803,7 +805,9 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
   another's values nor the runner's entry. That entry holds the assignment, so
   the job's secrets and its `env:` definitions too: whoever may read it reads them
   all. The launcher writes a value nowhere else but in the patched runner's
-  private folder; what a service itself prints goes to its log stream, unmasked.
+  private folder. The task's runner prints the plain ones to its log, with secrets
+  as `***` (see `RunnerTaskLogGroup`); what a service itself prints goes to its own
+  log stream, unmasked.
   The whole secret holds at most 65,536 bytes; a job over that is failed with a
   message that says how much of it is `env:`. So is one whose template is over the
   51,200 bytes a call may carry, or whose task definition is over ECS's 65,536. The
