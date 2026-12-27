@@ -373,7 +373,7 @@ test('a CI that the author sets wins, even an empty one, and GITHUB_ACTIONS is a
   assert.doesNotMatch(t.of('putSecret')[0].SecretString, /ignored-value/);
 });
 
-test('an env: value is in the job\'s secret and in nothing else sent to AWS or GitHub, nor in the log', async () => {
+test('an env: value is in the job\'s secret and in nothing else sent to AWS or GitHub, nor in the launcher\'s log', async () => {
   const values = Object.values(AWKWARD);
   const nowhere = (t, but) => {
     const sent = JSON.stringify([t.calls.filter(([op]) => op !== but), t.logs, t.sent, t.failed()]);
