@@ -739,6 +739,15 @@ again. Find out which of these it is:
     the launcher could not do.
   - `unassigned`: the runner came up, and GitHub gave it no job, or another one. Try once
     more: `make runner-update`. If it happens again, suspect the version.
+- **The job failed before its first step.** The proof's log says only `the proof job
+  ended as failure`. The job in the canary repo has no steps, and its message is the
+  `why` of the launcher's `"handoff": "failed"` line (see "Read the logs"):
+  - `AWS had no ci-fargate capacity for this job`: no fault of the version. Try again
+    later: `make runner-update`.
+  - `the patched runner stopped while it held the job`: most likely the patch: mend it.
+    GitHub may show such a job as running for some minutes more.
+  - a service that failed to start: read its log, which the message links to. The proof's
+    Postgres is the same for every version, so try once more first.
 - **The job ran, and failed.** Read its log in the canary repo, and the launcher's
   (see "Read the logs"). If it says that the repo has no secret `POSTGRES_PASSWORD`,
   set it, as at the end of "Publish by hand". If the fault is in the patch, mend it.
