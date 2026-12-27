@@ -889,6 +889,8 @@ log stream, made of the region, the log group and the stream only.
   repository, among those without an `imageDigest`, which ECS shows of an image that was
   pulled. If only the repository is named and several have it, or the reason names none, so
   that it may be about the runner's own, the message says "maybe" and lists the services.
+  AWS tells of only one image: if another service's has no `imageDigest` either, the
+  message says that other images may be wrong too. ECS may just not have come to it.
   ECS tries the pull again for over a minute before it stops the task for a wrong tag.
 - One without a health check that exits is left out, since it may be a one-off that
   prepares files. If ECS gives a reason, such as `OutOfMemoryError`, it is told of, with

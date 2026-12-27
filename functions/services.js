@@ -525,6 +525,18 @@ function withPullReason(task, services) {
   return { ...task, stoppedReason: `${reason} (maybe the image of ${maybe.length > 1 ? 'one of the services' : 'the service'} ${maybe.join(', ')})` };
 }
 
+// Whether a service's image can't be pulled and another service's wasn't pulled either.
+// AWS tells of only one image, so the other may be wrong too, or ECS had not come to it.
+// A reason that no container has is told with a "maybe", of one of those not pulled.
+function othersUnpulled({ stoppedReason, containers = [] }, services) {
+  const own = containers.filter((c) => services.some(({ id }) => id === c.name));
+  const told = containers.filter((c) => kindOf(c.reason) === 'image');
+  const unpulled = new Set(own.filter((c) => c.image && !c.imageDigest).map((c) => c.image));
+  if (!told.length) return kindOf(stoppedReason) === 'image' && unpulled.size > 1;
+  told.forEach((c) => unpulled.delete(c.image));
+  return own.some((c) => told.includes(c)) && unpulled.size > 0;
+}
+
 // Why a task that has ended did, as the message for its job, or nothing for one that
 // may still run the job. One told to stop may: its runner has not ended yet.
 function endOf(ended, about) {
@@ -568,6 +580,7 @@ function endOf(ended, about) {
     cut(withoutValues(ownReason, services)),
     ofTask && explained(ofTask, cut(withoutValues(ofTask, services))),
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
+    othersUnpulled(task, services) && 'other images weren\'t pulled either and may be wrong too',
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
     Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
     stopped,

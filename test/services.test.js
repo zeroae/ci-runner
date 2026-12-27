@@ -1302,7 +1302,7 @@ const OOM = (id) => `${id} exited with code 137 (OutOfMemoryError: container kil
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
 const unpulled = (id, why = PULL) => `the image of the service ${id} could not be pulled: ${why}`;
 for (const [what, task, why] of [
-  ['can\'t start, for a wrong image name', { desiredStatus: 'STOPPED', lastStatus: 'PENDING', stopCode: 'TaskFailedToStart', stoppedReason: PULL, containers: [{ name: 'cache', reason: PULL }, { name: 'runner' }] },
+  ['can\'t start, for a wrong image name', { desiredStatus: 'STOPPED', lastStatus: 'PENDING', stopCode: 'TaskFailedToStart', stoppedReason: PULL, containers: [{ name: 'cache', image: 'rediss', reason: PULL }, { name: 'runner', image: 'ci-runner' }] },
     `The job's task ended before its first step: ${unpulled('cache')}`],
   ['stops with its runner', { desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name: 'cache', exitCode: 137, reason: 'OutOfMemoryError: container killed' }, { name: 'runner', exitCode: 22 }] },
     `The job's task ended before its first step: Essential container in task exited; the runner exited with code 22\n${OOM('cache')}`],
@@ -1327,36 +1327,40 @@ test('an image that Fargate could not pull is told with its service, though it g
   const missing = (image) => `${E}failed to resolve ref ${image}: not found`;
   const maybe = (reason, ids) => `${reason} (maybe the image of ${ids.includes(',') ? 'one of the services' : 'the service'} ${ids})`;
   const ecr = 'public.ecr.aws/docker/library/redis';
+  // Said where another service's image has no digest either: ECS may not have come to it.
+  const MORE = '; other images weren\'t pulled either and may be wrong too';
   // The image of each, with its digest if it was pulled.
   for (const [reason, { cache, db, web = ['o/web', 'sha256:3'] }, why] of [
     [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', NO_TAG)],
     [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:no-such-tag`] }, `${unpulled('cache', NO_TAG)}; ${unpulled('db', NO_TAG)}`],
     // Neither was pulled, and one name holds the other.
-    [missing(`${ecr}:7-nope`), { cache: [`${ecr}:7-nope`], db: [`${ecr}:7`] }, unpulled('cache', missing(`${ecr}:7-nope`))],
-    [missing('us.gcr.io/p/a:1'), { cache: ['us.gcr.io/p/a:1'], db: ['gcr.io/p/a:1'] }, unpulled('cache', missing('us.gcr.io/p/a:1'))],
-    [missing('ghcr.io/o/a.b:1'), { cache: ['ghcr.io/o/a.b:1'], db: ['ghcr.io/o/a-b:1'] }, unpulled('cache', missing('ghcr.io/o/a.b:1'))],
-    [missing('ghcr.io/o/a-b:1'), { cache: ['ghcr.io/o/a-b:1'], db: ['ghcr.io/o/a.b:1'] }, unpulled('cache', missing('ghcr.io/o/a-b:1'))],
-    [missing('docker.io/library/redis:6'), { cache: ['redis:6'], db: ['docker.io/redis:7'] }, unpulled('cache', missing('docker.io/library/redis:6'))],
-    [missing('docker.io/library/rediss:latest'), { cache: ['rediss'], db: ['redis'] }, unpulled('cache')],
-    [missing('ghcr.io/o/a:latest@sha256:0b'), { cache: ['ghcr.io/o/a:latest@sha256:0b'], db: ['o/a'] }, unpulled('cache', missing('ghcr.io/o/a:latest@sha256:0b'))],
-    [missing('docker.io/library/redis:7@sha256:0b'), { cache: ['redis:7@sha256:0b'], db: ['redis:7'] }, unpulled('cache', missing('docker.io/library/redis:7@sha256:0b'))],
+    [missing(`${ecr}:7-nope`), { cache: [`${ecr}:7-nope`], db: [`${ecr}:7`] }, unpulled('cache', missing(`${ecr}:7-nope`)) + MORE],
+    [missing('us.gcr.io/p/a:1'), { cache: ['us.gcr.io/p/a:1'], db: ['gcr.io/p/a:1'] }, unpulled('cache', missing('us.gcr.io/p/a:1')) + MORE],
+    [missing('ghcr.io/o/a.b:1'), { cache: ['ghcr.io/o/a.b:1'], db: ['ghcr.io/o/a-b:1'] }, unpulled('cache', missing('ghcr.io/o/a.b:1')) + MORE],
+    [missing('ghcr.io/o/a-b:1'), { cache: ['ghcr.io/o/a-b:1'], db: ['ghcr.io/o/a.b:1'] }, unpulled('cache', missing('ghcr.io/o/a-b:1')) + MORE],
+    [missing('docker.io/library/redis:6'), { cache: ['redis:6'], db: ['docker.io/redis:7'] }, unpulled('cache', missing('docker.io/library/redis:6')) + MORE],
+    [missing('docker.io/library/rediss:latest'), { cache: ['rediss'], db: ['redis'] }, unpulled('cache') + MORE],
+    [missing('ghcr.io/o/a:latest@sha256:0b'), { cache: ['ghcr.io/o/a:latest@sha256:0b'], db: ['o/a'] }, unpulled('cache', missing('ghcr.io/o/a:latest@sha256:0b')) + MORE],
+    [missing('docker.io/library/redis:7@sha256:0b'), { cache: ['redis:7@sha256:0b'], db: ['redis:7'] }, unpulled('cache', missing('docker.io/library/redis:7@sha256:0b')) + MORE],
     // Only its repository is named, which others have too.
-    [missing('docker.io/library/redis@sha256:0b'), { cache: ['redis:6'], db: ['postgres'] }, unpulled('cache', missing('docker.io/library/redis@sha256:0b'))],
-    [RATE, { cache: ['redis:6'], db: ['postgres:18'] }, unpulled('cache', RATE)],
+    [missing('docker.io/library/redis@sha256:0b'), { cache: ['redis:6'], db: ['postgres'] }, unpulled('cache', missing('docker.io/library/redis@sha256:0b')) + MORE],
+    [RATE, { cache: ['redis:6'], db: ['postgres:18'] }, unpulled('cache', RATE) + MORE],
     [RATE, { cache: ['redis:6'], db: ['redis:7', 'sha256:1'] }, unpulled('cache', RATE)],
     [RATE, { cache: ['redis:6'], db: ['r.example/redis:7', 'sha256:1'] }, unpulled('cache', RATE)],
-    [RATE, { cache: ['redis:6'], db: ['redis:7'], web: ['o/web'] }, maybe(RATE, 'cache, db')],
+    [RATE, { cache: ['redis:6'], db: ['redis:7'], web: ['o/web'] }, maybe(RATE, 'cache, db') + MORE],
     // The tag is cut off, so it looks like that of the other, which was pulled.
     [`${E}failed to resolve ref ${ecr}:7`, { cache: [`${ecr}:7.2`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', `${E}failed to resolve ref ${ecr}:7`)],
     // One that was pulled isn't blamed, whatever the reason says.
     [RATE, { cache: ['o/other'], db: ['redis:7', 'sha256:1'] }, maybe(RATE, 'cache')],
     // None is named, and it may be the runner's.
     [PLATFORM, { cache: ['o/arm'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache')],
-    [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db')],
+    [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db') + MORE],
+    [PLATFORM, { cache: ['o/arm'], db: ['o/arm'] }, maybe(PLATFORM, 'cache, db')],
     [TIMEOUT, { cache: ['redis', 'sha256:2'], db: ['postgres', 'sha256:1'] }, TIMEOUT],
     [missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest'), { cache: ['redis'], db: ['postgres'] }, missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest')],
     // It is ECS that says whose it is, if it does.
-    [RATE, { cache: ['redis:6'], db: ['redis:7', undefined, RATE] }, unpulled('db', RATE)],
+    [RATE, { cache: ['redis:6'], db: ['redis:7', undefined, RATE] }, unpulled('db', RATE) + MORE],
+    [RATE, { cache: ['redis:6', undefined, RATE], db: ['redis:7', undefined, RATE] }, `${unpulled('cache', RATE)}; ${unpulled('db', RATE)}`],
   ]) {
     const container = (name, [image, imageDigest, said]) => ({ name, image, imageDigest, reason: said, lastStatus: 'STOPPED' });
     const t = setup({ plan: { report: { services: [redis, { ...redis, id: 'db', ports: [] }, { ...redis, id: 'web', ports: [] }] } }, watch: Infinity, task: {
