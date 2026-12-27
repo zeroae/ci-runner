@@ -123,6 +123,10 @@ repo. Whoever deploys a branch owns the stack until they report back.
     --parameter-overrides OnDemandVcpuCap=8' EXIT
   ```
 
+- **Compare the code, not `CodeSha256`.** To check that a function runs a build's code,
+  download it (`aws lambda get-function --query Code.Location`) and compare it with the
+  template's `ZipFile`. The hash covers the zip's timestamp too, so it changes with each
+  deploy of the same code.
 - **Image changes need `main`.** A change under `image/` reaches the runners
   only once `image.yml` publishes it from `main` (see "Image changes land on
   `main` first" in [stack.md](stack.md)); a branch deploy can't prove it.
