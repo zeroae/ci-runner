@@ -13,6 +13,7 @@ const { gunzipSync } = require('node:zlib');
 const { archive, jitConfig } = require('./patched-runner.js');
 const launcher = require('../functions/launcher.js');
 const { fakeTable } = require('./waiting-table.js');
+const machineCases = require('./machine-cases.js');
 const { createServices } = require('../functions/services.js');
 const sweeper = require('../functions/sweeper.js');
 const notifier = require('../functions/notifier.js');
@@ -31,8 +32,23 @@ const ENV = {
 };
 const NAME = 'ci-runner-20261224120000-555';
 const STACK = 'ci-runner-job-20261224120000-555';
+// The first task that ECS starts here; the next one ends in new2, and so on.
 const TASK = 'arn:aws:ecs:us-east-1:1:task/ci-runner/new1';
+const nthTask = (n) => TASK.replace(/1$/, n);
 const VERSION = '2.339.1-0123456789ab';
+// The launcher's time limit, in template.yaml.
+const LIMIT = 900e3;
+// Says that ECS starts a task, where a test has it refuse others.
+const MADE = 'made';
+// What ECS and the SDK say, as errors of theirs have it.
+const awsError = (name, status, message = name) => Object.assign(new Error(message), { name, $metadata: status ? { httpStatusCode: status } : {} });
+const NO_CAPACITY = 'Capacity is unavailable at this time. Please try again later or in a different availability zone';
+const refused = (reason = NO_CAPACITY) => ({ tasks: [], failures: [{ reason }] });
+// A task that ECS stopped before it had a machine for it.
+const unplaced = (more = {}) => ({ desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: `${NO_CAPACITY}.`, containers: [{ name: 'runner', lastStatus: 'STOPPED' }, { name: 'cache', lastStatus: 'STOPPED' }], ...more });
+const running = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING', containers: [{ name: 'runner', lastStatus: 'RUNNING' }] };
+// Where a service's own log opens in the CloudWatch console, which writes / as $252F.
+const logOf = (id) => `https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#logsV2:log-groups/log-group/$252Fecs$252Fci-runner-runner/log-events/runner$252F${id}$252Fnew1`;
 const redis = { id: 'cache', image: 'redis', ports: ['6379'], settings: [] };
 const MSG = {
   repo: 'zeroae/app', job_id: 555, run_id: 444, head_sha: 'abc123', job_name: 'build (x64, a)', services: true,
@@ -42,19 +58,28 @@ const MSG = {
 // `plan` is what the patched runner does, `watch` how many reads after the
 // launch show no started step, `stack` the states the job stack goes through,
 // `task` what ECS says of the job's task, or a function that says it at each look
-// (given what finds a file of the handoff), `jobNow` and `jobLater` what GitHub
+// (given what finds a file of the handoff, and the task's number), `jobNow` and `jobLater` what GitHub
 // says of the job once it is given to the runner and once its task is launched.
-// The launcher's time runs out as soon as the task is launched if `outOfTime`, or
-// as `remaining` says,
+// The launcher's time runs out as `remaining` says,
 // and a report that the job failed never reaches GitHub if `lost`. The job
 // reaches a runner still waiting for it with the launcher's read number
 // `arrives.on` of it from GitHub, if it does, which shows it from read number
 // `arrives.shown`; reads fail while `unreadable` has their number. `canary` is
 // the stack's canary repo, and `meanwhile` runs while the job stack is made.
 // With `timed`, a wait takes no time and moves the launcher's clock on. From when it
-// has `hangs.from` milliseconds left, GitHub answers nothing, and ECS neither if
-// `hangs.ecs`, for as long as each call is given. `left` tells what the launcher has left.
-function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], outOfTime, remaining, hangs = { from: 0 }, lost, canary = '', meanwhile = () => {} } = {}) {
+// has `hangs.from` milliseconds left, GitHub answers nothing (unless `hangs.github` is
+// false), and neither do ECS if `hangs.ecs` and the other services of AWS if `hangs.aws`,
+// for as long as each call is given, or answer only then if `hangs.slow`. `left` tells what the launcher has left, of which
+// `spent` milliseconds went by before.
+// `run` is what ECS answers a RunTask, or a function that says it for each request, by
+// its number: an answer, an error, or { lost, made } for an answer that is lost on its
+// way as the error `lost`, after ECS did `made`, if that is given. As ECS does, a client
+// token that is used again gets its first answer again. `listed` is what it lists as
+// started by the job stack, if not that, and `late` the list from which on it shows it.
+// GitHub also answers 502 to every read of the job while `outage`, given the seconds that
+// went by since the first request for its task, says so; with 'missing', it answers 404.
+// `line` is the waiting line's table, which two setups can share.
+function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0, canary = '', meanwhile = () => {} } = {}) {
   const env = { ...ENV, CANARY_REPO: canary };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
@@ -65,17 +90,20 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
   const sent = [];
   const objects = { live: `${VERSION}\n`, [`versions/${VERSION}/launcher.tar.gz`]: archive };
   const job = { status: 'queued', steps: [] };
-  let clock = T0;
+  let clock = T0 + spent;
   let reads = 0;
-  const left = () => T0 + 450e3 - clock;
-  const timeLeft = remaining || (timed ? left : () => 450e3);
+  const left = () => T0 + LIMIT - clock;
+  const timeLeft = remaining || (timed ? left : () => LIMIT);
   // A call that isn't given a time ends after 30 s for GitHub, and never for ECS.
-  const hang = (ms) => {
-    if (left() > hangs.from) return;
+  const hang = (ms, on) => {
+    if (!on || left() > hangs.from) return;
     clock += ms;
+    if (hangs.slow) return;
     throw new Error('The operation was aborted due to timeout');
   };
   const call = (op, input) => { calls.push([op, input]); };
+  // The launcher gives each call for the waiting line 3 s.
+  const table = Object.fromEntries(Object.entries(line).map(([op, f]) => [op, typeof f === 'function' ? async (i) => { hang(3e3, hangs.aws); return f(i); } : f]));
   const of = (op) => calls.filter(([o]) => o === op).map(([, i]) => i);
   const fetch = async (url, init = {}) => {
     const key = `${init.method || 'GET'} ${new URL(url).pathname}`;
@@ -89,10 +117,12 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       return res(201, { runner: { id: 77 }, encoded_jit_config: jitConfig({ ...plan, seen }) });
     }
     if (/^GET \/repos\/zeroae\/[\w-]+\/actions\/jobs\/555$/.test(key)) {
-      hang(init.timeout ?? 30e3);
+      hang(init.timeout ?? 30e3, hangs.github !== false);
       if (fs.existsSync(seen)) {
         reads++;
         if (unreadable.includes(reads)) return res(502, { message: 'Bad Gateway' });
+        const out = times.length && outage((clock - times[0]) / 1e3);
+        if (out) return out === 'missing' ? res(404, { message: 'Not Found' }) : res(502, { message: 'Bad Gateway' });
         if (arrives && reads === arrives.on) {
           fs.writeFileSync(plan.unassigned, '');
           await held();
@@ -101,46 +131,81 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       }
       if (saw().includes('cancelled')) Object.assign(job, { status: 'completed', conclusion: 'cancelled' });
       if (saw().some((l) => l.startsWith('failed ')) && !lost && job.runner_id === 77) Object.assign(job, { status: 'completed', conclusion: 'failure' });
-      if (of('runTask').length) Object.assign(job, jobLater);
-      if (of('runTask').length && !run && job.status === 'in_progress' && watch-- <= 0 && !job.steps.length) {
+      if (started.length) Object.assign(job, jobLater);
+      // The task's runner can't connect before the session is released.
+      if (started.length && fs.existsSync(handoffFile('release')) && job.status === 'in_progress' && watch-- <= 0 && !job.steps.length) {
         fs.appendFileSync(seen, 'first step\n');
         job.steps.push({ name: 'Set up job', started_at: '2026-12-24T12:00:50Z' });
       }
       return res(200, { id: 555, ...job });
     }
+    // Other jobs, which only wait for a runner.
+    if (/^GET \/repos\/zeroae\/app\/actions\/jobs\/55[678]$/.test(key)) return res(200, { status: 'queued' });
     if (key === 'DELETE /orgs/zeroae/actions/runners/77') return res(204, null);
     throw new Error('unexpected ' + key);
   };
+  // The tasks that ECS has started, and what it did for each client token.
+  const started = [];
+  const times = [];
+  const tokens = new Map();
+  const make = () => { started.push(nthTask(started.length + 1)); return { tasks: [{ taskArn: started.at(-1) }], failures: [] }; };
   const ecs = {
-    runTask: async (i) => { call('runTask', i); if (run instanceof Error) throw run; return run || { tasks: [{ taskArn: TASK }], failures: [] }; },
-    stopTask: async (i, ms = Infinity) => { call('stopTask', i); if (hangs.ecs) hang(ms); if (stopFails) throw stopFails; return {}; },
-    listTasks: async (i) => ({ taskArns: tasks.filter((t) => t.desiredStatus === i.desiredStatus).map((t) => t.taskArn) }),
+    runTask: async (i, ms = Infinity) => {
+      call('runTask', i);
+      times.push(clock);
+      hang(ms, hangs.ecs);
+      const known = tokens.get(i.clientToken);
+      if (known) {
+        assert.deepEqual(i, known.request, 'ECS refuses a token with another request: ConflictException');
+        return known.answer;
+      }
+      const said = await (typeof run === 'function' ? run(of('runTask').length) : run);
+      if (said instanceof Error) throw said;
+      const answer = said && said.lost ? said.made : said;
+      const made = answer === MADE || !said ? make() : answer;
+      if (made) tokens.set(i.clientToken, { request: structuredClone(i), answer: made });
+      if (said && said.lost) throw said.lost;
+      return made;
+    },
+    stopTask: async (i, ms = Infinity) => { call('stopTask', i); hang(ms, hangs.ecs); if (stopFails) throw stopFails; return {}; },
+    listTasks: async (i, ms = Infinity) => {
+      call('listTasks', i);
+      if (!i.startedBy) return { taskArns: tasks.filter((t) => t.desiredStatus === i.desiredStatus).map((t) => t.taskArn) };
+      hang(ms, hangs.ecs);
+      assert.deepEqual(Object.keys(i).sort(), ['cluster', 'startedBy'], 'ECS takes no other filter beside startedBy');
+      if (listed instanceof Error) throw listed;
+      if (late) return { taskArns: --late ? [] : [TASK] };
+      return { taskArns: listed ?? started.filter((arn) => i.startedBy === STACK && !of('stopTask').some((s) => s.task === arn)) };
+    },
     describeTasks: async (i, ms = Infinity) => {
-      if (hangs.ecs) hang(ms);
-      const shown = typeof task === 'function' ? task(handoffFile) : task;
+      hang(ms, hangs.ecs && !i.include);
+      const [arn] = i.tasks;
+      if (!started.includes(arn)) return { tasks: tasks.filter((t) => i.tasks.includes(t.taskArn)) };
+      const shown = typeof task === 'function' ? task(handoffFile, started.indexOf(arn) + 1) : task;
       if (shown instanceof Error) throw shown;
-      return { tasks: [...tasks, ...(shown ? [{ taskArn: TASK, ...shown }] : [])].filter((t) => i.tasks.includes(t.taskArn)) };
+      return { tasks: shown ? [{ taskArn: arn, ...shown }] : [] };
     },
   };
   // Where the patched runner and the launcher leave each other their files.
-  const handoffFile = (name) => path.join(JSON.parse(saw()[0].slice('started '.length)).env.CI_HANDOFF_DIR, name);
+  const runner = () => JSON.parse(saw().findLast((l) => l.startsWith('started ')).slice('started '.length));
+  const handoffFile = (name) => path.join(runner().env.CI_HANDOFF_DIR, name);
   // A patched runner that is cancelled or dies while it holds the job has done
   // so by the time the stack is made, however slowly this machine starts it.
-  const alive = () => { try { return process.kill(JSON.parse(saw()[0].slice('started '.length)).pid, 0); } catch { return false; } };
+  const alive = () => { try { return process.kill(runner().pid, 0); } catch { return false; } };
   const gone = async () => {
     while (alive()) await new Promise((resolve) => { setTimeout(resolve, 5); });
   };
-  // It has yet to hold its job, or to report that one failed.
-  const busy = () => alive() && !plan.unassigned && (!fs.existsSync(handoffFile('ready')) || (!plan.deaf && fs.existsSync(handoffFile('failed'))));
+  // It has yet to hold its job, to report that one failed, or to see that it is cancelled.
+  const told = () => typeof plan.cancelled === 'string' && fs.existsSync(handoffFile(plan.cancelled));
+  const busy = () => alive() && !plan.unassigned && (!fs.existsSync(handoffFile('ready')) || told() || (!plan.deaf && fs.existsSync(handoffFile('failed'))));
   // The patched runner holds the job it was given.
   const held = async () => {
-    const { env } = JSON.parse(saw()[0].slice('started '.length));
-    while (alive() && !fs.existsSync(path.join(env.CI_HANDOFF_DIR, 'ready'))) await new Promise((resolve) => { setTimeout(resolve, 5); });
+    while (alive() && !fs.existsSync(handoffFile('ready'))) await new Promise((resolve) => { setTimeout(resolve, 5); });
   };
   const states = [...stack];
   const launchServiceJob = createServices({
     s3: {
-      get: async (key) => { call('s3.get', key);
+      get: async (key, ms = Infinity) => { call('s3.get', key); hang(ms, hangs.aws);
         // As the SDK names S3's answers.
         if (!(key in objects)) throw Object.assign(new Error('The specified key does not exist.'), { name: 'NoSuchKey' });
         if (objects[key] instanceof Error) throw objects[key];
@@ -149,8 +214,9 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
       link: async (key, seconds) => `https://signed.example/${key}?for=${seconds}`,
     },
     cloudformation: {
-      createStack: async (i) => { call('createStack', i); meanwhile(objects); if (stack[0] instanceof Error) throw stack[0]; return {}; },
-      describeStacks: async (i) => {
+      createStack: async (i, ms = Infinity) => { call('createStack', i); hang(ms, hangs.aws); meanwhile(objects); if (stack[0] instanceof Error) throw stack[0]; return {}; },
+      describeStacks: async (i, ms = Infinity) => {
+        hang(ms, hangs.aws);
         if (plan.cancelled === true || plan.crashes === true) await gone();
         return { Stacks: [{ StackName: i.StackName, StackStatus: states.length > 1 ? states.shift() : states[0],
           Outputs: [{ OutputKey: 'Secret', OutputValue: 'arn:secret' }, { OutputKey: 'TaskDefinition', OutputValue: 'arn:job-task:1' }] }] };
@@ -163,19 +229,23 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
         { LogicalResourceId: 'TaskDefinition', ResourceStatus: 'CREATE_IN_PROGRESS' },
       ] }),
     },
-    jobSecret: { put: async (i) => { call('putSecret', i); } },
+    jobSecret: { put: async (i, ms = Infinity) => { call('putSecret', i); hang(ms, hangs.aws); } },
     ecs, env, tmp,
     // A wait takes a moment. If the test needs time to pass, it takes none and the
     // clock moves on, but not while the patched runner has something to do.
     now: () => (timed ? clock : Date.now()),
     sleep: (ms) => new Promise((resolve) => {
-      if (!timed || !fs.existsSync(seen) || (arrives && fs.existsSync(plan.unassigned)) || busy()) return setTimeout(resolve, 5);
+      if (!timed || !fs.existsSync(seen) || (arrives && fs.existsSync(plan.unassigned)) || busy()) {
+        // A long wait in one piece would not notice what the patched runner does.
+        if (timed && ms > 5e3) clock += ms;
+        return setTimeout(resolve, 5);
+      }
       clock += ms;
       return setImmediate(resolve);
     }),
   });
   const handler = launcher.createHandler({
-    dynamodb: fakeTable(),
+    dynamodb: table,
     secret: { get: async () => ({ app_id: 42, private_key: PEM }) },
     fetch, ecs, launchServiceJob, env, now: () => T0, log: (l) => logs.push(JSON.parse(l)),
     ec2: {
@@ -190,25 +260,27 @@ function setup({ plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_CO
     },
   });
   const deliver = async (m = {}) => {
-    const r = await handler({ Records: [{ messageId: 'm0', receiptHandle: 'r0', body: JSON.stringify({ ...MSG, ...m }) }] }, { getRemainingTimeInMillis: () => (outOfTime && of('runTask').length ? 1e3 : timeLeft()) });
+    const r = await handler({ Records: [{ messageId: 'm0', receiptHandle: 'r0', body: JSON.stringify({ ...MSG, ...m }) }] }, { getRemainingTimeInMillis: () => timeLeft() });
     return r.batchItemFailures.length;
   };
   const template = () => JSON.parse(of('createStack')[0].TemplateBody);
   return {
-    deliver, calls, of, logs, sent, objects, saw, template, job, tmp, left,
+    deliver, calls, of, logs, sent, objects, saw, template, job, tmp, left, started, times, file: handoffFile,
+    waited: () => (clock - T0) / 1e3,
     // Delivers one more job to this copy of the launcher; answers the version it ran on.
     next: async (m) => {
       Object.assign(job, { status: 'queued', steps: [], conclusion: undefined, runner_id: undefined });
       fs.rmSync(seen, { force: true });
-      logs.length = 0;
+      logs.length = started.length = times.length = 0;
+      tokens.clear();
       const failures = await deliver(m);
-      return failures ? logs.at(-1).error : logs[0].version;
+      return failures ? logs.at(-1).error : logs.find((l) => l.handoff).version;
     },
     fetched: () => of('s3.get').filter((k) => k.startsWith('versions/')).map((k) => k.split('/')[1]),
     unpacked: () => fs.readdirSync(path.join(tmp, 'ci-runner-services')).sort(),
     runners: () => fs.readdirSync(path.join(tmp, 'ci-runner-services')).filter((d) => d.startsWith('job-')),
     definition: () => template().Resources.TaskDefinition.Properties,
-    failed: () => (saw().find((l) => l.startsWith('failed ')) || '').slice(7),
+    failed: () => (saw().find((l) => l.startsWith('failed ')) || '').slice(7).replaceAll('\r', '\n'),
   };
 }
 
@@ -255,6 +327,7 @@ test('the task is an ordinary one but for its definition and command: same tags,
   const [b] = ordinary.of('runTask');
   assert.equal(a.startedBy, STACK);
   delete a.startedBy;
+  delete a.clientToken;
   delete a.taskDefinition;
   delete b.taskDefinition;
   assert.deepEqual(b.overrides.containerOverrides[0].command.slice(0, 2), ['./run.sh', '--jitconfig']);
@@ -277,6 +350,9 @@ test('no container of the task has an AWS role, and only the runner gets the sec
   // An init process, or a shell that stayed, would keep it in /proc.
   assert.ok(!('LinuxParameters' in container(d, 'runner')));
   assert.match(container(d, 'runner').EntryPoint.at(-1), /\nexec handoff\/start\.py$/);
+  // Its hook is the patched runner's, set by start.py, not an ordinary task's.
+  assert.deepEqual(container(d, 'runner').Environment.map((e) => e.Name), ['SERVICE_LAYOUT', 'CI_RUNNER_VERSION']);
+  assert.doesNotMatch(JSON.stringify(d), /CONTAINER_HOOKS|CI_RUNNER_HOOK/);
   for (const id of ['cache', 'web']) {
     assert.deepEqual(Object.keys(container(d, id)).sort(), ['Environment', 'Essential', 'Image', 'LogConfiguration', 'Name', 'Secrets'], id);
     assert.deepEqual(container(d, id).Secrets, []);
@@ -315,7 +391,7 @@ test('a CI that the author sets wins, even an empty one, and GITHUB_ACTIONS is a
   assert.doesNotMatch(t.of('putSecret')[0].SecretString, /ignored-value/);
 });
 
-test('an env: value is in the job\'s secret and in nothing else sent to AWS or GitHub, nor in the log', async () => {
+test('an env: value is in the job\'s secret and in nothing else sent to AWS or GitHub, nor in the launcher\'s log', async () => {
   const values = Object.values(AWKWARD);
   const nowhere = (t, but) => {
     const sent = JSON.stringify([t.calls.filter(([op]) => op !== but), t.logs, t.sent, t.failed()]);
@@ -423,6 +499,30 @@ test('a job uses one version from the launcher to its task, though the pointer c
   assert.equal(link, `https://signed.example/versions/${V1}/task.tar.gz?for=900`);
   assert.equal(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'CI_RUNNER_VERSION').Value, V1);
 });
+
+for (const [pointer, m] of [['live', {}], ['candidate', CANARY]]) {
+  for (const [how, shortage] of [
+    ['refuses the request', (change) => ({ run: (n) => { change(n); return n < 3 ? refused() : MADE; } })],
+    ['stops the task before it starts', (change) => ({ task: (_, n) => { change(n); return n < 3 ? unplaced() : running; } })],
+  ]) {
+    test(`a job keeps its version through all its attempts, though \`${pointer}\` changes while it waits for capacity: ECS ${how}`, async () => {
+      // Before the second attempt, and again before the third.
+      const t = published(setup({ canary: 'canary', plan: { report: { services: [redis] } }, timed: true, ...shortage((n) => { t.objects[pointer] = n < 2 ? V2 : V3; }) }));
+      t.objects[pointer] = V1;
+      // Read by mistake, the other pointer would show too.
+      if (pointer === 'candidate') t.objects.live = V2;
+      assert.equal(await t.next(m), V1);
+      assert.equal(t.of('runTask').length, 3);
+      assert.deepEqual(t.of('s3.get'), [pointer, `versions/${V1}/launcher.tar.gz`]);
+      // One stack and one secret, so every attempt's task has their version.
+      assert.equal(new Set(t.of('runTask').map((i) => i.taskDefinition)).size, 1);
+      assert.deepEqual([t.of('createStack').length, t.of('putSecret').length], [1, 1]);
+      assert.equal(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'CI_RUNNER_VERSION').Value, V1);
+      assert.equal(runnerEntry(t.of('putSecret')[0]).archive, `https://signed.example/versions/${V1}/task.tar.gz?for=900`);
+      assert.equal(await t.next(m), V3, 'the next job gets what the pointer says by then');
+    });
+  }
+}
 
 test('the next job of the same launcher copy gets the version that is live by then, and a version is fetched once', async () => {
   const t = published(setup());
@@ -823,7 +923,7 @@ test('a job stack that can\'t be made, or a task that ECS refuses, fails the acc
     // What ECS counts isn't documented: about 260 bytes for each variable.
     [{ stack: ['CREATE_FAILED'], stackError: 'Resource handler returned message: "Invalid request provided: Create TaskDefinition: Actual length: \'66179\'. Max allowed length is \'65536\' bytes. (Service: AmazonECS; Status Code: 400)"' },
       /^This job's services are too large for one Fargate task: 66179 bytes of at most 65,536 in its task definition\. Declare less for them: fewer or shorter names/],
-    [{ run: { tasks: [], failures: [{ reason: 'Capacity is unavailable', detail: 'x64' }, { reason: 'Capacity is unavailable', detail: 'x64' }] } }, /^no task launched: Capacity is unavailable: x64$/],
+    [{ run: { tasks: [], failures: [{ reason: 'MISSING', detail: 'x64' }, { reason: 'MISSING', detail: 'x64' }] } }, /^no task launched: MISSING: x64$/],
   ]) {
     const t = setup({ plan: { report: { services: [redis] } }, ...given });
     assert.equal(await t.deliver(), 0);
@@ -833,21 +933,464 @@ test('a job stack that can\'t be made, or a task that ECS refuses, fails the acc
   }
 });
 
+const withCache = { report: { services: [redis] } };
+const wait = (logs) => logs.filter((l) => l.no_capacity);
+for (const [how, given] of [
+  ['refuses the request', { run: (n) => (n < 3 ? refused() : MADE) }],
+  ['refuses the request with an error', { run: (n) => (n < 3 ? awsError('ClientException', 400, NO_CAPACITY) : MADE) }],
+  ['stops the task before it starts', { task: (_, n) => (n < 3 ? unplaced() : running) }],
+  ['stops the task as for a Spot reclaim', { task: (_, n) => (n < 3 ? unplaced({ stopCode: 'SpotInterruption', stoppedReason: 'Your Spot Task was interrupted.' }) : running) }],
+]) {
+  test(`a service job waits out a capacity shortage in which ECS ${how}, and starts once capacity is back`, async () => {
+    const t = setup({ plan: withCache, timed: true, ...given });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.failed(), '');
+    assert.equal(t.of('runTask').length, 3);
+    assert.equal(t.of('createStack').length, 1);
+    assert.equal(new Set(t.of('runTask').map((i) => i.clientToken)).size, 3, 'a repeated token would get the first refusal again');
+    for (const { clientToken } of t.of('runTask')) assert.match(clientToken, /^[!-~]{1,64}$/);
+    // The same request but for its token: one stack, one name, one version.
+    assert.equal(new Set(t.of('runTask').map(({ clientToken, ...i }) => JSON.stringify(i))).size, 1);
+    assert.deepEqual([...new Set(t.of('s3.get'))], ['live', `versions/${VERSION}/launcher.tar.gz`]);
+    assert.deepEqual(t.of('stopTask'), []);
+    const [last] = t.started.slice(-1);
+    assert.deepEqual(t.logs.filter((l) => l.handoff), [{ repo: 'zeroae/app', job_id: 555, handoff: 'taken over', task: last, version: VERSION }]);
+    assert.deepEqual(wait(t.logs).map((l) => [l.repo, l.job_id, l.no_capacity, l.attempt]), [['zeroae/app', 555, 'ci-fargate-spot', 2], ['zeroae/app', 555, 'ci-fargate-spot', 3]]);
+    for (const l of wait(t.logs)) assert.match(l.reason, /^(?:no task launched: )?(?:Capacity is unavailable|Your Spot Task was interrupted)/);
+    assert.ok(wait(t.logs)[0].waited_s >= 10 && wait(t.logs)[1].waited_s > wait(t.logs)[0].waited_s);
+  });
+}
+
+// The seconds from the first request for the job's task to each of them.
+const requestTimes = (t) => t.times.map((at) => (at - t.times[0]) / 1e3);
+
+test('a job is failed when capacity does not come back in 5 minutes, and no attempt starts after them', async () => {
+  for (const given of [{ run: refused() }, { task: unplaced() }, { task: unplaced({ stopCode: 'SpotInterruption', stoppedReason: undefined }) }]) {
+    const t = setup({ plan: withCache, timed: true, watch: Infinity, ...given });
+    assert.equal(await t.deliver(), 0);
+    const times = requestTimes(t);
+    assert.ok(times.at(-1) <= 300 && times.at(-1) >= 270, `the last at ${times.at(-1)} s`);
+    assert.ok(times.length >= 15, `${times.length} attempts`);
+    assert.match(t.failed(), new RegExp(`^AWS had no ci-fargate-spot capacity for this job: its CI runner asked for it ${times.length} times in 3\\d\\d s\\. Re-run it later, or with ci-fargate in its runs-on, which has capacity of its own\\.$`));
+    assert.equal(t.of('createStack').length, 1);
+    assert.deepEqual(t.of('stopTask'), [], 'every task has ended');
+    assert.deepEqual(t.logs.filter((l) => l.handoff), [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), version: VERSION }]);
+    assert.equal(wait(t.logs).length, times.length - 1, 'one line for each retry');
+    assert.deepEqual([t.sent, t.of('createFleet')], [[], []], 'never queued again, nor moved to another capacity');
+    assert.deepEqual([...new Set(t.of('runTask').map((i) => i.capacityProviderStrategy[0].capacityProvider))], ['FARGATE_SPOT']);
+  }
+});
+
+// How the message for a shortage begins, for this many attempts.
+const shortOf = (tries) => `AWS had no ci-fargate-spot capacity for this job: its CI runner asked for it ${tries === 1 ? 'once' : `${tries} times`} in `;
+const HINT = 'Re-run it later, or with ci-fargate in its runs-on, which has capacity of its own.';
+const UNREAD = 'GET /repos/zeroae/app/actions/jobs/555: 502 Bad Gateway';
+// A throttled request, which ECS did nothing for.
+const throttled = awsError('ThrottlingException', 400, 'Rate exceeded');
+
+test('a GitHub that can\'t be read costs a job that waits for capacity only time', async () => {
+  for (const [what, given] of [
+    ['between attempts', { run: (n) => (n < 3 ? refused() : MADE) }],
+    ['between attempts, as if the job were gone', { run: (n) => (n < 3 ? refused() : MADE), as: 'missing' }],
+    ['once ECS stopped the task', { task: (_, n) => (n < 3 ? unplaced() : running) }],
+    ['while ECS throttles', { run: (n) => (n < 3 ? throttled : MADE) }],
+  ]) {
+    const t = setup({ plan: withCache, timed: true, outage: (s) => s > 1 && s < 200 && (given.as || true), ...given });
+    assert.equal(await t.deliver(), 0);
+    const times = requestTimes(t);
+    assert.ok(times.length === 3 && times[1] >= 200 && times[1] < 210, `${what}: ${times}`);
+    assert.equal(t.logs.find((l) => l.handoff).handoff, 'taken over', what);
+  }
+});
+
+test('a job whose GitHub can\'t be read until the 5 minutes end is failed for the shortage, with that as the last thing that went wrong', async () => {
+  for (const [given, tries, last] of [
+    [{ run: refused(), outage: (s) => s > 40 && s < 303 }, 3, UNREAD],
+    [{ run: refused(), outage: (s) => s > 1 && s < 303 && 'missing' }, 1, 'it did not show the job'],
+  ]) {
+    const t = setup({ plan: withCache, timed: true, ...given });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.of('runTask').length, tries);
+    assert.match(t.failed().replace(shortOf(tries), ''), /^30\d s\. /);
+    assert.ok(t.failed().startsWith(shortOf(tries)) && t.failed().endsWith(` s. What went wrong last: GitHub could not be read, to tell whether the job was still this CI runner's: ${last}. ${HINT}`), t.failed());
+  }
+});
+
+test('a job cancelled while GitHub can\'t be read and there is no capacity ends promptly', async () => {
+  // A cancellation is noticed once the read under way has ended, and then read from GitHub.
+  for (const [most, hangs] of [[10, { from: 0 }], [35, { from: LIMIT - 60e3, slow: true }]]) {
+    let at;
+    const t = setup({ plan: { ...withCache, cancelled: 'cancel' }, timed: true, run: refused(), hangs, outage: (s) => {
+      if (s > 100 && !at) { at = t.waited(); fs.writeFileSync(t.file('cancel'), ''); }
+      return s > 20 && t.saw().at(-1) !== 'cancelled';
+    } });
+    await t.deliver();
+    assert.ok(t.waited() - at <= most, `${t.waited() - at} s`);
+    assert.equal(t.logs.at(-1).handoff, 'cancelled');
+  }
+});
+
+test('a wait for capacity that ends for another reason still says that there was none, how often it was asked for, and what to try', async () => {
+  const lost = awsError('ServerException', 500, 'Service Unavailable.');
+  for (const [given, last] of [
+    [{ run: (n) => (n < 4 ? refused() : throttled) }, 'Rate exceeded'],
+    [{ run: (n) => { if (n < 4) return refused(); throw lost; } }, 'ECS did not say whether it started the job\'s task: Service Unavailable'],
+    // A job stack that took long leaves less time than the 5 minutes.
+    [{ run: refused(), spent: 700e3 }, 'no time left to start the task'],
+  ]) {
+    const t = setup({ plan: withCache, timed: true, watch: Infinity, ...given });
+    assert.equal(await t.deliver(), 0);
+    const tries = new Set(t.of('runTask').map((i) => i.clientToken)).size;
+    assert.ok(t.failed().startsWith(shortOf(tries)) && t.failed().endsWith(` s. What went wrong last: ${last}. ${HINT}`), t.failed());
+    assert.equal(t.logs.find((l) => l.handoff).why, t.failed());
+  }
+});
+
+test('a throttled request is not sent later than 5 minutes after the first one', async () => {
+  for (const first of [1, 5, 18, 19, 20, 21]) {
+    const t = setup({ plan: withCache, timed: true, watch: Infinity, run: (n) => (n < first ? refused() : throttled) });
+    await t.deliver();
+    assert.ok(requestTimes(t).at(-1) <= 300 && requestTimes(t).at(-1) >= 270, `from the request ${first} on: ${requestTimes(t).at(-1)} s`);
+  }
+  // It may be about a task that ECS has: this is no new attempt.
+  const t = setup({ plan: withCache, timed: true, watch: Infinity, listed: [], run: (n) => { if (n < 20) return refused(); throw n === 20 ? awsError('ServerException', 500) : throttled; } });
+  await t.deliver();
+  assert.ok(requestTimes(t).at(-1) > 300, `${requestTimes(t).at(-1)} s`);
+});
+
+test('the other Fargate capacity is suggested only to a job that fits its whole vCPU budget', async () => {
+  // The budgets of these tests: 24 for ci-fargate-spot, 8 for ci-fargate.
+  for (const [label, vcpus, hint] of [
+    ['ci-fargate-spot', 8, 'Re-run it later, or with ci-fargate in its runs-on, which has capacity of its own.'],
+    ['ci-fargate-spot', 16, 'Re-run it later.'],
+    ['ci-fargate', 8, 'Re-run it later, or with ci-fargate-spot in its runs-on, which has capacity of its own.'],
+  ]) {
+    const t = setup({ plan: withCache, timed: true, run: refused() });
+    await t.deliver({ label, vcpus });
+    assert.ok(t.failed().startsWith(`AWS had no ${label} capacity for this job: `) && t.failed().endsWith(` s. ${hint}`), t.failed());
+  }
+});
+
+const LIMIT_REACHED = 'You\u2019ve reached the limit on the number of vCPUs you can run concurrently';
+const OWN = '(this is the AWS account\'s own limit, not a lack of capacity: re-run the job later, or have the limit raised)';
+for (const [what, given, why] of [
+  ['the account\'s limit, as an answer', { run: refused(LIMIT_REACHED) }, `no task launched: ${LIMIT_REACHED} ${OWN}`],
+  ['the account\'s limit, as an error', { run: awsError('ThrottlingException', 400, LIMIT_REACHED) }, `${LIMIT_REACHED} ${OWN}`],
+  ['the account\'s limit, by a stopped task', { task: unplaced({ stoppedReason: LIMIT_REACHED }) }, `The job's task ended before its first step: ${LIMIT_REACHED} ${OWN}`],
+  ['a reason nobody knows, as an answer', { run: refused('Fargate is out of s3cret') }, 'no task launched: Fargate is out of [command of cache]'],
+  ['a reason nobody knows, as an error', { run: awsError('ClientException', 400, 'Fargate is out of s3cret') }, 'Fargate is out of [command of cache]'],
+  ['a reason nobody knows, by a stopped task', { task: unplaced({ stoppedReason: 'Fargate is out of s3cret' }) }, 'The job\'s task ended before its first step: Fargate is out of [command of cache]'],
+  // It had its capacity, and was reclaimed while its services started.
+  ['a Spot reclaim', { task: unplaced({ stopCode: 'SpotInterruption', stoppedReason: 'Your Spot Task was interrupted.', pullStartedAt: new Date(T0) }) }, 'The job\'s task ended before its first step: Your Spot Task was interrupted.'],
+]) {
+  test(`a task that can't start for ${what}, fails its job at once, and is not tried again`, async () => {
+    const t = setup({ plan: { report: { services: [{ ...redis, command: 's3cret' }] } }, timed: true, watch: Infinity, ...given });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.failed(), why);
+    assert.equal(t.of('runTask').length, 1);
+    assert.ok(t.waited() < 30, `${t.waited()} s`);
+    assert.equal(t.logs.find((l) => l.handoff).why, why);
+  });
+}
+
+for (const [sign, task, had] of machineCases) {
+  test(`a task stopped as a Spot interruption, with ${sign}, ${had ? 'fails its job: it was reclaimed' : 'is a shortage, and is tried again'}`, async () => {
+    const t = setup({ plan: withCache, timed: true, task: (_, n) => (n === 1 ? task : running), ...(had && { watch: Infinity }) });
+    await t.deliver();
+    assert.equal(t.of('runTask').length, had ? 1 : 2);
+    assert.deepEqual(t.logs.filter((l) => l.handoff).map((l) => l.handoff), [had ? 'failed' : 'taken over']);
+  });
+}
+
+// ECS may say why no machine came of a container too, or only there.
+const because = (stoppedReason, reason, ...more) => unplaced({ stoppedReason, containers: [{ name: 'runner', lastStatus: 'STOPPED' }, { name: 'cache', lastStatus: 'STOPPED', reason }, ...more] });
+test('a task whose container alone says that there was no capacity is a shortage, and is tried again', async () => {
+  for (const reason of [NO_CAPACITY, `ResourceError: ${NO_CAPACITY}`]) {
+    const t = setup({ plan: withCache, timed: true, task: (_, n) => (n < 3 ? because('Task failed to start', reason) : running) });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.failed(), '');
+    assert.equal(t.of('runTask').length, 3);
+    assert.deepEqual(wait(t.logs).map((l) => l.reason), [reason, reason]);
+  }
+});
+
+test('the account\'s limit is said once, and as its own, wherever ECS gives it', async () => {
+  const full = `${LIMIT_REACHED}.`;
+  const ended = 'The job\'s task ended before its first step: ';
+  for (const plan of [withCache, checked('cache')]) {
+    for (const [task, why] of [
+      [because(full, full), `${ended}${full} ${OWN}`],
+      [because(full, full, { name: 'other', reason: full }), `${ended}${full} ${OWN}`],
+      // One may be cut off, or go on.
+      [because(LIMIT_REACHED, full), `${ended}${full} ${OWN}`],
+      [because(full, LIMIT_REACHED), `${ended}${full} ${OWN}`],
+      [because('Task failed to start', full), `${ended}Task failed to start; ${full} ${OWN}`],
+    ]) {
+      const t = setup({ plan, timed: true, watch: Infinity, task });
+      assert.equal(await t.deliver(), 0);
+      assert.equal(t.failed(), why);
+      assert.equal(t.of('runTask').length, 1);
+    }
+  }
+});
+
+test('the container for the volumes is not blamed for a reason that is about the whole task', async () => {
+  const plan = { report: { services: [{ ...redis, volumes: ['data:/data'] }] } };
+  for (const task of [because('Task failed to start', NO_CAPACITY, { name: '0-volumes', reason: NO_CAPACITY }),
+    unplaced({ stopCode: 'SpotInterruption', stoppedReason: 'Your Spot Task was interrupted.', containers: [{ name: '0-volumes', reason: 'Your Spot Task was interrupted.' }] })]) {
+    const short = setup({ plan, timed: true, task: (_, n) => (n === 1 ? task : running) });
+    await short.deliver();
+    assert.deepEqual([short.failed(), short.of('runTask').length], ['', 2]);
+  }
+  const t = setup({ plan, timed: true, watch: Infinity, task: because(LIMIT_REACHED, LIMIT_REACHED, { name: '0-volumes', reason: LIMIT_REACHED }) });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: ${LIMIT_REACHED} ${OWN}`);
+});
+
+test('a service that ran and failed is still named beside a reason that is about the whole task', async () => {
+  const t = setup({ plan: checked('cache'), timed: true, watch: Infinity, task: unplaced({ stoppedReason: 'Task failed to start', containers: [{ name: 'runner' }, { name: 'cache', exitCode: 3, reason: LIMIT_REACHED }] }) });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: Task failed to start; ${LIMIT_REACHED} ${OWN}\ncache exited with code 3, maybe only because the task ended. Its log: ${logOf('cache')}`);
+});
+
+test('the line of a new attempt has the reason as ECS gave it, without the values of the services', async () => {
+  for (const given of [{ run: (n) => (n === 1 ? refused(`${NO_CAPACITY} for s3cret`) : MADE) }, { task: (_, n) => (n === 1 ? unplaced({ stoppedReason: `${NO_CAPACITY} for s3cret` }) : running) }]) {
+    const t = setup({ plan: { report: { services: [{ ...redis, command: 's3cret' }] } }, timed: true, ...given });
+    await t.deliver();
+    assert.deepEqual(wait(t.logs).map((l) => l.reason), [`${NO_CAPACITY} for [command of cache]`]);
+  }
+});
+
+test('a new attempt waits until ECS shows that the task before it has ended', async () => {
+  const shown = [];
+  let looks = 0;
+  const t = setup({ plan: withCache, timed: true, task: (_, n) => {
+    if (n > 1) return running;
+    // Told to stop, still taken down, and twice not to be read.
+    const [state] = [['PROVISIONING'], [new Error('Rate exceeded')], ['DEPROVISIONING'], [null], ['DEPROVISIONING'], ['STOPPED']][looks++] || ['STOPPED'];
+    shown.push([state, t.of('runTask').length]);
+    return typeof state === 'string' ? unplaced({ lastStatus: state }) : state;
+  } });
+  await t.deliver();
+  assert.deepEqual(shown.map(([, requests]) => requests), [1, 1, 1, 1, 1, 1]);
+  assert.equal(t.of('runTask').length, 2);
+  assert.equal(t.logs.at(-2).handoff, 'taken over');
+});
+
+test('a task that ECS never shows as ended gets no second one beside it, and is stopped', async () => {
+  let looks = 0;
+  for (const task of [
+    unplaced({ lastStatus: 'DEPROVISIONING' }),
+    () => (looks++ ? new Error('Rate exceeded') : unplaced({ lastStatus: 'DEPROVISIONING' })),
+    // Still waiting for its capacity.
+    { desiredStatus: 'RUNNING', lastStatus: 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }] },
+  ]) {
+    const t = setup({ plan: withCache, timed: true, watch: Infinity, task });
+    await t.deliver();
+    assert.equal(t.of('runTask').length, 1);
+    assert.match(t.failed(), /^AWS had no ci-fargate-spot capacity for this job: its CI runner asked for it once in 3\d\d s\. /);
+    assert.deepEqual(t.of('stopTask').map((s) => s.task), [TASK]);
+  }
+});
+
+test('a task that ECS never shows at all fails the job, and is stopped', async () => {
+  const t = setup({ plan: withCache, timed: true, watch: Infinity, task: new Error('Rate exceeded') });
+  await t.deliver();
+  assert.match(t.failed(), /^ECS did not show the job's task for 30\d s after it was started, so the job could not be handed to it$/);
+  assert.deepEqual([t.of('runTask').length, t.of('stopTask').map((s) => s.task)], [1, [TASK]]);
+});
+
+// What the client of the launcher sees when a request may have reached ECS or not.
+const UNSURE = [
+  ['no answer in time', awsError('TimeoutError', undefined, 'The operation was aborted due to timeout')],
+  ['a lost connection', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })],
+  ['a server error', awsError('ServerException', 500, 'Service Unavailable. Please try again later.')],
+  ['a request cut off', awsError('RequestAbortedException', 400)],
+  ['a conflict with a task it has', awsError('ConflictException', 400)],
+];
+for (const [what, lost] of UNSURE) {
+  test(`after ${what}, the same request is sent again with its token, whether ECS started the task or not`, async () => {
+    for (const made of [MADE, undefined]) {
+      const t = setup({ plan: withCache, timed: true, run: (n) => (n < 3 ? { lost, made } : MADE) });
+      await t.deliver();
+      const requests = t.of('runTask');
+      assert.equal(requests.length, made ? 2 : 3);
+      for (const r of requests) assert.deepEqual(r, requests[0]);
+      assert.equal(t.started.length, 1, 'one task');
+      assert.deepEqual(t.logs.filter((l) => l.handoff), [{ repo: 'zeroae/app', job_id: 555, handoff: 'taken over', task: TASK, version: VERSION }]);
+      assert.deepEqual(wait(t.logs), [], 'no shortage');
+      assert.equal(t.of('putSecret').length, 1, 'the secret is not touched while a task may start from it');
+    }
+  });
+}
+
+test('a lost answer that was a refusal comes again with its token, and only then is there a new attempt', async () => {
+  const t = setup({ plan: withCache, timed: true, run: (n) => (n === 1 ? { lost: awsError('ServerException', 500), made: refused() } : MADE) });
+  await t.deliver();
+  assert.deepEqual(t.of('runTask').map((i) => i.clientToken.at(-1)), ['1', '1', '2']);
+  assert.equal(t.started.length, 1);
+});
+
+test('a throttled request is a clear no: it is sent again, and ECS is not searched for a task', async () => {
+  const t = setup({ plan: withCache, timed: true, run: (n) => (n < 4 ? throttled : MADE) });
+  await t.deliver();
+  assert.equal(new Set(t.of('runTask').map((i) => i.clientToken)).size, 1);
+  assert.equal(t.started.length, 1);
+  const never = setup({ plan: withCache, timed: true, run: throttled });
+  await never.deliver();
+  assert.equal(never.failed(), 'Rate exceeded');
+  assert.deepEqual(never.logs.map((l) => [l.handoff, l.unstopped]), [['failed', undefined]]);
+  assert.deepEqual(never.of('listTasks').filter((i) => i.startedBy), []);
+});
+
+test('a job whose request never gets a sure answer has its task found by its stack\'s name and stopped, or named in the log', async () => {
+  const lost = awsError('ServerException', 500, 'Service Unavailable');
+  const unsure = 'ECS did not say whether it started the job\'s task: Service Unavailable';
+  for (const [given, end, stops] of [
+    [{ listed: [TASK] }, { task: TASK }, [TASK]],
+    // ECS shows it a moment late.
+    [{ late: 2 }, { task: TASK }, [TASK]],
+    [{ listed: [] }, { unstopped: `${unsure}. It shows none started by ${STACK}` }, []],
+    [{ listed: new Error('Rate exceeded') }, { unstopped: `${unsure}. Its tasks can't be listed either: Rate exceeded` }, []],
+    [{ listed: [TASK], stopFails: new Error('not authorized') }, { unstopped: 'not authorized', task: TASK }, [TASK]],
+    // Once it was unsure, a clear no to the same request later doesn't settle it.
+    [{ listed: [TASK], run: (n) => { throw n === 1 ? lost : awsError('ThrottlingException', 400, 'Rate exceeded'); } }, { task: TASK }, [TASK]],
+    [{ listed: [TASK], run: (n) => { throw n === 1 ? lost : awsError('ClientException', 400, NO_CAPACITY); } }, { task: TASK }, [TASK]],
+    [{ listed: [TASK], run: (n) => { throw n === 1 ? lost : awsError('AccessDeniedException', 400, 'denied'); } }, { task: TASK, why: 'denied' }, [TASK]],
+  ]) {
+    const t = setup({ plan: withCache, timed: true, run: () => { throw lost; }, ...given });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(new Set(t.of('runTask').map((i) => i.clientToken)).size, 1, 'never a second attempt');
+    assert.deepEqual(t.of('stopTask').map((s) => s.task), stops);
+    assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: end.why || unsure, ...end, version: VERSION }]);
+    assert.equal(t.failed(), end.why || unsure);
+  }
+});
+
+test('a job cancelled at any point of the wait for capacity ends at once, and gets no other task', async () => {
+  // GitHub tells the patched runner, whose session is open.
+  const cancel = (t, file) => fs.writeFileSync(file || t.file('cancel'), '');
+  for (const [what, given, stops] of [
+    ['between two attempts', (at) => ({ run: (n) => { if (n === 2) at(); return refused(); } }), []],
+    ['while ECS stops the task', (at) => ({ task: () => { at(); return unplaced({ lastStatus: 'DEPROVISIONING' }); } }), [TASK]],
+    ['while the task waits for its capacity', (at) => ({ task: () => { at(); return { desiredStatus: 'RUNNING', lastStatus: 'PENDING' }; } }), [TASK]],
+    ['while ECS gives no sure answer', (at) => ({ run: () => { at(); return { lost: awsError('ServerException', 500), made: MADE }; } }), [TASK]],
+  ]) {
+    let at;
+    const t = setup({ plan: { ...withCache, cancelled: 'cancel' }, watch: Infinity, timed: true, ...given(() => { at ??= t.waited(); cancel(t); }) });
+    assert.equal(await t.deliver(), 0);
+    assert.ok(t.waited() - at <= 10, `${what}: ${t.waited() - at} s`);
+    assert.equal(t.failed(), '');
+    assert.ok(t.of('runTask').length <= 2, what);
+    assert.deepEqual(t.of('stopTask').map((s) => s.task), stops, what);
+    assert.equal(t.logs.at(-1).handoff, 'cancelled', what);
+  }
+});
+
+test('a job that GitHub shows as ended before an attempt gets no task, though its runner was not told', async () => {
+  const t = setup({ plan: withCache, timed: true, run: () => { Object.assign(t.job, { status: 'completed', conclusion: 'cancelled' }); return refused(); } });
+  await t.deliver();
+  assert.equal(t.of('runTask').length, 1);
+  assert.equal(t.logs.at(-1).handoff, 'cancelled');
+  assert.deepEqual(wait(t.logs), [], 'no attempt, no line');
+});
+
+test('other jobs launch beside a service job that waits for capacity, within the budget it leaves, all of which is free once its wait ends', async () => {
+  for (const [end, given] of [
+    ['failed', {}],
+    ['cancelled', { plan: { ...withCache, cancelled: 'cancel' }, watch: Infinity }],
+  ]) {
+    const line = fakeTable();
+    // Ordinary jobs, each with its own copy of the launcher, at the same moment as the
+    // service job: a place that only lapsed would still count.
+    const other = async (job_id, vcpus, label = MSG.label) => {
+      const o = setup({ line });
+      await o.deliver({ job_id, vcpus, label, services: undefined });
+      return o.logs[0].launched ? 'launched' : [o.logs[0].deferred, o.logs[0].kept_vcpus];
+    };
+    let beside;
+    const t = setup({ plan: withCache, ...given, line, timed: true, run: async (n) => {
+      if (n === 2) {
+        beside = [await other(556, 8), await other(557, 2), await other(558, 8, 'ci-fargate')];
+        if (end === 'cancelled') fs.writeFileSync(t.file('cancel'), '');
+      }
+      return refused();
+    } });
+    await t.deliver({ vcpus: 16 });
+    // 16 for the service job and 8 for the first of the others are the whole 24.
+    assert.deepEqual(beside, ['launched', ['0+2 of 24 fargate-spot vCPUs', 24], 'launched'], end);
+    assert.equal(t.logs.at(-1).handoff, end);
+    assert.equal(await other(557, 2), 'launched', end);
+  }
+});
+
+test('the patched runner keeps its session until ECS has a machine for the task', async () => {
+  const waits = [{ desiredStatus: 'RUNNING', lastStatus: 'PROVISIONING' }, { desiredStatus: 'RUNNING', lastStatus: 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }, { name: 'cache', lastStatus: 'PENDING' }] }];
+  for (const placed of [
+    { ...waits[1], pullStartedAt: new Date(T0) },
+    { ...waits[1], lastStatus: 'ACTIVATING' },
+    { ...waits[1], containers: [{ name: 'runner', lastStatus: 'PENDING' }, { name: 'cache', lastStatus: 'RUNNING' }] },
+  ]) {
+    const early = [];
+    let looks = 0;
+    const t = setup({ plan: withCache, task: (file) => {
+      if (looks <= waits.length) early.push(fs.existsSync(file('release')));
+      return [...waits, placed][Math.min(looks++, waits.length)];
+    } });
+    await t.deliver();
+    assert.deepEqual(early, [false, false, false]);
+    assert.equal(t.logs[0].handoff, 'taken over');
+  }
+});
+
+test('every attempt starts from the one secret, written once, whose link lasts as long as the launcher can run', async () => {
+  const t = setup({ plan: withCache, timed: true, run: (n) => (n < 3 ? refused() : MADE) });
+  await t.deliver();
+  assert.deepEqual(t.calls.map(([op]) => op).filter((op) => ['putSecret', 'runTask'].includes(op)), ['putSecret', 'runTask', 'runTask', 'runTask']);
+  // So it can't end before a task that the launcher still waits for has used it.
+  const [, limit] = /FunctionName: !Sub "\$\{AWS::StackName\}-launcher"[^]*?\n {6}Timeout: (\d+)/.exec(fs.readFileSync(path.join(__dirname, '../template.yaml'), 'utf8'));
+  const [, seconds] = /\?for=(\d+)$/.exec(runnerEntry(t.of('putSecret')[0]).archive);
+  assert.ok(Number(seconds) >= Number(limit), `${seconds} s of at least ${limit}`);
+});
+
+test('the services have 6 minutes from when their task has its machine, however long ECS took to find one', async () => {
+  const pending = { desiredStatus: 'RUNNING', lastStatus: 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }] };
+  for (const [given, longest] of [
+    [{}, 400],
+    // The last attempt gets its machine late: 60 s after its request at most.
+    [{ run: (n) => (n < 20 ? refused() : MADE), place: 40 }, 760],
+    [{ place: 280 }, 700],
+  ]) {
+    let since;
+    var t = setup({ plan: checked('db'), watch: Infinity, timed: true, ...given, task: () => {
+      since ??= t.waited();
+      if (t.waited() - since < (given.place || 0)) return pending;
+      return waitingFor({ db: 'UNKNOWN' });
+    } });
+    await t.deliver();
+    const had = t.waited() - since - (given.place || 0);
+    const [, said] = /^The job's services were not all healthy (\d+) s after AWS had a machine for its task, and a CI runner can't wait longer:/.exec(t.failed()) || assert.fail(t.failed());
+    assert.ok(said >= 355 && said <= 375, `the message says ${said} s`);
+    assert.ok(had >= 355 && had <= 375, `${had} s for the services`);
+    assert.ok(t.waited() <= longest, `${t.waited()} s in all`);
+  }
+});
+
 // ECS's words for a task that ends, once it has stopped or is about to.
+const OOM = (id) => `${id} exited with code 137 (OutOfMemoryError: container killed), which by itself doesn't fail the job. Its log: ${logOf(id)}`;
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
+const unpulled = (id, why = PULL) => `the image of the service ${id} could not be pulled: ${why}`;
 for (const [what, task, why] of [
   ['can\'t start, for a wrong image name', { desiredStatus: 'STOPPED', lastStatus: 'PENDING', stopCode: 'TaskFailedToStart', stoppedReason: PULL, containers: [{ name: 'cache', reason: PULL }, { name: 'runner' }] },
-    `The job's task ended before its first step: ${PULL}`],
-  ['finds no capacity', { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Capacity is unavailable at this time.' },
-    'The job\'s task ended before its first step: Capacity is unavailable at this time.'],
+    `The job's task ended before its first step: ${unpulled('cache')}`],
   ['stops with its runner', { desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name: 'cache', exitCode: 137, reason: 'OutOfMemoryError: container killed' }, { name: 'runner', exitCode: 22 }] },
-    'The job\'s task ended before its first step: Essential container in task exited; cache: OutOfMemoryError: container killed; the runner exited with code 22'],
+    `The job's task ended before its first step: Essential container in task exited; the runner exited with code 22\n${OOM('cache')}`],
 ]) {
   test(`a task that ${what} before the job's first step fails the job straight away with ECS's reason`, async () => {
     const t = setup({ plan: { report: { services: [redis] } }, watch: Infinity, task });
     assert.equal(await t.deliver(), 0);
     assert.equal(t.failed(), why);
-    assert.deepEqual(t.saw().slice(1), ['release', `failed ${why}`]);
+    assert.deepEqual(t.saw().slice(1), ['release', `failed ${why.replaceAll('\n', '\r')}`]);
     assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why, task: TASK, version: VERSION }]);
     assert.deepEqual(t.sent, [], 'GitHub never queues it again');
   });
@@ -859,13 +1402,13 @@ for (const [what, settings, reason, others, why] of [
   ['its settings', { entrypoint: '/bin/s3cret -c', volumes: ['a:/s3cret'] }, cannotStart('exec: "/bin/s3cret -c": stat /bin/s3cret -c: no such file or directory'), [],
     'the service cache could not be started (no such file or directory): check its entrypoint and volumes'],
   ['a reason that ends otherwise', { command: 's3cret' }, cannotStart('exec: "s3cret": permission denied: unknown'), [{ name: 'web', exitCode: 137, reason: 'OutOfMemoryError: container killed' }],
-    'the service cache could not be started (permission denied): check its command; web: OutOfMemoryError: container killed'],
+    `the service cache could not be started (permission denied): check its command\n${OOM('web')}`],
   ['a reason nobody knows yet', { command: 's3cret' }, cannotStart('exec: "s3cr'), [], 'the service cache could not be started: check its command'],
-  ['nothing of its own', {}, cannotStart('exec: "/entry.sh": permission denied'), [], cannotStart('exec: "/entry.sh": permission denied')],
+  ['nothing of its own', {}, cannotStart('exec: "/entry.sh": permission denied'), [], `cache: ${cannotStart('exec: "/entry.sh": permission denied')}`],
 ]) {
   test(`a service that can't be started, with ${what}, fails the job by name, without the values that ECS quotes`, async () => {
     const task = { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: reason, containers: [{ name: 'runner' }, { name: 'cache', reason }, ...others] };
-    const t = setup({ plan: { report: { services: [{ ...redis, ...settings }] } }, watch: Infinity, task });
+    const t = setup({ plan: { report: { services: [{ ...redis, ...settings }, { ...redis, id: 'web', ports: [] }] } }, watch: Infinity, task });
     await t.deliver();
     assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
     assert.equal(t.logs[0].why, t.failed());
@@ -889,16 +1432,27 @@ const QUOTED = [
   ...['a', 'start', 'container', '1', 'to start', 'x'].map((command) => [{ command }, 'InternalError: failed to start a container, code 1', 'InternalError: failed to start a container, code 1']),
   [{ entrypoint: 'cache:1', volumes: ['cache:/library'], command: 'docker.io' }, 'CannotPullContainerError: failed to resolve ref docker.io/library/cache:1: not found', 'CannotPullContainerError: failed to resolve ref docker.io/library/cache:1: not found'],
 ];
+test('a value that ECS quotes for a service that ran, or for a job that fails for another service, is in no message', async () => {
+  const plan = { report: { services: [...checked('db').report.services, { ...redis, id: 'cache', command: 's3cret-value' }] } };
+  const reason = 'OutOfMemoryError: container killed: s3cret-value';
+  for (const task of [failedToStart({ cache: { exitCode: 137, reason }, db: { exitCode: 1 } }), waitingFor({ cache: { exitCode: 137, reason }, db: 'UNHEALTHY' })]) {
+    const t = setup({ plan, watch: Infinity, task });
+    await t.deliver();
+    assert.match(t.failed(), /cache exited with code 137 \(OutOfMemoryError: container killed: \[command of cache\]\), which by itself/);
+    assert.doesNotMatch(t.failed() + JSON.stringify(t.logs), /s3cret/);
+  }
+});
+
 test('a reason of ECS or CloudFormation that quotes a service\'s settings names them instead, and any other stays whole', { concurrency: 8 }, (all) => Promise.all(
   QUOTED.flatMap(([settings, reason, shown]) => {
     const plan = { report: { services: [{ ...redis, ...settings }] } };
     const task = { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'TaskFailedToStart' };
     return Object.entries({
       'the task\'s reason': [{ watch: Infinity, task: { ...task, stoppedReason: reason } }, `The job's task ended before its first step: ${shown}`],
-      'a container\'s reason': [{ watch: Infinity, task: { ...task, stoppedReason: 'Task failed', containers: [{ name: 'cache', reason }] } }, `The job's task ended before its first step: Task failed; cache: ${shown}`],
+      'a container\'s reason': [{ watch: Infinity, task: { ...task, stoppedReason: 'Task failed', containers: [{ name: 'cache', reason }] } }, `The job's task ended before its first step: Task failed; ${reason.startsWith('CannotPull') ? unpulled('cache', shown) : `cache: ${shown}`}`],
       'the job stack\'s reason': [{ stack: ['CREATE_FAILED'], stackError: reason }, `the job stack ${STACK} failed: ${shown}`],
       'an error of CloudFormation': [{ stack: [new Error(reason)] }, shown],
-      'an error of ECS': [{ run: new Error(reason) }, shown],
+      'an error of ECS': [{ run: awsError('ClientException', 400, reason) }, shown],
       'a failure of RunTask': [{ run: { tasks: [], failures: [{ reason: 'INVALID', detail: reason }] } }, `no task launched: INVALID: ${shown}`],
     }).map(([where, [given, why]]) => all.test(`${where}: ${shown.slice(0, 80)}, for ${JSON.stringify(settings).slice(0, 40)}`, async () => {
       const t = setup({ plan, ...given });
@@ -927,11 +1481,10 @@ test('the launcher\'s own words stay whole, though a service sets a value that i
 
 test('when two services can\'t be started, both are named, whichever of them ECS gives the task\'s reason for', async () => {
   const [of, other] = [cannotStart('exec: "s3cret": permission denied'), cannotStart('exec: "/entry.sh": exec format error')];
-  const pull = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
   for (const [stoppedReason, reason, why] of [
     [other, other, `the service cache could not be started (permission denied): check its command; web: ${other}`],
     [of, other, `the service cache could not be started (permission denied): check its command; web: ${other}`],
-    [pull, pull, `the service cache could not be started (permission denied): check its command; web: ${pull}`],
+    [PULL, PULL, `the service cache could not be started (permission denied): check its command; ${unpulled('web')}`],
     // A reason of the task's own.
     ['Capacity is unavailable at this time.', other, `Capacity is unavailable at this time.; the service cache could not be started (permission denied): check its command; web: ${other}`],
   ]) {
@@ -984,7 +1537,7 @@ test('a job whose volumes can\'t be opened is failed and its task stopped in tim
   for (const options of ['', '--health-cmd true']) for (const ecs of [false, true]) for (const deaf of [false, true]) {
     const hangs = { from: 0 };
     const t = setup({ plan: { deaf, report: { services: [{ ...redis, volumes: ['a:/a'], options }] } }, watch: Infinity, timed: true, hangs, task: () => {
-      Object.assign(hangs, { from: 450e3, ecs });
+      Object.assign(hangs, { from: LIMIT, ecs });
       return opening({ exitCode: 1 });
     } });
     assert.equal(await t.deliver(), 0);
@@ -999,7 +1552,7 @@ test('the container for the volumes is never named as a service that stopped or 
     containers: [{ name: 'runner' }, { name: OPENER, exitCode: 0, healthStatus: 'UNKNOWN' }, ...services] });
   const reason = cannotStart('exec: "/entry.sh": permission denied');
   for (const [task, why] of [
-    [ends([{ name: 'cache', exitCode: 143, healthStatus: 'UNKNOWN' }, { name: 'db', exitCode: 1, healthStatus: 'UNKNOWN' }]), 'Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+    [ends([{ name: 'cache', exitCode: 143, healthStatus: 'UNKNOWN' }, { name: 'db', exitCode: 1, healthStatus: 'UNKNOWN' }]), `Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 1. Its log: ${logOf('db')}`],
     [ends([{ name: 'cache', reason }, { name: 'db', exitCode: 143, healthStatus: 'HEALTHY' }], reason), 'the service cache could not be started (permission denied): check its volumes'],
   ]) {
     const t = setup({ plan: withVolume, watch: Infinity, task });
@@ -1052,25 +1605,25 @@ test('the patched runner keeps its session until the services are healthy, so th
 const stopped = [{ cluster: 'ci-runner', task: TASK, reason: 'ci-runner launcher: the job ended before its first step' }];
 for (const [what, task, why] of [
   ['becomes unhealthy', inTurn(waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), waitingFor({ db: 'UNHEALTHY', cache: 'HEALTHY' })),
-    'The service db is unhealthy: its --health-cmd kept failing.'],
+    `A service failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}`],
   ['becomes unhealthy, as another does', inTurn(waitingFor({ db: 'UNHEALTHY', cache: 'UNHEALTHY' })),
-    'The services db, cache are unhealthy: their --health-cmd kept failing.'],
+    `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache is unhealthy: its --health-cmd kept failing. Its log: ${logOf('cache')}`],
   ['becomes unhealthy once the runner has started', inTurn(waitingFor({ db: 'HEALTHY', cache: 'HEALTHY' }), shownAs({ lastStatus: 'RUNNING' }, { lastStatus: 'RUNNING' }, { db: 'UNHEALTHY', cache: 'HEALTHY' })),
-    'The service db is unhealthy: its --health-cmd kept failing.'],
+    `A service failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}`],
   // ECS names no service, and shows them all as stopped: it stopped the others.
   // The one that ends with an error may be the one that ECS stopped.
   ...[0, 1, 143].map((exitCode) => [`ends beside one that ends with ${exitCode}, neither healthy yet,`, inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode, healthStatus: 'UNKNOWN' } })),
-    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy']),
+    `The job's task ended before its first step: Task failed to start; one of the services stopped while the job waited for its services to be healthy:\ndb exited with code 0. Its log: ${logOf('db')}\ncache exited with code ${exitCode}. Its log: ${logOf('cache')}`]),
   ['fails beside a healthy one that ends without an error', inTurn(failedToStart({ db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 0, healthStatus: 'HEALTHY' } })),
-    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; one of the services stopped while the job waited for its services to be healthy:\ndb exited with code 1. Its log: ${logOf('db')}\ncache exited with code 0. Its log: ${logOf('cache')}`],
   ['fails after it was healthy, while another is not yet', inTurn(failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' }, cache: { exitCode: 143, healthStatus: 'UNKNOWN' } })),
-    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; one of the services stopped while the job waited for its services to be healthy:\ndb exited with code 2. Its log: ${logOf('db')}\ncache exited with code 143. Its log: ${logOf('cache')}`],
   ['fails after the only other one was healthy too', inTurn(failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' }, cache: { exitCode: 143, healthStatus: 'HEALTHY' } })),
-    'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 2. Its log: ${logOf('db')}`],
   ['ends without an error before it is healthy', inTurn(failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, cache: { exitCode: 137, healthStatus: 'HEALTHY' } })),
-    'The job\'s task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 0. Its log: ${logOf('db')}`],
   ['is stopped by a signal, as the other one is,', inTurn(failedToStart({ db: { exitCode: 143, healthStatus: 'HEALTHY' }, cache: { exitCode: 137, healthStatus: 'HEALTHY' } })),
-    'The job\'s task ended before its first step: Task failed to start; one of the services db, cache stopped while the job waited for its services to be healthy'],
+    `The job's task ended before its first step: Task failed to start; one of the services stopped while the job waited for its services to be healthy:\ndb exited with code 143. Its log: ${logOf('db')}\ncache exited with code 137. Its log: ${logOf('cache')}`],
 ]) {
   test(`a service that ${what} fails the job before its first step, by name, and its task is stopped`, async () => {
     const t = setup({ plan: checked('db', 'cache'), watch: Infinity, task });
@@ -1122,19 +1675,119 @@ test('a service that stops without a health check is not blamed for a task that 
   const plan = { report: { services: [...checked('db').report.services, { ...redis, id: 'plain' }] } };
   const t = setup({ plan, watch: Infinity, task: failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, plain: { exitCode: 1, healthStatus: 'UNKNOWN' } }) });
   await t.deliver();
-  assert.match(t.failed(), /; the service db stopped while/);
+  assert.equal(t.failed(), `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 0. Its log: ${logOf('db')}`);
+});
+
+test('a service that stops the job is named beside one that is no reason for it: without a health check, however it ended', async () => {
+  const plan = { report: { services: [...checked('db').report.services, { ...redis, id: 'plain' }] } };
+  const oom = { exitCode: 137, reason: 'OutOfMemoryError: container killed', healthStatus: 'UNKNOWN' };
+  const t = setup({ plan, watch: Infinity, task: failedToStart({ plain: oom, db: { exitCode: 3, healthStatus: 'UNKNOWN' } }) });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 3. Its log: ${logOf('db')}\n${OOM('plain')}`);
+  const both = setup({ plan, watch: Infinity, task: failedToStart({ plain: { exitCode: 1, healthStatus: 'UNKNOWN' }, db: oom }) });
+  await both.deliver();
+  assert.equal(both.failed(), `The job's task ended before its first step: Task failed to start\ndb exited with code 137 (OutOfMemoryError: container killed). Its log: ${logOf('db')}`);
+});
+
+test('the link to a service\'s log opens the stream that its container writes to, and holds the region, the log group and the stream only', async () => {
+  const id = '_My-db_2-';
+  const t = setup({ plan: checked(id), watch: Infinity, task: failedToStart({ [id]: { exitCode: 1, healthStatus: 'UNKNOWN' } }) });
+  await t.deliver();
+  const [link] = /https:\S+$/.exec(t.failed());
+  const options = container(t.definition(), id).LogConfiguration.Options;
+  const [, group, stream] = /^https:\/\/us-east-1\.console\.aws\.amazon\.com\/cloudwatch\/home\?region=us-east-1#logsV2:log-groups\/log-group\/([^/]+)\/log-events\/([^/]+)$/.exec(link)
+    .map((part) => decodeURIComponent(decodeURIComponent(part.replaceAll('$', '%'))));
+  assert.equal(group, options['awslogs-group']);
+  assert.equal(stream, `${options['awslogs-stream-prefix']}/${id}/new1`);
+});
+
+// The four of them: no health check, or one.
+const four = { report: { services: [...checked('db', 'cache').report.services, { ...redis, id: 'web', ports: [], command: 's3cret' }, { ...redis, id: 'plain', ports: [] }] } };
+const other = 'CannotPullContainerError: pull image manifest has been retried 1 time(s): failed to resolve ref docker.io/library/nope:1: pull access denied';
+for (const [what, task, why] of [
+  ['two wrong images', { ...failedToStart({ web: { reason: PULL }, plain: { reason: other } }), stoppedReason: PULL },
+    `The job's task ended before its first step: ${unpulled('web')}; ${unpulled('plain', other)}`],
+  ['one wrong image of two services', { ...failedToStart({ web: { reason: PULL }, plain: { reason: PULL } }), stoppedReason: 'Task failed to start' },
+    `The job's task ended before its first step: Task failed to start; ${unpulled('web')}; ${unpulled('plain')}`],
+  // The container's reason may be cut off where the task's goes on.
+  ['a reason that the task gives in full', { ...failedToStart({ web: { reason: PULL.slice(0, 50) } }), stoppedReason: PULL },
+    `The job's task ended before its first step: ${PULL}; ${unpulled('web', PULL.slice(0, 50))}`],
+  // ECS may have stopped db for it: only an error of its own is worth a look.
+  ['a wrong image, beside services that ended with it', { ...failedToStart({ web: { reason: PULL }, db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 143, healthStatus: 'UNKNOWN' }, plain: { exitCode: 1 } }), stoppedReason: PULL },
+    `The job's task ended before its first step: ${unpulled('web')}\ndb exited with code 1, maybe only because the task ended. Its log: ${logOf('db')}`],
+  ['an unhealthy service, beside others that failed and one that may prepare files', waitingFor({ plain: { exitCode: 1, lastStatus: 'STOPPED' }, db: 'UNHEALTHY', cache: { exitCode: 0, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }, web: { lastStatus: 'STOPPED', reason: cannotStart('exec: "s3cret": permission denied') } }),
+    `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache exited with code 0. Its log: ${logOf('cache')}\nthe service web could not be started (permission denied): check its command`],
+]) {
+  test(`a job that fails for ${what} names every service that failed, and links the log of each that ran`, async () => {
+    const t = setup({ plan: four, watch: Infinity, task });
+    await t.deliver();
+    assert.equal(t.failed(), why);
+    assert.equal(t.logs[0].why, why);
+  });
+}
+
+test('a long list of failed services arrives whole: GitHub\'s runner cuts a message off after 4,096 characters', async () => {
+  // Nine services, the most a job has, and reasons of ECS as long as those may be.
+  const named = (length) => Array.from({ length: 9 }, (_, i) => `service-${i}-`.padEnd(length, 'x'));
+  const long = `CannotPullContainerError: ${'the registry says so '.repeat(47)}not found`;
+  const oom = `OutOfMemoryError: ${'s3cret '.repeat(140)}killed`;
+  const all = (of, names) => Object.fromEntries(names.map((id) => [id, of]));
+  const plan = (names) => ({ report: { services: checked(...names).report.services.map((s) => ({ ...s, command: 's3cret'.repeat(3) })) } });
+  for (const [ids, of, said, links, show = failedToStart] of [
+    [named(99), { exitCode: 1, healthStatus: 'UNKNOWN' }, 'exited with code 1', 9],
+    [named(60), { exitCode: 137, reason: oom, healthStatus: 'UNKNOWN' }, 'exited with code 137 (OutOfMemoryError', 9],
+    [named(99), { reason: long }, 'could not be pulled: CannotPullContainerError', 0],
+    [named(80), 'UNHEALTHY', 'is unhealthy', 9, waitingFor],
+  ]) {
+    const task = show(all(of, ids));
+    const t = setup({ plan: plan(ids), watch: Infinity, task });
+    await t.deliver();
+    const message = t.failed();
+    assert.ok(message.length <= 4096, `${message.length} characters`);
+    for (const id of ids) {
+      assert.ok(message.split('\n').some((line) => line.includes(`${id} `)), id);
+      if (links) assert.ok(message.split('\n').some((line) => line.endsWith(` ${logOf(id)}`)), `the link of ${id}`);
+    }
+    assert.equal(message.split(said).length - 1, 9);
+    if (task.containers[1].reason) assert.equal(message.split(/(?:not found|killed)/).length - 1, 9, 'a reason\'s end says the most');
+  }
+  // ECS takes a name of 255 characters. Its link then has no room.
+  const names = named(255);
+  const t = setup({ plan: plan(names), watch: Infinity, task: failedToStart(all({ exitCode: 137, reason: oom, healthStatus: 'UNKNOWN' }, names)) });
+  await t.deliver();
+  assert.ok(t.failed().length <= 4096, `${t.failed().length} characters`);
+  for (const id of names) assert.ok(t.failed().includes(`\n${id} exited with code 137`));
+  assert.ok(t.failed().endsWith('\nTheir logs are in /ecs/ci-runner-runner, each in the stream runner/<service>/new1.'));
 });
 
 test('a service that is still not healthy when the launcher\'s time runs out fails the job by name, and is not left as not seen', async () => {
   // What ECS says is unknown too if it can't be asked.
-  for (const [task, names] of [[waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), 'service db was'], [new Error('Rate exceeded'), 'services db, cache were']]) {
+  // One that never ran, as far as ECS has said, has no log.
+  const running = 'db is still not healthy. Its log: ' + logOf('db');
+  for (const [task, lines] of [
+    [waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), [running]],
+    [waitingFor({ db: 'UNKNOWN', cache: { lastStatus: 'PENDING', healthStatus: 'UNKNOWN' } }), [running, 'cache is still not healthy']],
+    [waitingFor({ db: { exitCode: 4, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }, cache: 'UNKNOWN' }), [`db exited with code 4. Its log: ${logOf('db')}`, `cache is still not healthy. Its log: ${logOf('cache')}`]],
+  ]) {
     let time = 450e3;
     const t = setup({ plan: checked('db', 'cache'), watch: Infinity, task: () => { time -= 100e3; if (task instanceof Error) throw task; return task; }, remaining: () => time });
     assert.equal(await t.deliver(), 0);
-    assert.match(t.failed(), new RegExp(`^The ${names} still not healthy \\d+ s after the job's task was started, and a CI runner can't wait longer\\.$`));
+    const [what, ...rest] = t.failed().split('\n');
+    assert.match(what, /^The job's services were not all healthy \d+ s after AWS had a machine for its task, and a CI runner can't wait longer:$/);
+    assert.deepEqual(rest, lines);
     assert.deepEqual(t.of('stopTask'), stopped);
     assert.deepEqual(t.logs.map((l) => [l.handoff, l.why, l.unreported]), [['failed', t.failed(), undefined]]);
   }
+});
+
+test('a job whose task ended while GitHub could not be read is failed for that end, not for services that took too long', async () => {
+  const hangs = { from: 0 };
+  const t = setup({ plan: checked('db', 'cache'), watch: Infinity, timed: true, hangs, task: () => {
+    hangs.from = LIMIT;
+    return failedToStart({ db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 143, healthStatus: 'HEALTHY' } });
+  } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.logs[0].why, `The job's task ended before its first step: Task failed to start; the service db stopped while the job waited for its services to be healthy:\ndb exited with code 1. Its log: ${logOf('db')}`);
 });
 
 test('a job whose service is not healthy in time is failed and its task stopped before the launcher\'s own time runs out, whatever hangs', { concurrency: 8 }, (all) => Promise.all(
@@ -1142,15 +1795,53 @@ test('a job whose service is not healthy in time is failed and its task stopped 
   [430, 100, 96, 93, 90, 75, 65, 63, 62, 61, 60, 50, 40, 30].flatMap((seconds) => [
     ['GitHub', false, false], ['GitHub, the report included,', false, true], ['all of GitHub and ECS', true, true],
   ].map(([what, ecs, deaf]) => all.test(`${what} from ${seconds} s before`, async () => {
-    const t = setup({ plan: { ...checked('db'), deaf }, watch: Infinity, timed: true, task: waitingFor({ db: 'UNKNOWN' }), hangs: { from: seconds * 1e3, ecs } });
+    const t = setup({ plan: { ...checked('db'), deaf }, watch: Infinity, timed: true, task: waitingFor({ db: 'UNKNOWN' }), hangs: { from: seconds * 1e3, ecs }, spent: 450e3 });
     assert.equal(await t.deliver(), 0);
     assert.ok(t.left() >= 5e3, `${t.left()} ms left`);
     assert.deepEqual(t.of('stopTask'), stopped);
     assert.deepEqual(t.logs.map((l) => l.handoff), ['failed']);
-    assert.match(t.logs[0].why, /^The service db was still not healthy \d+ s after/);
+    assert.match(t.logs[0].why, /^The job's services were not all healthy \d+ s after .*\ndb is still not healthy/);
     if (!deaf) assert.equal(t.failed(), t.logs[0].why);
   }))),
 ));
+
+// The job's launch with what GitHub, ECS or AWS does that is slow. The handoff at its
+// worst takes 210 s: 180 of waiting for the job, and 30 more once GitHub shows it as given.
+test('a job is failed, and its task stopped, before the launcher\'s own time runs out, whatever is slow and whenever', { concurrency: 8 }, async (all) => {
+  const lost = awsError('ServerException', 500, 'Service Unavailable');
+  const pending = { desiredStatus: 'RUNNING', lastStatus: 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }] };
+  const late = (last) => (n) => (n < 20 ? refused() : last);
+  const waits = {
+    'the job stack': { plan: withCache, stack: ['CREATE_IN_PROGRESS'] },
+    'capacity, refused': { plan: withCache, run: refused() },
+    'capacity, with a task': { plan: withCache, task: pending },
+    'capacity, throttled': { plan: withCache, run: throttled },
+    'capacity, refused and then throttled': { plan: withCache, run: late(throttled) },
+    'the end of an attempt': { plan: withCache, task: unplaced({ lastStatus: 'DEPROVISIONING' }) },
+    'a sure answer': { plan: withCache, run: () => ({ lost }), listed: [TASK] },
+    'the services after all of these': { plan: checked('db'), run: late(MADE), task: waitingFor({ db: 'UNKNOWN' }) },
+  };
+  const slow = {
+    nothing: { hangs: { from: 0 } },
+    'GitHub fails': { hangs: { from: 0 }, outage: () => true },
+    'GitHub hangs': { hangs: {} },
+    'all hang': { hangs: { ecs: true, aws: true } },
+    'all answer late': { hangs: { ecs: true, aws: true, slow: true } },
+  };
+  await Promise.all(Object.entries(waits).flatMap(([wait, given]) => Object.entries(slow).flatMap(([what, { hangs, outage }]) => (
+    // From the start on, in the middle of a wait, and about when the watch ends.
+    'from' in hangs ? [0] : [685, 660, 420, 390, 130, 95, 74, 66, 61, 55, 48]
+  ).map((seconds) => all.test(`${wait}: ${what} from ${seconds} s before`, async () => {
+    const t = setup({ watch: Infinity, timed: true, spent: 210e3, ...given, plan: { ...given.plan, deaf: 'from' in hangs ? undefined : true }, hangs: { from: seconds * 1e3, ...hangs }, outage });
+    assert.equal(await t.deliver(), 0);
+    assert.ok(t.left() >= 5e3, `${t.left()} ms left`);
+    const lines = t.logs.filter((l) => l.handoff);
+    assert.deepEqual(lines.map((l) => l.handoff), ['failed']);
+    assert.ok(!t.times.length || t.times.at(-1) - t.times[0] <= 300e3, 'no attempt starts after 5 minutes');
+    // Each task that ECS may still run is told to stop, or named in the log.
+    if (wait !== 'the job stack' && t.started.length) assert.ok(t.of('stopTask').length === 1 || lines[0].unstopped, JSON.stringify(lines));
+  })))));
+});
 
 test('a job whose services are healthy, but that has no time left to be seen starting, is left to its task', async () => {
   let time = 450e3;
@@ -1184,10 +1875,11 @@ test('a task that is still up, or that ECS doesn\'t show, or whose job has start
   for (const [task, watch] of [
     // A Spot reclaim's 2-minute warning: the runner still runs.
     [{ desiredStatus: 'STOPPED', lastStatus: 'RUNNING', stopCode: 'SpotInterruption' }, 3],
-    [null, 3],
-    [new Error('Rate exceeded'), 3],
+    // ECS may not show it at first, or not answer.
+    [inTurn(null, null, null, running), 0],
+    [inTurn(new Error('Rate exceeded'), new Error('Rate exceeded'), running), 0],
     // A job as short as the time between two looks.
-    [{ desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited' }, 0],
+    [{ desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited', pullStartedAt: new Date(T0) }, 0],
   ]) {
     const t = setup({ plan: { report: { services: [redis] } }, task, watch });
     assert.equal(await t.deliver(), 0);
@@ -1240,7 +1932,7 @@ test('a runner that GitHub gave another job launches nothing: that job is failed
 });
 
 test('a job whose step GitHub shows only once its task has ended was taken over', async () => {
-  const t = setup({ watch: 1, task: { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited' } });
+  const t = setup({ watch: 1, task: { desiredStatus: 'STOPPED', lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited', pullStartedAt: new Date(T0) } });
   assert.equal(await t.deliver(), 0);
   assert.equal(t.failed(), '');
   assert.equal(t.logs[0].handoff, 'taken over');
@@ -1289,13 +1981,14 @@ test('a failure that GitHub doesn\'t show is logged as unreported', async () => 
 });
 
 test('a job cancelled just as the launcher gives up on it is logged as cancelled', async () => {
-  const t = setup({ plan: { cancelled: 'failing' }, run: { tasks: [], failures: [{ reason: 'Capacity is unavailable' }] } });
+  const t = setup({ plan: { cancelled: 'failing' }, run: refused('MISSING') });
   assert.equal(await t.deliver(), 0);
   assert.deepEqual([t.failed(), t.logs], ['', [{ repo: 'zeroae/app', job_id: 555, handoff: 'cancelled', version: VERSION }]]);
 });
 
 test('a job whose first step the launcher has no time left to see is left to its task', async () => {
-  const t = setup({ plan: { report: { services: [redis] } }, watch: Infinity, outOfTime: true });
+  let time = LIMIT;
+  const t = setup({ plan: withCache, watch: Infinity, task: () => { time -= 300e3; return running; }, remaining: () => time });
   assert.equal(await t.deliver(), 0);
   assert.equal(t.failed(), '');
   assert.deepEqual(t.logs.map((l) => [l.handoff, l.why, l.launched]), [['not seen', 'no step had started when the launcher\'s time ran out', undefined], [undefined, undefined, TASK]]);
