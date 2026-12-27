@@ -886,8 +886,8 @@ log stream, made of the region, the log group and the stream only.
   no link.
 - Fargate gives the reason of a failed pull for the task alone (seen live on 2026-12-27).
   `withPullReason()` finds the service by the image that the reason names, in full or by its
-  repository, first among those without an `imageDigest`, which ECS shows of an image
-  that was pulled. If that leaves several, or the reason names none, so that it may be
+  repository, among those without an `imageDigest`, which ECS shows of an image that was
+  pulled. If that leaves several, or the reason names none, so that it may be
   about the runner's own, the message says "maybe" and lists the services. ECS tries the
   pull again for over a minute before it stops the task for a wrong tag.
 - One without a health check that exits is left out, since it may be a one-off that

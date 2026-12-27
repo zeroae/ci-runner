@@ -509,11 +509,12 @@ function imageOf(image) {
 function withPullReason(task, services) {
   const { stoppedReason: reason, containers = [] } = task;
   if (kindOf(reason) !== 'image' || containers.some((c) => kindOf(c.reason) === 'image')) return task;
-  const names = (text) => new RegExp(`(?:(?<![\\w.-])|(?=/))${text.replace(/[^\w]/g, '\\$&')}(?![\\w.-])`).test(reason);
-  const images = containers.filter((c) => c.image).map((c) => ({ ...c, ...imageOf(c.image) }));
-  const unpulled = images.filter((c) => !c.imageDigest);
-  const known = [unpulled, images].flatMap((of) => ['whole', 'repository'].map((part) => of.filter((c) => names(c[part])))).find((of) => of.length) || [];
-  if (known.length === 1 || (known.length && known.every((c) => names(c.whole)))) {
+  const names = (text, ends) => new RegExp(`(?:(?<![\\w.-])|(?=/))${text.replace(/[^\w]/g, '\\$&')}(?![${ends}])`).test(reason);
+  const unpulled = containers.filter((c) => c.image && !c.imageDigest).map((c) => ({ ...c, ...imageOf(c.image) }));
+  // A name goes on after an @, with a digest; a repository's has ended there.
+  const inFull = unpulled.filter((c) => names(c.whole, '\\w.@-'));
+  const known = inFull.length ? inFull : unpulled.filter((c) => names(c.repository, '\\w.-'));
+  if (inFull.length || known.length === 1) {
     return { ...task, containers: containers.map((c) => (known.some(({ name }) => name === c.name) ? { ...c, reason } : c)) };
   }
   const maybe = (known.length ? known : unpulled).map((c) => c.name).filter((name) => services.some(({ id }) => id === name));

@@ -1328,7 +1328,7 @@ test('an image that Fargate could not pull is told with its service, though it g
   const maybe = (reason, ids) => `${reason} (maybe the image of ${ids.includes(',') ? 'one of the services' : 'the service'} ${ids})`;
   const ecr = 'public.ecr.aws/docker/library/redis';
   // The image of each, with its digest if it was pulled.
-  for (const [reason, { cache, db }, why] of [
+  for (const [reason, { cache, db, web = ['o/web', 'sha256:3'] }, why] of [
     [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', NO_TAG)],
     [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:no-such-tag`] }, `${unpulled('cache', NO_TAG)}; ${unpulled('db', NO_TAG)}`],
     // Neither was pulled, and one name holds the other.
@@ -1339,13 +1339,17 @@ test('an image that Fargate could not pull is told with its service, though it g
     [missing('docker.io/library/redis:6'), { cache: ['redis:6'], db: ['docker.io/redis:7'] }, unpulled('cache', missing('docker.io/library/redis:6'))],
     [missing('docker.io/library/rediss:latest'), { cache: ['rediss'], db: ['redis'] }, unpulled('cache')],
     [missing('ghcr.io/o/a:latest@sha256:0b'), { cache: ['ghcr.io/o/a:latest@sha256:0b'], db: ['o/a'] }, unpulled('cache', missing('ghcr.io/o/a:latest@sha256:0b'))],
+    [missing('docker.io/library/redis:7@sha256:0b'), { cache: ['redis:7@sha256:0b'], db: ['redis:7'] }, unpulled('cache', missing('docker.io/library/redis:7@sha256:0b'))],
     // Only its repository is named, which others have too.
+    [missing('docker.io/library/redis@sha256:0b'), { cache: ['redis:6'], db: ['postgres'] }, unpulled('cache', missing('docker.io/library/redis@sha256:0b'))],
     [RATE, { cache: ['redis:6'], db: ['postgres:18'] }, unpulled('cache', RATE)],
     [RATE, { cache: ['redis:6'], db: ['redis:7', 'sha256:1'] }, unpulled('cache', RATE)],
     [RATE, { cache: ['redis:6'], db: ['r.example/redis:7', 'sha256:1'] }, unpulled('cache', RATE)],
-    [RATE, { cache: ['redis:6'], db: ['redis:7'] }, maybe(RATE, 'cache, db')],
+    [RATE, { cache: ['redis:6'], db: ['redis:7'], web: ['o/web'] }, maybe(RATE, 'cache, db')],
     // The tag is cut off, so it looks like that of the other, which was pulled.
     [`${E}failed to resolve ref ${ecr}:7`, { cache: [`${ecr}:7.2`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', `${E}failed to resolve ref ${ecr}:7`)],
+    // One that was pulled isn't blamed, whatever the reason says.
+    [RATE, { cache: ['o/other'], db: ['redis:7', 'sha256:1'] }, maybe(RATE, 'cache')],
     // None is named, and it may be the runner's.
     [PLATFORM, { cache: ['o/arm'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache')],
     [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db')],
@@ -1355,9 +1359,9 @@ test('an image that Fargate could not pull is told with its service, though it g
     [RATE, { cache: ['redis:6'], db: ['redis:7', undefined, RATE] }, unpulled('db', RATE)],
   ]) {
     const container = (name, [image, imageDigest, said]) => ({ name, image, imageDigest, reason: said, lastStatus: 'STOPPED' });
-    const t = setup({ plan: { report: { services: [redis, { ...redis, id: 'db', ports: [] }] } }, watch: Infinity, task: {
+    const t = setup({ plan: { report: { services: [redis, { ...redis, id: 'db', ports: [] }, { ...redis, id: 'web', ports: [] }] } }, watch: Infinity, task: {
       desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'TaskFailedToStart', stoppedReason: reason,
-      containers: [container('runner', ['1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest']), container('cache', cache), container('db', db)],
+      containers: [container('runner', ['1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest']), container('cache', cache), container('db', db), container('web', web)],
     } });
     await t.deliver();
     assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
