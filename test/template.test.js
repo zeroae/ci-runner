@@ -59,14 +59,31 @@ test('the image push role trusts only zeroae/ci-runner\'s main, through whicheve
   assert.doesNotMatch(trust, /StringLike|\*/, 'no wildcard in the trust');
 });
 
+const publishing = () => resource('ImagePushRole').split('PolicyDocument:')[2].split(/\n {14}- Effect: /).slice(1);
+
 test('the image push role may push only to the stack\'s image repo', () => {
-  const policy = resource('ImagePushRole').split('PolicyDocument:')[2];
-  const statements = policy.split(/\n {14}- Effect: /).slice(1);
+  const statements = publishing().filter((s) => /ecr:/.test(s));
   assert.equal(statements.length, 2);
   assert.match(statements[0], /^Allow\n {16}Action: ecr:GetAuthorizationToken\n {16}Resource: "\*"/);
-  assert.match(statements[1], /Resource: !GetAtt ImageRepository\.Arn\n$/);
+  assert.match(statements[1], /Resource: !GetAtt ImageRepository\.Arn(\n {14}#.*)*\n?$/);
   assert.doesNotMatch(statements[1], /ecr:\*|Delete|SetRepositoryPolicy|PutLifecyclePolicy/);
   assert.match(statements[1], /ecr:PutImage/);
+});
+
+// What publish.sh does as the weekly update, and no more: it never deletes the
+// live pointer, and never writes or removes a refused mark.
+test('the same role may do on the runner bucket what the update does, and nothing else', () => {
+  const list = (v) => v.replace(/^\[|\]$/g, '').split(', ');
+  const rights = publishing().filter((s) => !/ecr:/.test(s)).map((s) => {
+    const [, actions, resources] = s.match(/^Allow\n {16}Action: (.+)\n {16}Resource: (.+)(?:\n {14}#.*)*\n?$/);
+    return [list(actions), list(resources).map((r) => r.replace(/^!Sub "\$\{RunnerBucket\.Arn\}(.*)"$/, '$1'))];
+  });
+  assert.deepEqual(rights, [
+    [['s3:ListBucket'], ['!GetAtt RunnerBucket.Arn']],
+    [['s3:GetObject'], ['/live', '/candidate', '/record/*']],
+    [['s3:PutObject'], ['/versions/*', '/live', '/candidate', '/record/*']],
+    [['s3:DeleteObject'], ['/versions/*', '/candidate']],
+  ]);
 });
 
 test('the image repo keeps the last 4 tagged images', () => {
@@ -208,8 +225,15 @@ test('for a service job the launcher may make and read the job\'s own resources 
   // Nothing of the kind outside those resources.
   for (const s of all.filter((x) => !st.includes(x))) assert.doesNotMatch(s, /cloudformation:|CreateSecret|PutSecretValue|RegisterTask/, s);
   const read = all.filter((s) => /s3:/.test(s));
-  assert.equal(read.length, 1);
-  assert.match(read[0], /^Allow\n {16}Action: s3:GetObject\n {16}Resource: \[!Sub "\$\{RunnerBucket\.Arn\}\/live", !Sub "\$\{RunnerBucket\.Arn\}\/versions\/\*"\]\n?$/);
+  assert.equal(read.length, 2);
+  assert.match(read[0], /^Allow\n {16}Action: s3:GetObject\n {16}Resource: \[!Sub "\$\{RunnerBucket\.Arn\}\/live", !Sub "\$\{RunnerBucket\.Arn\}\/candidate", !Sub "\$\{RunnerBucket\.Arn\}\/versions\/\*"\]\n/);
+  // So that S3 says "not found" for a candidate that isn't there.
+  assert.match(read[1], /^Allow\n {16}Action: s3:ListBucket\n {16}Resource: !GetAtt RunnerBucket\.Arn\n?$/);
+});
+
+test('no repo gets the candidate unless the stack is told which one, by a parameter that is empty by default', () => {
+  assert.match(template, /\n {2}CanaryRepo:\n {4}Type: String\n {4}Default: ""\n/);
+  assert.match(resource('LauncherFunction'), /\n {10}CANARY_REPO: !Ref CanaryRepo\n/);
 });
 
 test('the queue hides a message for longer than the launcher can run', () => {
@@ -369,4 +393,21 @@ test('the outputs name the artifact role, the broker and the bucket', () => {
   assert.match(outputs, /\n {2}ArtifactRoleArn:\n[^]*?Value: !GetAtt ArtifactRole\.Arn\n/);
   assert.match(outputs, /\n {2}ArtifactBrokerFunctionName:\n[^]*?Value: !Ref ArtifactBrokerFunction\n/);
   assert.match(outputs, /\n {2}ArtifactBucketName:\n[^]*?Value: !Ref ArtifactBucket\n/);
+});
+
+// The page that creates the proof's App, in a temporary stack of its own.
+test('the proof\'s App is created by the same resources as the stack\'s own App', () => {
+  const proof = fs.readFileSync(path.join(__dirname, '..', 'patched-runner', 'proof-app.yaml'), 'utf8');
+  const of = (text) => {
+    const blocks = text.split(/^Resources:$/m)[1].split(/^\w/m)[0].split(/\n(?= {2}\w+:\n {4}Type: )/).slice(1);
+    return Object.fromEntries(blocks.map((b) => [b.match(/^ {2}(\w+):/)[1], `${b}\n`
+      .replace(/^ *#.*\n/gm, '').trimEnd()
+      .replace(/^ {6}Description: .*$/m, '').replace(/RetentionInDays: .*$/m, '')
+      // What the App is and may do is the difference (test/setup.test.js).
+      .replace(/^ {10}(WEBHOOK_URL|GITHUB_ORG|APP_NAME|APP_PERMISSIONS): .*\n/gm, '')
+      .replace('@inline ../functions/', '@inline functions/')]));
+  };
+  const [first, second] = [of(template), of(proof)];
+  assert.deepEqual(Object.keys(second), ['AppSecret', 'SetupLogGroup', 'SetupRole', 'SetupFunction', 'SetupUrl', 'SetupUrlPermission', 'SetupUrlInvokePermission']);
+  for (const [name, block] of Object.entries(second)) assert.equal(block, first[name], name);
 });

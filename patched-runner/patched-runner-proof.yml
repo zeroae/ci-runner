@@ -1,0 +1,84 @@
+# The proof job of the patched runner, for the canary repo: copy this file to
+# its .github/workflows/, on main, under this name. prove.js starts it and waits
+# for it. GitHub doesn't run it here.
+name: patched-runner-proof
+# By this name, prove.js finds the run it started if GitHub's answer got lost.
+run-name: patched-runner-proof ${{ inputs.started_by }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version of the patched runner that must run the job
+        required: true
+      started_by:
+        description: The run and attempt of the update that starts it, set by prove.js. Empty by hand
+        required: false
+
+permissions: {}
+
+jobs:
+  proof:
+    # On-Demand, so that a Spot reclaim can't fail a good version.
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-proof-${{ strategy.job-index }}"]
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: public.ecr.aws/docker/library/postgres:17-alpine
+        env:
+          # Without a password Postgres stops, and no step could say why. So it gets
+          # a stand-in, and the second step fails.
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD || 'the secret is not set' }}
+        ports: ['5432:5432']
+        # With -h: the image first runs a server without a port, for its own setup.
+        options: >-
+          --health-cmd "pg_isready -h localhost -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: The job runs on the version under test
+        run: |
+          echo "runs on ${CI_RUNNER_VERSION:-no patched runner}, under test: $VERSION"
+          test "${CI_RUNNER_VERSION:-}" = "$VERSION"
+        env:
+          VERSION: ${{ inputs.version }}
+      - name: The canary repo has the secret POSTGRES_PASSWORD
+        run: |
+          if [[ -z $PASSWORD ]]; then
+            echo "::error::This repo has no secret POSTGRES_PASSWORD, so nothing was proved. The runbook of zeroae/ci-runner says how to set it."
+            exit 1
+          fi
+        env:
+          PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+      # Before the installation, which would give a slow database time. Nothing here
+      # tries again, so a database that isn't ready yet fails the job.
+      - name: The database takes connections at once
+        run: exec 3<>"/dev/tcp/localhost/$PORT"
+        env:
+          PORT: ${{ job.services.postgres.ports['5432'] }}
+      # apt tries a failed download again, waiting longer each time. The image has lists of
+      # others than Ubuntu too: one that is down doesn't matter, if the package is found.
+      - name: Install psql
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends postgresql-client
+      - name: It answers a query with the secret password, and refuses a wrong one
+        run: |
+          # The image asks for no password on localhost, so go by the task's own address.
+          PGHOST=$(hostname -i | cut -d' ' -f1)
+          export PGHOST
+          answer=$(psql -XAtc 'select 6 * 7')
+          echo "the query answered $answer"
+          test "$answer" = 42
+          if refusal=$(PGPASSWORD="not-$PGPASSWORD" psql -XAtc 'select 1' 2>&1); then
+            echo "::error::Postgres took a wrong password, so the right one proves nothing"
+            exit 1
+          fi
+          echo "$refusal"
+          [[ $refusal == *'password authentication failed'* ]]
+        env:
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+          PGUSER: postgres
+          PGPASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          PGCONNECT_TIMEOUT: 10

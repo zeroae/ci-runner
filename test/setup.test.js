@@ -1,6 +1,8 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { createHandler } = require('../functions/setup.js');
 
 const SETUP_HOST = 'abc123.lambda-url.us-east-1.on.aws';
@@ -15,12 +17,14 @@ function fakeSecret(initial) {
   return s;
 }
 
-function setup({ secret = fakeSecret({ state_key: 'k'.repeat(64) }), fetch, now = () => T0 } = {}) {
+const ENV = { WEBHOOK_URL, GITHUB_ORG: 'zeroae', APP_NAME: 'zeroae-ci-runner' };
+
+function setup({ secret = fakeSecret({ state_key: 'k'.repeat(64) }), fetch, now = () => T0, env = ENV } = {}) {
   const handler = createHandler({
     secret,
     fetch: fetch || (async () => { throw new Error('fetch not expected'); }),
     now,
-    env: { WEBHOOK_URL, GITHUB_ORG: 'zeroae', APP_NAME: 'zeroae-ci-runner' },
+    env,
   });
   return { handler, secret };
 }
@@ -76,6 +80,23 @@ test('GET serves a page that auto-POSTs the App manifest to the org', async () =
       checks: 'write',
     },
     default_events: ['workflow_job'],
+  });
+});
+
+// patched-runner/proof-app.yaml creates the proof's App with the same function.
+test('an App that is given its rights asks for those alone: no webhook, no events, not public', async () => {
+  const template = fs.readFileSync(path.join(__dirname, '..', 'patched-runner', 'proof-app.yaml'), 'utf8');
+  const [, block] = template.match(/ {8}Variables:\n((?: {10}.*\n)+)/);
+  const env = Object.fromEntries([...block.matchAll(/^ {10}(\w+): '?(.*?)'?$/gm)].map(([, k, v]) => [k, v]));
+  const { handler } = setup({ env });
+  const { action, manifest } = parsePage((await handler(get())).body);
+  assert.match(action, /^https:\/\/github\.com\/organizations\/zeroae\/settings\/apps\/new\?state=/);
+  assert.deepEqual(manifest, {
+    name: 'zeroae-ci-runner-proof',
+    url: 'https://github.com/zeroae/ci-runner',
+    public: false,
+    redirect_url: `https://${SETUP_HOST}/`,
+    default_permissions: { actions: 'write', organization_self_hosted_runners: 'read' },
   });
 });
 

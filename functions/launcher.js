@@ -216,7 +216,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
     const job = { repo: m.repo, job_id: m.job_id };
     const { vcpus, arch } = shapeOf(m);
     const { failure, unassigned, ...outcome } = await launchServiceJob({
-      name, runnerId, jitConfig, arch, request: taskRequest(m, name, runnerId), readJob, remaining,
+      repo: m.repo, name, runnerId, jitConfig, arch, request: taskRequest(m, name, runnerId), readJob, remaining,
       // A job larger than a budget would wait there until it is given up (#83).
       capacity: m.label, other: Object.keys(PROVIDER).find((l) => l !== m.label && vcpus <= Number(budgets[CAPACITY[l]])),
       // Without `handoff`, by which the runbook counts one line for each job.

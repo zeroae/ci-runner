@@ -64,7 +64,8 @@ const MSG = {
 // and a report that the job failed never reaches GitHub if `lost`. The job
 // reaches a runner still waiting for it with the launcher's read number
 // `arrives.on` of it from GitHub, if it does, which shows it from read number
-// `arrives.shown`; reads fail while `unreadable` has their number.
+// `arrives.shown`; reads fail while `unreadable` has their number. `canary` is
+// the stack's canary repo, and `meanwhile` runs while the job stack is made.
 // With `timed`, a wait takes no time and moves the launcher's clock on. From when it
 // has `hangs.from` milliseconds left, GitHub answers nothing (unless `hangs.github` is
 // false), and neither do ECS if `hangs.ecs` and the other services of AWS if `hangs.aws`,
@@ -78,7 +79,8 @@ const MSG = {
 // GitHub also answers 502 to every read of the job while `outage`, given the seconds that
 // went by since the first request for its task, says so; with 'missing', it answers 404.
 // `line` is the waiting line's table, which two setups can share.
-function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0 } = {}) {
+function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0, canary = '', meanwhile = () => {} } = {}) {
+  const env = { ...ENV, CANARY_REPO: canary };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -114,7 +116,7 @@ function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0,
       if (!plan.unassigned && (!plan.dies || jobNow)) Object.assign(job, { status: 'in_progress', runner_id: 77 }, jobNow);
       return res(201, { runner: { id: 77 }, encoded_jit_config: jitConfig({ ...plan, seen }) });
     }
-    if (key === 'GET /repos/zeroae/app/actions/jobs/555') {
+    if (/^GET \/repos\/zeroae\/[\w-]+\/actions\/jobs\/555$/.test(key)) {
       hang(init.timeout ?? 30e3, hangs.github !== false);
       if (fs.existsSync(seen)) {
         reads++;
@@ -203,11 +205,16 @@ function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0,
   const states = [...stack];
   const launchServiceJob = createServices({
     s3: {
-      get: async (key, ms = Infinity) => { call('s3.get', key); hang(ms, hangs.aws); if (!(key in objects)) throw new Error('NoSuchKey'); return Buffer.from(objects[key]); },
+      get: async (key, ms = Infinity) => { call('s3.get', key); hang(ms, hangs.aws);
+        // As the SDK names S3's answers.
+        if (!(key in objects)) throw Object.assign(new Error('The specified key does not exist.'), { name: 'NoSuchKey' });
+        if (objects[key] instanceof Error) throw objects[key];
+        return Buffer.from(objects[key]);
+      },
       link: async (key, seconds) => `https://signed.example/${key}?for=${seconds}`,
     },
     cloudformation: {
-      createStack: async (i, ms = Infinity) => { call('createStack', i); hang(ms, hangs.aws); if (stack[0] instanceof Error) throw stack[0]; return {}; },
+      createStack: async (i, ms = Infinity) => { call('createStack', i); hang(ms, hangs.aws); meanwhile(objects); if (stack[0] instanceof Error) throw stack[0]; return {}; },
       describeStacks: async (i, ms = Infinity) => {
         hang(ms, hangs.aws);
         if (plan.cancelled === true || plan.crashes === true) await gone();
@@ -223,7 +230,7 @@ function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0,
       ] }),
     },
     jobSecret: { put: async (i, ms = Infinity) => { call('putSecret', i); hang(ms, hangs.aws); } },
-    ecs, env: ENV, tmp,
+    ecs, env, tmp,
     // A wait takes a moment. If the test needs time to pass, it takes none and the
     // clock moves on, but not while the patched runner has something to do.
     now: () => (timed ? clock : Date.now()),
@@ -240,7 +247,7 @@ function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0,
   const handler = launcher.createHandler({
     dynamodb: table,
     secret: { get: async () => ({ app_id: 42, private_key: PEM }) },
-    fetch, ecs, launchServiceJob, env: ENV, now: () => T0, log: (l) => logs.push(JSON.parse(l)),
+    fetch, ecs, launchServiceJob, env, now: () => T0, log: (l) => logs.push(JSON.parse(l)),
     ec2: {
       describeInstances: async () => ({ Reservations: [] }),
       createLaunchTemplateVersion: async () => ({ LaunchTemplateVersion: { VersionNumber: 9 } }),
@@ -260,6 +267,17 @@ function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0,
   return {
     deliver, calls, of, logs, sent, objects, saw, template, job, tmp, left, started, times, file: handoffFile,
     waited: () => (clock - T0) / 1e3,
+    // Delivers one more job to this copy of the launcher; answers the version it ran on.
+    next: async (m) => {
+      Object.assign(job, { status: 'queued', steps: [], conclusion: undefined, runner_id: undefined });
+      fs.rmSync(seen, { force: true });
+      logs.length = started.length = times.length = 0;
+      tokens.clear();
+      const failures = await deliver(m);
+      return failures ? logs.at(-1).error : logs.find((l) => l.handoff).version;
+    },
+    fetched: () => of('s3.get').filter((k) => k.startsWith('versions/')).map((k) => k.split('/')[1]),
+    unpacked: () => fs.readdirSync(path.join(tmp, 'ci-runner-services')).sort(),
     runners: () => fs.readdirSync(path.join(tmp, 'ci-runner-services')).filter((d) => d.startsWith('job-')),
     definition: () => template().Resources.TaskDefinition.Properties,
     failed: () => (saw().find((l) => l.startsWith('failed ')) || '').slice(7).replaceAll('\r', '\n'),
@@ -333,7 +351,7 @@ test('no container of the task has an AWS role, and only the runner gets the sec
   assert.ok(!('LinuxParameters' in container(d, 'runner')));
   assert.match(container(d, 'runner').EntryPoint.at(-1), /\nexec handoff\/start\.py$/);
   // Its hook is the patched runner's, set by start.py, not an ordinary task's.
-  assert.deepEqual(container(d, 'runner').Environment.map((e) => e.Name), ['SERVICE_LAYOUT']);
+  assert.deepEqual(container(d, 'runner').Environment.map((e) => e.Name), ['SERVICE_LAYOUT', 'CI_RUNNER_VERSION']);
   assert.doesNotMatch(JSON.stringify(d), /CONTAINER_HOOKS|CI_RUNNER_HOOK/);
   for (const id of ['cache', 'web']) {
     assert.deepEqual(Object.keys(container(d, id)).sort(), ['Environment', 'Essential', 'Image', 'LogConfiguration', 'Name', 'Secrets'], id);
@@ -468,17 +486,98 @@ test('the job stack is named after the main stack, its tags name both, and nothi
   assert.equal(Buffer.from(secret['.credentials_rsaparams'], 'base64').toString(), 'content of .credentials_rsaparams');
 });
 
-test('the launcher and the task use the same version, though the live one changes in between', async () => {
-  const t = setup({ plan: { report: { services: [redis] } } });
-  await t.deliver();
-  t.objects.live = '2.340.0-ba9876543210\n';
-  Object.assign(t.job, { status: 'queued', steps: [] });
-  await t.deliver();
-  assert.deepEqual(t.of('s3.get'), ['live', `versions/${VERSION}/launcher.tar.gz`], 'read and fetched once per copy');
-  for (const put of t.of('putSecret')) {
-    const { archive: link } = runnerEntry(put);
-    assert.ok(link.startsWith(`https://signed.example/versions/${VERSION}/task.tar.gz?for=900`), link);
+// Which version of the patched runner a job gets.
+const [V1, V2, V3] = [VERSION, '2.340.0-ba9876543210', '2.341.0-00112233aabb'];
+const published = (t) => { for (const v of [V1, V2, V3]) t.objects[`versions/${v}/launcher.tar.gz`] = archive; return t; };
+const CANARY = { repo: 'zeroae/canary' };
+
+test('a job uses one version from the launcher to its task, though the pointer changes while it starts', async () => {
+  const t = published(setup({ plan: { report: { services: [redis] } }, meanwhile: (objects) => { objects.live = `${V2}\n`; } }));
+  assert.equal(await t.next(), V1);
+  assert.deepEqual(t.fetched(), [V1]);
+  const { archive: link } = runnerEntry(t.of('putSecret')[0]);
+  assert.equal(link, `https://signed.example/versions/${V1}/task.tar.gz?for=900`);
+  assert.equal(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'CI_RUNNER_VERSION').Value, V1);
+});
+
+for (const [pointer, m] of [['live', {}], ['candidate', CANARY]]) {
+  for (const [how, shortage] of [
+    ['refuses the request', (change) => ({ run: (n) => { change(n); return n < 3 ? refused() : MADE; } })],
+    ['stops the task before it starts', (change) => ({ task: (_, n) => { change(n); return n < 3 ? unplaced() : running; } })],
+  ]) {
+    test(`a job keeps its version through all its attempts, though \`${pointer}\` changes while it waits for capacity: ECS ${how}`, async () => {
+      // Before the second attempt, and again before the third.
+      const t = published(setup({ canary: 'canary', plan: { report: { services: [redis] } }, timed: true, ...shortage((n) => { t.objects[pointer] = n < 2 ? V2 : V3; }) }));
+      t.objects[pointer] = V1;
+      // Read by mistake, the other pointer would show too.
+      if (pointer === 'candidate') t.objects.live = V2;
+      assert.equal(await t.next(m), V1);
+      assert.equal(t.of('runTask').length, 3);
+      assert.deepEqual(t.of('s3.get'), [pointer, `versions/${V1}/launcher.tar.gz`]);
+      // One stack and one secret, so every attempt's task has their version.
+      assert.equal(new Set(t.of('runTask').map((i) => i.taskDefinition)).size, 1);
+      assert.deepEqual([t.of('createStack').length, t.of('putSecret').length], [1, 1]);
+      assert.equal(container(t.definition(), 'runner').Environment.find((e) => e.Name === 'CI_RUNNER_VERSION').Value, V1);
+      assert.equal(runnerEntry(t.of('putSecret')[0]).archive, `https://signed.example/versions/${V1}/task.tar.gz?for=900`);
+      assert.equal(await t.next(m), V3, 'the next job gets what the pointer says by then');
+    });
   }
+}
+
+test('the next job of the same launcher copy gets the version that is live by then, and a version is fetched once', async () => {
+  const t = published(setup());
+  assert.equal(await t.next(), V1);
+  assert.equal(await t.next(), V1);
+  assert.deepEqual(t.fetched(), [V1]);
+  t.objects.live = `${V2}\n`;
+  assert.equal(await t.next(), V2);
+  assert.deepEqual(t.fetched(), [V1, V2]);
+});
+
+test('only the canary repo\'s jobs get the candidate, and the live version when there is none', async () => {
+  const t = published(setup({ canary: 'canary' }));
+  assert.equal(await t.next(CANARY), V1);
+  t.objects.candidate = `${V2}\n`;
+  assert.equal(await t.next(CANARY), V2);
+  assert.equal(await t.next(), V1);
+  assert.equal(await t.next({ repo: 'zeroae/canary-two' }), V1);
+  delete t.objects.candidate;
+  assert.equal(await t.next(CANARY), V1);
+  assert.deepEqual(t.fetched(), [V1, V2], 'each fetched once');
+});
+
+test('without a canary repo no job looks at the candidate', async () => {
+  const t = published(setup());
+  t.objects.candidate = `${V2}\n`;
+  assert.equal(await t.next(CANARY), V1);
+  assert.ok(!t.of('s3.get').includes('candidate'));
+});
+
+test('a candidate that can\'t be read fails the canary repo\'s launch, which is retried, and no other repo\'s', async () => {
+  const t = published(setup({ canary: 'canary' }));
+  t.objects.candidate = Object.assign(new Error('Access Denied'), { name: 'AccessDenied' });
+  assert.equal(await t.next(CANARY), 'the candidate can\'t be read: Access Denied');
+  assert.equal(t.of('runTask').length, 0);
+  assert.equal(await t.next(), V1);
+});
+
+test('a launcher copy keeps only the versions that the pointers name', async () => {
+  const t = published(setup({ canary: 'canary' }));
+  // What a copy that was cut off left in the same place.
+  fs.mkdirSync(path.join(t.tmp, 'ci-runner-services', 'job-left'), { recursive: true });
+  t.objects.candidate = V2;
+  await t.next();
+  await t.next(CANARY);
+  assert.deepEqual(t.unpacked(), [V1, V2]);
+  t.objects.candidate = V3;
+  await t.next(CANARY);
+  assert.deepEqual(t.unpacked(), [V1, V3]);
+  // V3 passes: it goes live, and there is no candidate any more.
+  t.objects.live = V3;
+  delete t.objects.candidate;
+  assert.equal(await t.next(CANARY), V3);
+  assert.deepEqual(t.unpacked(), [V3]);
+  assert.deepEqual(t.fetched(), [V1, V2, V3]);
 });
 
 test('an ordinary job never fetches the patched runner, on EC2 even with the service label', async () => {
@@ -1623,6 +1722,42 @@ for (const [what, task, why] of [
   });
 }
 
+// The proof's service, on a candidate, with a volume so that the task has all its kinds of containers.
+const PROOF = { ...redis, id: 'postgres', ports: ['5432:5432'], env: { POSTGRES_PASSWORD: 'of-the-proof' }, options: '--health-cmd "pg_isready -h localhost -U postgres" --health-interval 5s', volumes: ['data:/data'] };
+const proving = (given) => {
+  const t = published(setup({ canary: 'canary', plan: { report: { services: [PROOF] } }, ...given }));
+  t.objects.candidate = `${V2}\n`;
+  return t;
+};
+
+test('a candidate runs a service with a password, a health check and a volume, and only the runner is told the version', async () => {
+  const t = proving();
+  assert.equal(await t.next(CANARY), V2);
+  assert.equal(t.logs[0].handoff, 'taken over');
+  const d = t.definition();
+  assert.deepEqual(d.ContainerDefinitions.map((c) => [c.Name, (c.Environment || []).filter((e) => e.Name === 'CI_RUNNER_VERSION').map((e) => e.Value)]), [['runner', [V2]], ['0-volumes', []], ['postgres', []]]);
+  assert.deepEqual(environment(t, 'postgres'), { CI: 'true', GITHUB_ACTIONS: 'true', POSTGRES_PASSWORD: 'of-the-proof' });
+  assert.equal(container(d, 'postgres').HealthCheck.Command[1], 'pg_isready -h localhost -U postgres');
+  assert.deepEqual(container(d, 'runner').DependsOn, [{ ContainerName: 'postgres', Condition: 'HEALTHY' }]);
+  assert.ok(!JSON.stringify([t.of('createStack'), t.of('runTask'), t.logs]).includes('of-the-proof'));
+});
+
+for (const [what, last, watch, handoff, stops] of [['becomes healthy', 'HEALTHY', 3, 'taken over', 0], ['becomes unhealthy', 'UNHEALTHY', Infinity, 'failed', 1]]) {
+  test(`a job keeps its version while its service ${what}, though both pointers change meanwhile`, async () => {
+    let looks = 0;
+    const t = proving({ watch, task: () => {
+      Object.assign(t.objects, { candidate: `${V3}\n`, live: `${V3}\n` });
+      return waitingFor({ postgres: ++looks < 3 ? 'UNKNOWN' : last });
+    } });
+    assert.equal(await t.next(CANARY), V2);
+    assert.deepEqual([t.logs[0].handoff, t.of('stopTask').length], [handoff, stops]);
+    assert.deepEqual(t.fetched(), [V2]);
+    assert.equal(runnerEntry(t.of('putSecret')[0]).archive, `https://signed.example/versions/${V2}/task.tar.gz?for=900`);
+    // The next one, on the same copy, gets what the pointer says by then.
+    assert.equal(await t.next(CANARY), V3);
+  });
+}
+
 test('a service that stops without a health check is not blamed for a task that failed to start', async () => {
   const plan = { report: { services: [...checked('db').report.services, { ...redis, id: 'plain' }] } };
   const t = setup({ plan, watch: Infinity, task: failedToStart({ db: { exitCode: 0, healthStatus: 'UNKNOWN' }, plain: { exitCode: 1, healthStatus: 'UNKNOWN' } }) });
@@ -1797,6 +1932,18 @@ test('a job is failed, and its task stopped, before the launcher\'s own time run
     // Each task that ECS may still run is told to stop, or named in the log.
     if (wait !== 'the job stack' && t.started.length) assert.ok(t.of('stopTask').length === 1 || lines[0].unstopped, JSON.stringify(lines));
   })))));
+});
+
+test('each call to AWS before the task has a time limit: with all of them as slow as that, the job still gets its task', async () => {
+  // From the first read of the pointers on. A call without a limit would take for ever.
+  for (const m of [undefined, CANARY]) {
+    const t = published(setup({ canary: 'canary', plan: withCache, timed: true, spent: 210e3, hangs: { from: Infinity, aws: true, github: false, slow: true } }));
+    t.objects.candidate = `${V2}\n`;
+    assert.equal(await t.deliver(m), 0);
+    assert.ok(t.left() >= 5e3, `${t.left()} ms left`);
+    assert.deepEqual(t.logs.filter((l) => l.handoff).map((l) => [l.handoff, l.version]), [['taken over', m ? V2 : V1]]);
+    assert.equal(t.of('putSecret').length, 1);
+  }
 });
 
 test('a job whose services are healthy, but that has no time left to be seen starting, is left to its task', async () => {
