@@ -66,6 +66,13 @@ const REPORTED_MARGIN_MS = 25e3;
 // later link would last no longer.
 const LINK_SECONDS = 15 * 60;
 
+// What differs between a job's architectures, by its label: ECS's name for it, and the
+// part of a version that its task runs.
+const ARCHES = {
+  x64: { cpu: 'X86_64', archive: 'task.tar.gz' },
+  arm64: { cpu: 'ARM64', archive: 'task-arm64.tar.gz' },
+};
+
 // The tags a job stack takes from its task's: they name the main stack, and the
 // job and runner that the task carries too.
 const STACK_TAGS = ['ci-runner:stack', 'ci-runner:runner', 'ci-runner:repo', 'ci-runner:job-id', 'ci-runner:run-id'];
@@ -248,14 +255,13 @@ function exposure(services, token) {
 // {{resolve:...}} in it with the launcher's rights: so ids, images, ports and the
 // names of variables and volumes must be made of the characters such names have, and
 // options:, command:, entrypoint: and the paths of volumes must not have one.
-function refusal({ container, services, error }, arch, token) {
+function refusal({ container, services, error }, token) {
   // GitHub's own words, with the job's secrets masked.
   if (error) return `GitHub could not evaluate this job's services: ${error}`;
   // First, since the messages below show names.
   const exposed = exposure(services, token);
   if (exposed) return exposed;
   const why = () => {
-    if (arch !== 'x64') return `ci-services is not supported on ${arch} yet`;
     if (container) return 'container: needs Docker';
     const taken = new Map();
     for (const { id, image, ports, env = {}, options, command = '', entrypoint = '', volumes = [], settings, ...others } of services) {
@@ -288,6 +294,10 @@ function refusal({ container, services, error }, arch, token) {
   const reason = why();
   return reason && `${CANT}: ${reason}. ${ELSEWHERE}`;
 }
+
+// Why a job can't run on a version that has nothing for its architecture. Only whoever
+// holds the stack can change the version.
+const noArchive = (arch, version) => `This service job can't run on ${arch} now: the CI runners use version ${version} of the patched runner, which was made without ${arch}. Nothing is wrong with the workflow, so don't change it. Re-run the job once whoever runs the CI runners has moved them to a version with ${arch}.`;
 
 // Why RunTask started no task, in ECS's words.
 const refusalsIn = ({ failures }) => [...new Set((failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`))].join('; ') || 'no failure given';
@@ -566,7 +576,7 @@ const tooLarge = (what) => new Error(`This job's services are too large for one 
 // The job stack: the job's task definition, and the secret, which is empty
 // here. Whoever can read a stack can read its template, so nothing secret goes
 // in it: of an env: value, only the variable's name and the entry that holds it.
-function jobTemplate(name, version, services, { cpu, memory }, env) {
+function jobTemplate(name, version, services, { arch, request: { overrides: { cpu, memory } } }, env) {
   const Tags = [{ Key: 'ci-runner:stack', Value: env.STACK_NAME }];
   const LogConfiguration = { LogDriver: 'awslogs', Options: {
     'awslogs-group': env.RUNNER_LOG_GROUP, 'awslogs-region': { Ref: 'AWS::Region' }, 'awslogs-stream-prefix': LOG_PREFIX,
@@ -589,7 +599,7 @@ function jobTemplate(name, version, services, { cpu, memory }, env) {
         // at the same moment, as the jobs of a matrix would be.
         Family: name, Tags,
         RequiresCompatibilities: ['FARGATE'], NetworkMode: 'awsvpc', Cpu: cpu, Memory: memory,
-        EphemeralStorage: { SizeInGiB: 50 }, RuntimePlatform: { OperatingSystemFamily: 'LINUX', CpuArchitecture: 'X86_64' },
+        EphemeralStorage: { SizeInGiB: 50 }, RuntimePlatform: { OperatingSystemFamily: 'LINUX', CpuArchitecture: ARCHES[arch].cpu },
         // ECS's own role. No task role: a job finds no AWS credentials.
         ExecutionRoleArn: env.EXECUTION_ROLE_ARN,
         ...(volumes.length && { Volumes: volumes.map((v) => ({ Name: v })) }),
@@ -663,7 +673,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // rolled back, without a restart. Only what they name stays unpacked, two
   // versions at most: the copy's temporary space holds no more than a few. A copy
   // handles one job at a time, so nothing removed here is in use.
-  async function patchedRunner(repo) {
+  // `archive` is the task's part of it, or nothing if the version was made before there
+  // was one for arm64.
+  async function patchedRunner(repo, arch) {
     const version = await versionFor(repo);
     const dir = path.join(work, version);
     fs.mkdirSync(work, { recursive: true });
@@ -677,7 +689,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       unpack(await s3.get(`versions/${version}/launcher.tar.gz`, CALL_MS), dir);
       unpacked.add(version);
     }
-    return { version, dir };
+    // Every version has the one for x64. If S3 can't say, the launch fails and is retried:
+    // GitHub's job isn't accepted yet.
+    const archive = `versions/${version}/${ARCHES[arch].archive}`;
+    return { version, dir, archive: arch === 'x64' || await s3.has(archive, CALL_MS) ? archive : undefined };
   }
 
   async function until(check, ms) {
@@ -688,15 +703,16 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // Runs the patched runner for one job, in a root of its own: it writes the
   // runner's configuration there. They talk through files (docs/stack.md,
   // "The patched runner").
-  function start(dir, jitConfig) {
+  function start(dir, jitConfig, arch) {
     const root = fs.mkdtempSync(path.join(work, 'job-'));
     const files = path.join(root, 'handoff');
     fs.mkdirSync(files);
     fs.cpSync(path.join(dir, 'bin'), path.join(root, 'bin'), { recursive: true });
-    // Its environment is only this: none of the launcher's AWS credentials.
+    // Its environment is only this: none of the launcher's AWS credentials. It evaluates
+    // the services' env:, whose runner.arch is that of the task, not of the launcher.
     const child = spawn(path.join(root, 'bin/Runner.Listener'), ['run', '--jitconfig', jitConfig], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
+      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
     });
     let output = '';
     let exited = false;
@@ -755,8 +771,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
   // Creates the job stack and answers its outputs. A stack that fails is left
   // as it is: only the sweeper deletes job stacks.
-  async function createJobStack(name, version, services, { overrides, tags }, { remaining, callMs }) {
-    const body = JSON.stringify(jobTemplate(name, version, services, overrides, env));
+  async function createJobStack(name, version, services, launch) {
+    const { request: { tags }, remaining, callMs } = launch;
+    const body = JSON.stringify(jobTemplate(name, version, services, launch, env));
     if (Buffer.byteLength(body) > TEMPLATE_LIMIT) {
       throw tooLarge(`${Buffer.byteLength(body)} bytes of at most 51,200 in its CloudFormation template`);
     }
@@ -1035,9 +1052,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       ...outcome, ...(['taken over', 'not seen'].includes(outcome.handoff) ? { task: attempt.task } : await cleanUp(attempt, stackName, timed)), version,
     });
     try {
-      const runner = await patchedRunner(repo);
+      const runner = await patchedRunner(repo, arch);
       version = runner.version;
-      held = start(runner.dir, jitConfig);
+      held = start(runner.dir, jitConfig, arch);
       const ours = (j) => Boolean(j && j.status === 'in_progress' && j.runner_id === runnerId);
       // The job, after a moment if GitHub doesn't show it with this runner yet.
       const settled = (j) => (ours(j) || completed(j) ? j : readUntil(readJob, ours, remaining));
@@ -1048,13 +1065,13 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (wait.why) throw new Error(wait.why);
 
       const report = held.services();
-      const refused = refusal(report, arch, held.token());
+      const refused = refusal(report, held.token());
       if (refused) throw new Error(refused);
       const { services } = report;
-      const archive = `versions/${version}/task.tar.gz`;
+      if (!runner.archive) throw new Error(noArchive(arch, version));
       // Before the stack is made: it may be too large.
-      const secret = secretOf(held.bootstrap(await s3.link(archive, LINK_SECONDS)), services);
-      const stack = await createJobStack(stackName, version, services, request, timed);
+      const secret = secretOf(held.bootstrap(await s3.link(runner.archive, LINK_SECONDS)), services);
+      const stack = await createJobStack(stackName, version, services, timed);
       await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
 
       // Before each request: a job cancelled or lost meanwhile gets no task, so this throws.

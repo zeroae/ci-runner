@@ -538,6 +538,12 @@ function liveServices(ecs, within) {
         const late = setTimeout(() => reject(new Error(`reading ${key} took more than ${ms / 1000} s`)), ms);
         s3c.send(object(key), within(ms)).then((r) => r.Body.transformToByteArray()).then((b) => resolve(Buffer.from(b)), reject).finally(() => clearTimeout(late));
       }),
+      // The role's s3:GetObject covers it, and with its s3:ListBucket S3 answers 404 for
+      // what isn't there, not 403. S3 gives no words here, only a status.
+      has: (key, ms) => s3c.send(new S3.HeadObjectCommand({ Bucket: process.env.RUNNER_BUCKET, Key: key }), within(ms)).then(() => true, (e) => {
+        if (e.$metadata?.httpStatusCode === 404) return false;
+        throw new Error(`${key} can't be looked for: ${e.name} ${e.$metadata?.httpStatusCode ?? e.message}`);
+      }),
       link: (key, expiresIn) => getSignedUrl(s3c, object(key), { expiresIn }),
     },
     cloudformation: {
