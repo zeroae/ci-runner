@@ -1,0 +1,99 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ci-runner: the setup page that creates the GitHub App of the patched runner's
+  proof. Temporary: patched-runner/proof-app.js makes this stack, and deletes it
+  with its secret once the App's key is in the GitHub environment.
+
+# The resources are those that create the stack's own App (template.yaml), and
+# test/template.test.js keeps them the same but for what the App may do.
+Resources:
+  AppSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}/github-app"
+      Description: The proof's GitHub App (written once by the setup function, and deleted when the key has moved).
+      GenerateSecretString:
+        SecretStringTemplate: "{}"
+        GenerateStringKey: state_key
+        PasswordLength: 64
+        ExcludePunctuation: true
+
+  SetupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-setup"
+      RetentionInDays: 30
+
+  SetupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "PowerUserPB-${AWS::StackName}-setup"
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "PowerUserPB-${AWS::StackName}-setup"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${SetupLogGroup.Arn}"
+              # The only function allowed to write the secret.
+              - Effect: Allow
+                Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue]
+                Resource: !Ref AppSecret
+
+  SetupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-setup"
+      Description: One-time GitHub App registration through the manifest flow.
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt SetupRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref SetupLogGroup
+      Environment:
+        Variables:
+          SECRET_ARN: !Ref AppSecret
+          GITHUB_ORG: zeroae
+          APP_NAME: zeroae-ci-runner-proof
+          # Start, read and cancel the proof job; read GitHub's cut-off date for a
+          # runner version. GitHub adds the right to read a repo's metadata.
+          APP_PERMISSIONS: '{"actions":"write","organization_self_hosted_runners":"read"}'
+      Code:
+        ZipFile: |
+          //@inline ../functions/setup.js
+
+  SetupUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !Ref SetupFunction
+      AuthType: NONE
+
+  SetupUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SetupFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  SetupUrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SetupFunction
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  SetupUrl:
+    Value: !GetAtt SetupUrl.FunctionUrl

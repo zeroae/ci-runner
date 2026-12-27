@@ -107,6 +107,10 @@ $AWS cloudformation deploy --stack-name ci-runner \
   --parameter-overrides CanaryRepo="$CI_RUNNER_CANARY_REPO"
 ```
 
+It sticks as the others do, with one exception: deploying a template that doesn't have
+the parameter, such as a branch made from an older `main`, forgets it. Pass it again
+with the next deploy of `main`.
+
 Before raising a budget, check its quota still covers it (see "Measured
 numbers").
 
@@ -351,8 +355,13 @@ notifier's log for a line `reported <instance or task id>: <repo> job <id>`
 CI runner ran no job when the warning came. An instance from `make hand-launch`,
 or a task run by hand, carries no job tags, so the notifier ignores it and logs
 `ignored: <instance> is no job instance of this stack` (`... no job task
-...` for a task). A task's stop code is in `describe-tasks` (below):
-`SpotInterruption` is a reclaim. A job that sits
+...` for a task). A line `ignored <id>: AWS had no Spot capacity for it, so its runner
+never started` means the task never had a machine, so nothing was reclaimed: the launcher
+tries a service job again ("Read the logs", below). A task's stop code is in
+`describe-tasks` (below): `SpotInterruption` is a reclaim if the task ever had a machine
+(it has a `pullStartedAt`, or a container with an exit code or a
+`Cannot...ContainerError`), and otherwise means that
+there was no Spot capacity for it. A job that sits
 *Waiting for a runner* is not lost: see [traps.md](traps.md), then the launcher's
 log.
 
@@ -385,17 +394,18 @@ of:
 | `"served": "i-..."` | a machine launched for the job is still up and its runner idle; the job is checked again in 5 minutes |
 | `"waiting": "relaunch <n> from <time>"` | the job's runners never took it; it is relaunched no sooner than that |
 | `"deferred": "20+8 of 24 spot vCPUs"` | the job's 8 vCPUs would take the capacity's 20 over its budget of 24; the job is back on the queue in 60 s. With `"kept_vcpus": 10`, 10 more are kept from it, for jobs before it in line and for launches whose machine isn't listed yet, so it can wait although its own would fit |
-| `"no_line": "query: ..."` | that call to the waiting table failed, for that reason. A failed `putItem` leaves the job's place as it was, or the job without one: later jobs may overtake it, and its launch may not count. After a failed `query` it doesn't see the jobs before it or the launches under way. So while this lasts, small jobs can overtake a large one, and a burst can go over the budget. After a failed `deleteItem` the job's vCPUs stay kept until its place lapses: 4 minutes, or 8 if its launch had begun |
+| `"no_line": "query: ..."` | that call to the waiting table failed, for that reason. A failed `putItem` leaves the job's place as it was, or the job without one: later jobs may overtake it, and its launch may not count. After a failed `query` it doesn't see the jobs before it or the launches under way. So while this lasts, small jobs can overtake a large one, and a burst can go over the budget. After a failed `deleteItem` the job's vCPUs stay kept until its place lapses: 4 minutes, or 15½ if its launch had begun |
 | `"dropped": "completed"` (or another status) | the job no longer waits (cancelled, or taken by another runner); nothing launched |
 | `"retrying": "job not readable yet"`, `"since"` | GitHub answered 404 for a job the launcher never read: it does for a second or two after it sends `queued`. The job is read again in 10 s, for up to 5 minutes from `since` |
 | `"dropped": "job not found"`, `"never_readable_s": 300` | the job still read 404 that long after its first 404; nothing launched. Read the job yourself (`gh api repos/<repo>/actions/jobs/<id>`); if it is queued, cancel and re-run it |
 | `"dropped": "job not found"` with no `never_readable_s` | GitHub answered 404 for a job read before (it had a launch, or was deferred or served before): the job is gone, such as a deleted run |
 | `"dropped": "queued too long"`, `"queued_h"` | GitHub still had the job queued 25 hours after its first message, past GitHub's own 24-hour limit; the launcher gave up. Cancel and re-run it |
 | `"dropped": "malformed message"` | a message it can't read, consumed |
+| `"no_capacity": "ci-fargate-spot"`, `"reason"`, `"attempt"`, `"waited_s"` | AWS had no capacity there for a service job, for the reason ECS gave. The launcher asks again now, for the `attempt`th time, `waited_s` after the first; it goes on for up to 5 minutes. The job's `handoff` line still follows |
 | `"handoff": "taken over"`, `"task"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows |
 | `"handoff": "cancelled"` | a service job was cancelled before its task took it over; with a `task` if one was started |
-| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub. With `"unreported": true`, the message may be missing there. The queue's message is consumed: re-run the job |
-| `"unstopped": "..."` beside a `handoff` | the launcher could not stop the job's task, for that reason. Stop it yourself (`$AWS ecs stop-task --cluster ci-runner --task <arn>`), or the sweeper does 2 hours after its start |
+| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub. It has a line for each service that failed, with a link to its log (CloudWatch console, signed in to the stack's account). With `"unreported": true`, the message may be missing there. The queue's message is consumed: re-run the job |
+| `"unstopped": "..."` beside a `handoff` | the launcher could not stop the job's task, for that reason. Without a `task`, ECS never said whether it started one: look with `$AWS ecs list-tasks --cluster ci-runner --started-by <the job stack's name>`. Stop it yourself (`$AWS ecs stop-task --cluster ci-runner --task <arn>`), or the sweeper does 2 hours after its start |
 | `"handoff": "not seen"`, `"why"` | the launcher ran out of time before the job's first step. Its task may still have run it: look at the job on GitHub |
 | `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group, or gave its runner another job (a swap). It is tried again at the next check, 5 minutes on, from the end of the waiting line |
 | `"error": "..."` | the attempt failed; the message comes back in 120 s, and after 5 failures it goes to the dead-letter queue. `no instance launched: <code>: <message>` carries EC2 Fleet's errors |
@@ -415,6 +425,17 @@ insights() {
 insights 'filter ispresent(handoff) | stats count(*) as jobs by handoff'
 insights 'filter handoff in ["failed", "not seen"] | fields @timestamp, repo, job_id, why, unreported, task | sort @timestamp desc'
 ```
+
+To count the shortages of capacity: how many jobs met one, how often each asked again,
+and the longest wait; and how many of them failed for it:
+
+```bash
+insights 'filter ispresent(no_capacity) | stats count_distinct(job_id) as jobs, count(*) as retries, max(waited_s) as longest_s by no_capacity, bin(1d)'
+insights 'filter handoff = "failed" and why like /^AWS had no / | stats count(*) as jobs by bin(1d)'
+```
+
+A job whose first attempt was refused, and that then ended before a second one, has no
+such line.
 
 If `status` is `Running`, the counts are partial: ask again. A job refused for a
 setting that isn't supported is `failed` too, and its `why` starts with `This job
@@ -654,7 +675,7 @@ The issue names the step. Its link leads to the run, whose log says why:
 | testing | the run shows which architecture failed, `test (x64, …)` or `test (arm64, …)`, and its log which test. `make runner-test RELEASE=<release>` runs them again, for your machine's architecture only. If a test of GitHub's that has nothing to do with our patch failed, it may be one that fails now and then under load, such as `CanceledBackgroundStepDoesNotAffectJobResult`: `make runner-update`. If GitHub changed what we patch, mend the patch (below) |
 | building | `make runner-build RELEASE=<release>` shows the same error. If the patch no longer compiles, mend it (below) |
 | publishing | an upload or the candidate pointer failed. `make runner-update` goes on from there, and replaces half an upload |
-| proving | the canary repo's service job failed, or didn't finish in 20 minutes: `make canary-runs` lists it. See "A failed proof" below. If the log says that the job could not be cancelled, it may still run: cancel it in the canary repo |
+| proving | the canary repo's service job failed, never got a runner, or didn't finish in 20 minutes: `make canary-runs` lists it. See "A failed proof" below. If the log says that the job could not be cancelled, it may still run: cancel it in the canary repo |
 | going live | `make runner-versions` shows which version is live. If the new one isn't, someone refused it meanwhile, or changed the live version, or GitHub didn't answer: `make runner-update`. If it is, the job was lost just after it: `make runner-live VERSION=<version>` adds its line to the record if that is missing, and `make runner-update` closes the issue |
 
 A step that was cancelled or ran out of time has nothing to mend:
@@ -701,6 +722,13 @@ again. Find out which of these it is:
   is an old one). Check what the proof needs, at the end of "Publish by hand".
   Meanwhile, prove the version by hand as described there, and
   make it live.
+- **The job never got a runner**: the log and the issue both say so. Nothing tried the
+  version, so first look at why. Search the launcher's log (see "Read the logs") for the
+  time of the proof:
+  - `deferred`: the job waited for `ci-fargate`'s vCPU budget, for example behind a larger
+    job. That is no fault of the version. Once the capacity is free: `make runner-update`.
+  - a launch, but no runner that took the job: the task didn't start, or its runner
+    didn't come up. That can be the version. Read the task's log, and the next entry.
 - **The job ran, and failed.** Read its log in the canary repo, and the launcher's
   (see "Read the logs"). If it says that the repo has no secret `POSTGRES_PASSWORD`,
   set it, as at the end of "Publish by hand". If the fault is in the patch, mend it.
@@ -800,9 +828,8 @@ then fails; do both again:
    Its log ends with `proof passed`, or with the reason and `proof failed`. It
    doesn't link to the job, since this repo's logs are public: `make canary-runs`
    lists the canary repo's runs. If you cancel the run here, it cancels the job in the
-   canary repo too. Until the GitHub App for the proof exists
-   ([#87](https://github.com/zeroae/ci-runner/issues/87) has the owner's steps),
-   the proof fails with `PROOF_APP_ID is not set`. Start the job by hand
+   canary repo too. Without the GitHub App for the proof ("Create the proof's App",
+   below), it fails with `PROOF_APP_ID is not set`. Start the job by hand
    instead, and look at how it ends:
 
    ```bash
@@ -830,8 +857,8 @@ then fails; do both again:
   it the job runs on the live version, and fails for that.
 - the workflow [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml)
   in the canary repo, in `.github/workflows/` on `main`. Copy it again when it
-  changes here, before the next proof; a merge that also changes the patch starts one. An
-  old copy can pass and prove less than this one, and nothing says so. GitHub refuses only
+  changes here, before the next proof; the merge that changes it starts an update, which
+  can come to a proof. An old copy can pass and prove less than this one, and nothing says so. GitHub refuses only
   a copy that lacks an input the proof sends.
 - the canary repo's secret `POSTGRES_PASSWORD`, for the job's database. It is a throwaway:
   each job has a new database, which is gone with the job, and nothing else uses the
@@ -844,8 +871,49 @@ then fails; do both again:
   ```
 
 - the GitHub App for the proof, and the environment `runner-proof` that holds its key
-  ([#87](https://github.com/zeroae/ci-runner/issues/87)). The App's optional right to
-  read the org's self-hosted runners gives the issue GitHub's own date.
+  (below).
+
+**Create the proof's App**, once. It needs an owner of `zeroae` in a browser, and works as
+the first App's setup does: GitHub's page comes filled in, and the owner presses one
+button. Run this, do what it says, and run it again until it says `done`:
+
+```bash
+make runner-proof-app
+```
+
+It needs an AWS session, a `gh` that is signed in as an admin of this repo, and the
+canary repo's name in `.env`. It never prints the App's key or that name.
+
+1. The first run makes the temporary stack `ci-runner-proof-app`, in about a minute, and
+   prints a link. The owner opens it, and GitHub shows *Create GitHub App for zeroae*, with
+   the name `zeroae-ci-runner-proof`. They press the button within 15 minutes of opening
+   the link. If GitHub says that the name is taken, any other will do that doesn't name the
+   canary repo.
+2. The page then says `Stored the GitHub App ...`, with a link to install it. There the
+   owner chooses `zeroae`, *Only select repositories*, and the canary repo alone. GitHub
+   shows what the App may do: read and write Actions, read metadata, and read the org's
+   self-hosted runners.
+3. The next run checks that the App is in the canary repo and nowhere else, with those
+   rights alone. It makes the environment, which admits only `main`, puts the App's id and
+   key and the canary repo's name there, and deletes the stack with its secret.
+
+The link works until the App is stored, however long that takes, and then refuses every
+request. Until then the stack costs its secret, $0.40 a month. To give up, delete it:
+
+```bash
+$AWS cloudformation delete-stack --stack-name ci-runner-proof-app
+```
+
+- **The page after the button doesn't say `Stored`**, for example because more than 15
+  minutes had passed: GitHub has the App, and nobody has its key. The owner deletes it,
+  under *Developer settings*, *GitHub Apps*, the App, *Advanced*, and opens the link again.
+- **The key is lost or leaked**: the owner deletes the App in the same place. Then delete
+  the environment, and create both again:
+
+  ```bash
+  gh api -X DELETE repos/zeroae/ci-runner/environments/runner-proof
+  make runner-proof-app
+  ```
 
 **A patch that needs a newer launcher fails its proof until that launcher is
 deployed**, because the job goes through the live one. The version stays off
@@ -859,8 +927,8 @@ make runner-versions
 make runner-live VERSION=<version>
 ```
 
-On a version made from `main` as it was before [#92](https://github.com/zeroae/ci-runner/pull/92)
-(merged on 2026-12-25), a job whose
+On a version made without [#92](https://github.com/zeroae/ci-runner/pull/92), from `main`
+before 2026-12-25 or from a branch that lacks it, a job whose
 services set `env:`, `options:`, `command:`, `entrypoint:` or `volumes:` fails before its
 first step, and so does the proof.
 
@@ -926,8 +994,8 @@ deleting the stack leaves it; empty and delete it as under "Find an artifact".
 
 Each service job has a CloudFormation stack, `ci-runner-job-<stamp>-<job id>`,
 with its secret and its task definition (see "A service job" in
-[stack.md](stack.md)). The sweeper deletes it 10 to 20 minutes after it was made
-if its task never started, and otherwise within 10 minutes of the task's stop. A
+[stack.md](stack.md)). The sweeper deletes it within 10 minutes of its task's stop, but
+no sooner than 20 to 30 minutes after it was made, whether a task started or not. A
 stack that stays costs its secret, $0.40 a month, and holds up nothing else.
 
 1. List the job stacks that are left, and put the name of the one to look at in
@@ -952,7 +1020,7 @@ stack that stays costs its secret, $0.40 a month, and holds up nothing else.
      `not authorized` means the sweeper's role lacks a permission. Add it to
      `SweeperRole` in `template.yaml` and deploy, and the next run deletes the
      stack.
-   - **`CREATE_COMPLETE` or `CREATE_FAILED`, and older than 20 minutes.** Its task
+   - **`CREATE_COMPLETE` or `CREATE_FAILED`, and older than 30 minutes.** Its task
      still runs, or the sweeper fails. Look for the task; the sweeper stops it 2
      hours after its launch. If there is none, read the sweeper's log.
 
@@ -1215,7 +1283,7 @@ types.
   the default budgets, a job then fails to launch instead of waiting (see
   [traps.md](traps.md)).
 
-- **Template size:** about 139,000 bytes (2026-12-25), 13% of the S3 deploy's 1 MB limit. It's
+- **Template size:** about 142,000 bytes (2026-12-26), 14% of the S3 deploy's 1 MB limit. It's
   already over the 51,200 bytes a template can be sent inline, so it deploys
   only through the deploy bucket.
 

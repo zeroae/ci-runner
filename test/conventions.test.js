@@ -52,8 +52,8 @@ test('no runner has a role a job can reach (CODING_STANDARDS.md, IAM)', () => {
 });
 
 // Read but deliberately not set by the template: a test or hand-run override.
-// PATH is Lambda's own.
-const OPTIONAL_ENV = new Set(['IDLE_SECONDS', 'PATH']);
+// PATH is Lambda's own, and only patched-runner/proof-app.yaml sets APP_PERMISSIONS.
+const OPTIONAL_ENV = new Set(['IDLE_SECONDS', 'PATH', 'APP_PERMISSIONS']);
 
 test('every env var a function reads is set on that function in the template', () => {
   const fns = resources.filter((r) => r.type === 'AWS::Lambda::Function');
@@ -93,4 +93,10 @@ test('the launcher and the notifier read tags the same way', () => {
   const [launcher, ...rest] = ['launcher', 'notifier'].map((f) => ({ f, code: (read(`functions/${f}.js`).match(re) || [])[0] }));
   assert.ok(launcher.code, 'the launcher has no tagsOf');
   for (const o of rest) assert.equal(o.code, launcher.code, `${o.f}'s tagsOf differs from the launcher's`);
+});
+
+test('the launcher and the notifier tell in the same way whether a task ever had a machine', () => {
+  const [launcher, notifier] = ['services', 'notifier'].map((f) => (read(`functions/${f}.js`).match(/^const hadMachine = [^]*?;$/m) || [])[0]);
+  assert.ok(launcher, 'the service module has no hadMachine');
+  assert.equal(notifier, launcher);
 });

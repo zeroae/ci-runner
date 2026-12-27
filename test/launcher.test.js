@@ -646,6 +646,30 @@ test('a launch counts for as long as the launcher can run, and no longer if it w
   assert.equal(s.ecs.calls.filter(([op]) => op === 'runTask').length, 1);
 });
 
+test('a service job that waits for capacity counts once, whatever ECS shows of its attempts', async () => {
+  const slow = slowLaunch();
+  const ecs = fakeEcs();
+  const s = line({ ...slow, ecs });
+  const first = s.check({ ...FGOD_MSG, job_id: 609, vcpus: 4, services: true }, 0);
+  await slow.started();
+  const attempt = (more) => ({ capacity: 'ci-fargate', vcpus: 4, job: 609, name: 'ci-runner-20261112120000-609', ...more });
+  const [asked, ended, gone] = [{ last: 'PROVISIONING' }, { desired: 'STOPPED', last: 'DEPROVISIONING' }, { desired: 'STOPPED', last: 'STOPPED' }];
+  let at = 0;
+  for (const [what, tasks] of [
+    ['before the first', []], ['the first asks', [asked]], ['it is taken down', [ended]], ['it has ended', [gone]],
+    ['between two', []], ['the second asks', [gone, asked]], ['it is taken down', [gone, ended]], ['the third has its machine', [gone, gone, {}]],
+  ]) {
+    ecs.tasks.splice(0, Infinity, ...tasks.map(attempt));
+    // Of the budget of 8, one job of 4 always fits beside it, and one of 8 never does.
+    at += 30;
+    await s.check({ ...FGOD_MSG, job_id: 602, vcpus: 8, first_seen: T0 + 1000 }, at);
+    const { deferred, kept_vcpus: kept = 0 } = lastLog(s);
+    assert.equal(Number(deferred.split('+')[0]) + kept, 4, what);
+  }
+  slow.finish();
+  await first;
+});
+
 test('a service job that GitHub holds back frees its vCPUs, and goes to the end of the line', async () => {
   const launchServiceJob = async () => ({ failure: 'GitHub gave the job to no runner', unassigned: true });
   const s = line({ launchServiceJob, ecs: fakeEcs({ tasks: [{ capacity: 'ci-fargate-spot', vcpus: 12 }] }) });

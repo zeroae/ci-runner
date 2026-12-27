@@ -126,9 +126,25 @@ test('the two task definitions differ only in architecture and family: ECR image
   assert.doesNotMatch(x64, /TaskRoleArn/, 'no task role: a job finds no AWS credentials');
   assert.match(x64, /Image: !Sub "\$\{ImageRepository\.RepositoryUri\}:latest"\n/);
   assert.match(x64, /- Name: runner\n/);
-  assert.match(x64, /EntryPoint: \[\/usr\/local\/bin\/ci-runner-idle-exit\]\n/);
+  assert.match(x64, /\n +exec \/usr\/local\/bin\/ci-runner-idle-exit "\$@"\n/);
   assert.match(x64, /awslogs-group: !Ref RunnerTaskLogGroup\n/);
   assert.doesNotMatch(x64, /Privileged|docker\.sock/, 'no Docker on Fargate');
+});
+
+test('the ordinary Fargate tasks have the hook that refuses Docker; the image and EC2 don\'t', () => {
+  const HOOKS = /ACTIONS_RUNNER_CONTAINER_HOOKS|fargate\/hook/;
+  for (const name of ['RunnerTaskDefinition', 'Arm64RunnerTaskDefinition']) {
+    const [, value] = resource(name).match(/- Name: ACTIONS_RUNNER_CONTAINER_HOOKS\n +Value: (.*)\n/);
+    // The runner takes a .js file, and runs it with its own node.
+    assert.match(value, /^\/home\/runner\/[\w-]+\.js$/);
+    assert.match(resource(name), /- Name: CI_RUNNER_HOOK\n +Value: \|\n +\/\/@inline fargate\/hook\.js\n/);
+  }
+  const others = template.replace(resource('RunnerTaskDefinition'), '').replace(resource('Arm64RunnerTaskDefinition'), '').replace(/^ *#.*\n/gm, '');
+  assert.doesNotMatch(others, HOOKS, 'no launch template, and no function\'s environment');
+  const root = path.join(__dirname, '..');
+  for (const file of [...fs.readdirSync(path.join(root, 'image')).map((f) => `image/${f}`), 'functions/cloud-config.js', 'functions/launcher.js', 'functions/services.js', 'scripts/hand-launch.sh']) {
+    assert.doesNotMatch(fs.readFileSync(path.join(root, file), 'utf8'), HOOKS, file);
+  }
 });
 
 test('the image itself sets no entrypoint, so EC2 runs it as before', () => {
@@ -223,7 +239,8 @@ test('no repo gets the candidate unless the stack is told which one, by a parame
 test('the queue hides a message for longer than the launcher can run', () => {
   const visibility = Number(resource('JobQueue').match(/VisibilityTimeout: (\d+)/)[1]);
   const timeout = Number(resource('LauncherFunction').match(/\n {6}Timeout: (\d+)/)[1]);
-  assert.equal(timeout, 450);
+  // Lambda's most: a service job may wait 5 minutes for capacity.
+  assert.equal(timeout, 900);
   assert.ok(visibility > timeout, `${visibility} <= ${timeout}`);
 });
 
@@ -376,4 +393,21 @@ test('the outputs name the artifact role, the broker and the bucket', () => {
   assert.match(outputs, /\n {2}ArtifactRoleArn:\n[^]*?Value: !GetAtt ArtifactRole\.Arn\n/);
   assert.match(outputs, /\n {2}ArtifactBrokerFunctionName:\n[^]*?Value: !Ref ArtifactBrokerFunction\n/);
   assert.match(outputs, /\n {2}ArtifactBucketName:\n[^]*?Value: !Ref ArtifactBucket\n/);
+});
+
+// The page that creates the proof's App, in a temporary stack of its own.
+test('the proof\'s App is created by the same resources as the stack\'s own App', () => {
+  const proof = fs.readFileSync(path.join(__dirname, '..', 'patched-runner', 'proof-app.yaml'), 'utf8');
+  const of = (text) => {
+    const blocks = text.split(/^Resources:$/m)[1].split(/^\w/m)[0].split(/\n(?= {2}\w+:\n {4}Type: )/).slice(1);
+    return Object.fromEntries(blocks.map((b) => [b.match(/^ {2}(\w+):/)[1], `${b}\n`
+      .replace(/^ *#.*\n/gm, '').trimEnd()
+      .replace(/^ {6}Description: .*$/m, '').replace(/RetentionInDays: .*$/m, '')
+      // What the App is and may do is the difference (test/setup.test.js).
+      .replace(/^ {10}(WEBHOOK_URL|GITHUB_ORG|APP_NAME|APP_PERMISSIONS): .*\n/gm, '')
+      .replace('@inline ../functions/', '@inline functions/')]));
+  };
+  const [first, second] = [of(template), of(proof)];
+  assert.deepEqual(Object.keys(second), ['AppSecret', 'SetupLogGroup', 'SetupRole', 'SetupFunction', 'SetupUrl', 'SetupUrlPermission', 'SetupUrlInvokePermission']);
+  for (const [name, block] of Object.entries(second)) assert.equal(block, first[name], name);
 });

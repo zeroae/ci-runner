@@ -1,5 +1,5 @@
 'use strict';
-// Questions to GitHub for prove.js and update.js, whose logs and issue are
+// Questions to GitHub for prove.js, update.js and proof-app.js, whose logs and issue are
 // public: an error here says what was asked and the status, and never quotes what
 // GitHub answered, which could name the canary repo or link to its run.
 const crypto = require('node:crypto');
@@ -39,17 +39,21 @@ function createGitHub({ fetch, env, now }) {
     for (const name of names) if (!env[name]) throw new Failure(`${name} is not set`);
   }
 
+  // What the proof's App signs in with as itself, which can only look at the App.
+  function asApp() {
+    try { return appJwt(env.PROOF_APP_ID, env.PROOF_APP_PRIVATE_KEY, now()); } catch { throw new Failure('PROOF_APP_PRIVATE_KEY can\'t sign'); }
+  }
+
   // The proof's App's token, for an hour, with no more than `rights`. `owner` is
   // the org or the repo whose installation of the App is meant.
   async function appToken(owner, rights) {
-    let jwt;
-    try { jwt = appJwt(env.PROOF_APP_ID, env.PROOF_APP_PRIVATE_KEY, now()); } catch { throw new Failure('PROOF_APP_PRIVATE_KEY can\'t sign'); }
+    const jwt = asApp();
     const { id } = await gh('finding the App\'s installation', 'GET', `${owner}/installation`, jwt);
     const { token } = await gh('getting the App\'s token', 'POST', `/app/installations/${id}/access_tokens`, jwt, rights);
     return token;
   }
 
-  return { gh, need, appToken };
+  return { gh, need, asApp, appToken };
 }
 
 // GitHub's own, which can leave a question open for good.
