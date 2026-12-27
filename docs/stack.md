@@ -84,6 +84,11 @@ created with, valid for 15 minutes, and must match a `Secure; HttpOnly;
 SameSite=Lax` cookie set by the `GET`, so a code is only accepted in the
 browser that started the flow. Nothing is stored for it.
 
+The proof's App (see "Proving a version") is created by the same function, in a
+temporary stack of its own, `patched-runner/proof-app.yaml`. There `APP_PERMISSIONS`
+gives the App's rights, and the manifest then has no webhook and no events.
+`test/template.test.js` keeps the two stacks' setup the same otherwise.
+
 ## The network and the launch template
 
 The stack has its own VPC (`10.77.0.0/16`): three public subnets in the
@@ -1063,7 +1068,9 @@ repo's proof job, waits for the run it started, and ends with status 0 and the
 line `proof passed`, or with status 1 and the line `proof failed`; the reason goes
 to the error output. It moves no pointer: make the version the candidate first. A job that
 hasn't finished 20 minutes after its start, its wait for a runner included, is
-cancelled and has failed.
+cancelled and has failed. If GitHub still has it `queued` by then, the reason is that it
+never got a runner, and the workflow hands that on (`runner=none`), so that the update's
+issue doesn't blame the version.
 
 `prove.js cancel` is the second step of the workflow's `prove` job, and runs unless the
 proof passed. It cancels a job that the proof left: this run was cancelled, or GitHub's
@@ -1098,9 +1105,11 @@ The workflow `patched-runner.yml` runs it, in an update or by hand, from the Git
 environment `runner-proof`, which admits only `main`. The environment holds a
 GitHub App's id and key (`PROOF_APP_ID`, `PROOF_APP_PRIVATE_KEY`) and the canary
 repo's name (`PROOF_CANARY_REPO`). The App may only read and write Actions, in the
-canary repo alone, and, if the owner granted it, read the org's self-hosted
-runners, for the date below. This repo's own token can't start a job in another repo, and the
-`ci-runner` App would need that right in every repo it serves.
+canary repo alone, and read the org's self-hosted runners, for the date below.
+`patched-runner/proof-app.js` creates it with the owner, fills the environment, and
+leaves no other copy of its key (see "Create the proof's App" in the runbook). This
+repo's own token can't start a job in another repo, and the `ci-runner` App would need
+that right in every repo it serves.
 
 **The weekly update.** `patched-runner.yml` runs it on `main`: each Monday, when a
 change under `patched-runner/` reaches `main`, and by hand. Each step is a job of

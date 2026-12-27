@@ -6,7 +6,7 @@ AWS      = aws --profile $(PROFILE) --region $(REGION)
 # The deploy bucket, made outside the stack (docs/runbook.md). Looked up only when used.
 BUCKET  ?= $(STACK)-deploy-$(shell $(AWS) sts get-caller-identity --query Account --output text)
 
-.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-update runner-candidate runner-candidate-clear runner-prove runner-live runner-versions runner-record runner-clean
+.PHONY: help test build validate deploy outputs hand-launch runners sweep canary-runs consumers runner-test runner-build runner-publish runner-update runner-candidate runner-candidate-clear runner-prove runner-proof-app runner-live runner-versions runner-record runner-clean
 .DEFAULT_GOAL := help
 
 help: ## List the targets
@@ -86,6 +86,10 @@ runner-candidate-clear: ## Have the canary repo's service jobs use the live patc
 runner-prove: ## Start the workflow that proves the candidate, VERSION, with the canary repo's service job
 	@test -n "$(VERSION)" || { echo "give the version to prove: make runner-prove VERSION=<version>" >&2; exit 1; }
 	gh workflow run patched-runner.yml --ref main -f version=$(VERSION)
+
+runner-proof-app: ## Create the GitHub App that the proof needs, once: run it, do what it says in the browser, and run it again
+	@test -f .env || { echo "no .env: run scripts/setup-github.sh first" >&2; exit 1; }
+	@. ./.env && export CI_RUNNER_CANARY_REPO && PROFILE=$(PROFILE) REGION=$(REGION) patched-runner/proof-app.js
 
 runner-live: ## Make a published patched runner live, a newer or an earlier one, e.g. VERSION=2.339.1-0123456789ab. Going back refuses the one it leaves
 	$(RUNNER) live $(VERSION)

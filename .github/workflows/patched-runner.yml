@@ -202,6 +202,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: runner-proof
     timeout-minutes: 35
+    outputs:
+      runner: ${{ steps.prove.outputs.runner }} # `none` if the proof job never got one
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

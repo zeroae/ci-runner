@@ -1,5 +1,6 @@
 'use strict';
-// setup: one-time GitHub App registration through the manifest flow.
+// setup: one-time GitHub App registration through the manifest flow. The stack
+// has it for its own App, and patched-runner/proof-app.yaml for the proof's.
 // Inlined into the template by scripts/build-template.js; keep it one
 // dependency-free CommonJS file.
 const crypto = require('node:crypto');
@@ -42,13 +43,16 @@ function createHandler({ secret, fetch, now, env }) {
       url: 'https://github.com/zeroae/ci-runner',
       public: false,
       redirect_url: selfUrl,
-      hook_attributes: { url: env.WEBHOOK_URL, active: true },
-      default_permissions: {
-        organization_self_hosted_runners: 'write',
-        actions: 'read',
-        checks: 'write',
-      },
-      default_events: ['workflow_job'],
+      // An App that is given its rights has no webhook and gets no events.
+      ...(env.APP_PERMISSIONS ? { default_permissions: JSON.parse(env.APP_PERMISSIONS) } : {
+        hook_attributes: { url: env.WEBHOOK_URL, active: true },
+        default_permissions: {
+          organization_self_hosted_runners: 'write',
+          actions: 'read',
+          checks: 'write',
+        },
+        default_events: ['workflow_job'],
+      }),
     };
   }
 

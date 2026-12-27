@@ -377,3 +377,20 @@ test('the outputs name the artifact role, the broker and the bucket', () => {
   assert.match(outputs, /\n {2}ArtifactBrokerFunctionName:\n[^]*?Value: !Ref ArtifactBrokerFunction\n/);
   assert.match(outputs, /\n {2}ArtifactBucketName:\n[^]*?Value: !Ref ArtifactBucket\n/);
 });
+
+// The page that creates the proof's App, in a temporary stack of its own.
+test('the proof\'s App is created by the same resources as the stack\'s own App', () => {
+  const proof = fs.readFileSync(path.join(__dirname, '..', 'patched-runner', 'proof-app.yaml'), 'utf8');
+  const of = (text) => {
+    const blocks = text.split(/^Resources:$/m)[1].split(/^\w/m)[0].split(/\n(?= {2}\w+:\n {4}Type: )/).slice(1);
+    return Object.fromEntries(blocks.map((b) => [b.match(/^ {2}(\w+):/)[1], `${b}\n`
+      .replace(/^ *#.*\n/gm, '').trimEnd()
+      .replace(/^ {6}Description: .*$/m, '').replace(/RetentionInDays: .*$/m, '')
+      // What the App is and may do is the difference (test/setup.test.js).
+      .replace(/^ {10}(WEBHOOK_URL|GITHUB_ORG|APP_NAME|APP_PERMISSIONS): .*\n/gm, '')
+      .replace('@inline ../functions/', '@inline functions/')]));
+  };
+  const [first, second] = [of(template), of(proof)];
+  assert.deepEqual(Object.keys(second), ['AppSecret', 'SetupLogGroup', 'SetupRole', 'SetupFunction', 'SetupUrl', 'SetupUrlPermission', 'SetupUrlInvokePermission']);
+  for (const [name, block] of Object.entries(second)) assert.equal(block, first[name], name);
+});

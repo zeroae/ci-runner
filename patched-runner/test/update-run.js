@@ -159,7 +159,11 @@ async function run(w, { release = '', version: proved = '', cancelled, crashed, 
   let folder;
   await job('build', results.patch === 'success', async () => { const r = await script('build.sh', 'build', found); folder = r.stdout.trim(); return r.status; });
   await job('publish', next === 'prove' || (results.test === 'success' && results.build === 'success'), () => updateFor('publish').publish(version, next === 'build' ? folder : undefined));
-  await job('prove', proved || results.publish === 'success', direct('prove.js', proved || version));
+  await job('prove', proved || results.publish === 'success', async () => {
+    const r = await script('prove.js', proved || version);
+    if (r.runner) outputs.prove = { runner: r.runner };
+    return r.status;
+  });
   await job('live', results.publish === 'success' && results.prove === 'success', () => updateFor('live').live(version, results.prove, release));
   await job('tidy', ['build', 'prove'].includes(next), () => updateFor('tidy').tidy((outputs.live || {}).went), true);
   const updated = Object.keys(results).filter((j) => ['failure', 'cancelled'].includes(results[j]));

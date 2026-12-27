@@ -107,6 +107,10 @@ $AWS cloudformation deploy --stack-name ci-runner \
   --parameter-overrides CanaryRepo="$CI_RUNNER_CANARY_REPO"
 ```
 
+It sticks as the others do, with one exception: deploying a template that doesn't have
+the parameter, such as a branch made from an older `main`, forgets it. Pass it again
+with the next deploy of `main`.
+
 Before raising a budget, check its quota still covers it (see "Measured
 numbers").
 
@@ -650,7 +654,7 @@ The issue names the step. Its link leads to the run, whose log says why:
 | testing | see which test fails: `make runner-test RELEASE=<release>`. If GitHub changed what we patch, mend the patch (below) |
 | building | `make runner-build RELEASE=<release>` shows the same error. If the patch no longer compiles, mend it (below) |
 | publishing | an upload or the candidate pointer failed. `make runner-update` goes on from there, and replaces half an upload |
-| proving | the canary repo's service job failed, or didn't finish in 20 minutes: `make canary-runs` lists it. See "A failed proof" below. If the log says that the job could not be cancelled, it may still run: cancel it in the canary repo |
+| proving | the canary repo's service job failed, never got a runner, or didn't finish in 20 minutes: `make canary-runs` lists it. See "A failed proof" below. If the log says that the job could not be cancelled, it may still run: cancel it in the canary repo |
 | going live | `make runner-versions` shows which version is live. If the new one isn't, someone refused it meanwhile, or changed the live version, or GitHub didn't answer: `make runner-update`. If it is, the job was lost just after it: `make runner-live VERSION=<version>` adds its line to the record if that is missing, and `make runner-update` closes the issue |
 
 A step that was cancelled or ran out of time has nothing to mend:
@@ -697,6 +701,13 @@ again. Find out which of these it is:
   is an old one). Check what the proof needs, at the end of "Publish by hand".
   Meanwhile, prove the version by hand as described there, and
   make it live.
+- **The job never got a runner**: the log and the issue both say so. Nothing tried the
+  version, so first look at why. Search the launcher's log (see "Read the logs") for the
+  time of the proof:
+  - `deferred`: the job waited for `ci-fargate`'s vCPU budget, for example behind a larger
+    job. That is no fault of the version. Once the capacity is free: `make runner-update`.
+  - a launch, but no runner that took the job: the task didn't start, or its runner
+    didn't come up. That can be the version. Read the task's log, and the next entry.
 - **The job ran, and failed.** Read its log in the canary repo, and the launcher's
   (see "Read the logs"). If it says that the repo has no secret `POSTGRES_PASSWORD`,
   set it, as at the end of "Publish by hand". If the fault is in the patch, mend it.
@@ -791,9 +802,8 @@ then fails; do both again:
    Its log ends with `proof passed`, or with the reason and `proof failed`. It
    doesn't link to the job, since this repo's logs are public: `make canary-runs`
    lists the canary repo's runs. If you cancel the run here, it cancels the job in the
-   canary repo too. Until the GitHub App for the proof exists
-   ([#87](https://github.com/zeroae/ci-runner/issues/87) has the owner's steps),
-   the proof fails with `PROOF_APP_ID is not set`. Start the job by hand
+   canary repo too. Without the GitHub App for the proof ("Create the proof's App",
+   below), it fails with `PROOF_APP_ID is not set`. Start the job by hand
    instead, and look at how it ends:
 
    ```bash
@@ -821,8 +831,8 @@ then fails; do both again:
   it the job runs on the live version, and fails for that.
 - the workflow [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml)
   in the canary repo, in `.github/workflows/` on `main`. Copy it again when it
-  changes here, before the next proof; a merge that also changes the patch starts one. An
-  old copy can pass and prove less than this one, and nothing says so. GitHub refuses only
+  changes here, before the next proof; the merge that changes it starts an update, which
+  can come to a proof. An old copy can pass and prove less than this one, and nothing says so. GitHub refuses only
   a copy that lacks an input the proof sends.
 - the canary repo's secret `POSTGRES_PASSWORD`, for the job's database. It is a throwaway:
   each job has a new database, which is gone with the job, and nothing else uses the
@@ -835,8 +845,49 @@ then fails; do both again:
   ```
 
 - the GitHub App for the proof, and the environment `runner-proof` that holds its key
-  ([#87](https://github.com/zeroae/ci-runner/issues/87)). The App's optional right to
-  read the org's self-hosted runners gives the issue GitHub's own date.
+  (below).
+
+**Create the proof's App**, once. It needs an owner of `zeroae` in a browser, and works as
+the first App's setup does: GitHub's page comes filled in, and the owner presses one
+button. Run this, do what it says, and run it again until it says `done`:
+
+```bash
+make runner-proof-app
+```
+
+It needs an AWS session, a `gh` that is signed in as an admin of this repo, and the
+canary repo's name in `.env`. It never prints the App's key or that name.
+
+1. The first run makes the temporary stack `ci-runner-proof-app`, in about a minute, and
+   prints a link. The owner opens it, and GitHub shows *Create GitHub App for zeroae*, with
+   the name `zeroae-ci-runner-proof`. They press the button within 15 minutes of opening
+   the link. If GitHub says that the name is taken, any other will do that doesn't name the
+   canary repo.
+2. The page then says `Stored the GitHub App ...`, with a link to install it. There the
+   owner chooses `zeroae`, *Only select repositories*, and the canary repo alone. GitHub
+   shows what the App may do: read and write Actions, read metadata, and read the org's
+   self-hosted runners.
+3. The next run checks that the App is in the canary repo and nowhere else, with those
+   rights alone. It makes the environment, which admits only `main`, puts the App's id and
+   key and the canary repo's name there, and deletes the stack with its secret.
+
+The link works until the App is stored, however long that takes, and then refuses every
+request. Until then the stack costs its secret, $0.40 a month. To give up, delete it:
+
+```bash
+$AWS cloudformation delete-stack --stack-name ci-runner-proof-app
+```
+
+- **The page after the button doesn't say `Stored`**, for example because more than 15
+  minutes had passed: GitHub has the App, and nobody has its key. The owner deletes it,
+  under *Developer settings*, *GitHub Apps*, the App, *Advanced*, and opens the link again.
+- **The key is lost or leaked**: the owner deletes the App in the same place. Then delete
+  the environment, and create both again:
+
+  ```bash
+  gh api -X DELETE repos/zeroae/ci-runner/environments/runner-proof
+  make runner-proof-app
+  ```
 
 **A patch that needs a newer launcher fails its proof until that launcher is
 deployed**, because the job goes through the live one. The version stays off
@@ -850,8 +901,8 @@ make runner-versions
 make runner-live VERSION=<version>
 ```
 
-On a version made from `main` as it was before [#92](https://github.com/zeroae/ci-runner/pull/92)
-(merged on 2026-12-25), a job whose
+On a version made without [#92](https://github.com/zeroae/ci-runner/pull/92), from `main`
+before 2026-12-25 or from a branch that lacks it, a job whose
 services set `env:`, `options:`, `command:`, `entrypoint:` or `volumes:` fails before its
 first step, and so does the proof.
 
@@ -1204,7 +1255,7 @@ types.
   the default budgets, a job then fails to launch instead of waiting (see
   [traps.md](traps.md)).
 
-- **Template size:** about 139,000 bytes (2026-12-25), 13% of the S3 deploy's 1 MB limit. It's
+- **Template size:** about 142,000 bytes (2026-12-26), 14% of the S3 deploy's 1 MB limit. It's
   already over the 51,200 bytes a template can be sent inline, so it deploys
   only through the deploy bucket.
 
