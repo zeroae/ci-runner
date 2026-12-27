@@ -10,7 +10,7 @@ const CANARY = 'the-canary';
 const URL_ = 'https://abc.lambda-url.us-east-1.on.aws/';
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs1', format: 'pem' });
-const APP = { app_id: 42, app_slug: 'zeroae-ci-runner-proof', private_key: PEM, webhook_secret: null };
+const APP = { app_id: 42, app_slug: 'another-name', private_key: PEM, webhook_secret: null };
 const RIGHTS = { actions: 'write', metadata: 'read', organization_self_hosted_runners: 'read' };
 const ENVIRONMENT = 'repos/zeroae/ci-runner/environments/runner-proof';
 
@@ -110,6 +110,8 @@ test('the owner creates and installs the App, and the next run moves its key and
   const created = await w.go();
   assert.equal(created.status, 0);
   assert.match(created.said, /not installed yet/);
+  // The owner may have had to choose another name.
+  assert.ok(created.said.includes('https://github.com/apps/another-name/installations/new'), created.said);
   assert.equal(w.environment, undefined);
 
   w.install();
