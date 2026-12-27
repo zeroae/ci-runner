@@ -99,6 +99,7 @@ test('the owner creates and installs the App, and the next run moves its key and
   const first = await w.go();
   assert.equal(first.status, 0);
   assert.ok(first.said.includes(URL_) && first.said.includes('https://github.com/apps/zeroae-ci-runner-proof/installations/new'), first.said);
+  assert.match(first.said, /says "already set up", the App is stored/);
   assert.equal(w.environment, undefined);
 
   // Nothing has happened: the same link, and the stack is not touched.
@@ -221,6 +222,18 @@ test('an App that was deleted on GitHub is said to be gone, and clear removes th
     assert.deepEqual([w.stack, w.secret], [undefined, undefined]);
   }
   assert.ok((await w.go()).said.includes(URL_), 'and it starts again');
+});
+
+test('a clear that stopped before the stack was gone is said to need another', async () => {
+  const w = world();
+  await w.go();
+  w.fails = /delete-stack/;
+  assert.equal((await w.go('clear')).status, 1);
+  w.fails = /get-secret-value/;
+  assert.match((await w.go()).said, /make runner-proof-app-clear/);
+  w.fails = undefined;
+  assert.match((await w.go('clear')).said, /delete it too, unless/);
+  assert.equal(w.stack, undefined);
 });
 
 test('a run after one that was stopped while the stack was made waits for it', async () => {

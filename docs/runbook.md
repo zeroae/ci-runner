@@ -915,14 +915,16 @@ canary repo's name in `.env`. It never prints the App's key or that name.
 
 The link works until the App is stored, however long that takes, and then answers every
 request with `already set up`. Until then the stack costs its secret, $0.40 a month. To
-give up, delete the stack and its secret, and the App on GitHub if it was created:
+give up, delete the stack and its secret with this, and delete the App on GitHub by hand
+if it was created:
 
 ```bash
 make runner-proof-app-clear
 ```
 
 - **The page says `already set up`**: the App is stored, for example when the page was
-  loaded again. Go on with step 2, or with step 3 if the App is installed.
+  loaded again. Run `make runner-proof-app` again: it prints the link to install the App,
+  or goes on if that is done.
 - **The page after the button says anything else than `Stored` or `already set up`**, for
   example because more than 15 minutes had passed: GitHub has the App, and nobody has its
   key. The owner deletes it, under *Developer settings*, *GitHub Apps*, the App,

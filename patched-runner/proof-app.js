@@ -12,8 +12,9 @@
 // this script has moved it. The script then deletes that stack.
 //
 // Exit status: 0 done, or it waits for the owner; 1 a failure. Nothing it prints holds
-// the key or names the canary repo, but an error of `aws` can name the account. The key goes from one command's output to
-// another's input, and never to a file or a command line.
+// the key or names the canary repo, but an error of `aws` can name the account. The key
+// goes from one command's output to another's input, and never to a file or a command
+// line.
 //
 // Environment: CI_RUNNER_CANARY_REPO, the canary repo's name without the org. PROFILE
 // and REGION for `aws`. `gh` must be signed in as an admin of this repo.
@@ -105,7 +106,7 @@ function createProofApp({ run, fetch, env, now, print, explain, template }) {
    Choose ${ORG}, then "Only select repositories", then the canary repo alone, and press "Install".
 Then run this again.
 
-If the page says "already set up", the App is stored: go on with 2.
+If the page says "already set up", the App is stored. Run this again for the link of 2.
 If it says anything else after the button, GitHub has the App and nobody has its key.
 Delete it, and start again at 1: ${ORG_SETTINGS}/apps/${APP_NAME}/advanced`);
   }
@@ -128,7 +129,11 @@ Delete it, and start again at 1: ${ORG_SETTINGS}/apps/${APP_NAME}/advanced`);
       stack = findStack();
     }
     if (stack.StackStatus !== 'CREATE_COMPLETE') throw new Failure(`the stack ${STACK} is ${stack.StackStatus}: run \`make runner-proof-app-clear\`, then this again`);
-    const app = JSON.parse(JSON.parse(aws('secretsmanager', 'get-secret-value', '--secret-id', SECRET, '--output', 'json')).SecretString);
+    let answer;
+    try { answer = aws('secretsmanager', 'get-secret-value', '--secret-id', SECRET, '--output', 'json'); } catch {
+      throw new Failure('the secret of the temporary stack can\'t be read. If AWS says that it is gone, run `make runner-proof-app-clear` and start again');
+    }
+    const app = JSON.parse(JSON.parse(answer).SecretString);
     if (!app.private_key) { askForApp(stack.Outputs.find((o) => o.OutputKey === 'SetupUrl').OutputValue); return; }
 
     const repo = await installedIn(app);
@@ -145,8 +150,8 @@ and chooses ${ORG}, then "Only select repositories", then the canary repo alone.
 
   function clear() {
     if (findStack()) removeStack();
-    print(`The temporary stack is gone. If the App was created and its key is not in the environment
-runner-proof, delete the App too: ${ORG_SETTINGS}/apps`);
+    print(`The temporary stack is gone. If the App was created, delete it too, unless the environment
+runner-proof has all of ${SETTINGS.join(', ')}: ${ORG_SETTINGS}/apps`);
   }
 
   // Each answers the exit status.
