@@ -566,8 +566,8 @@ function withPullReason(task, services) {
 
 // Whether a service's image can't be pulled and another service's wasn't pulled either.
 // AWS tells of only one image, so the other may be wrong too, or ECS had not come to it.
-// A reason that no container has is either told with a "maybe", of one of those not pulled,
-// or not about a service's image. Two services may spell one image differently.
+// A reason that no container has is either told with a "maybe", of the services whose image
+// it may be, or not about a service's image. Two services may spell one image differently.
 function othersUnpulled({ containers = [], maybe = false }, services) {
   const own = containers.filter((c) => services.some(({ id }) => id === c.name));
   const told = containers.filter((c) => isOfPull(c.reason));
