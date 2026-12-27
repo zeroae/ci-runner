@@ -567,8 +567,8 @@ None of this deploys the stack. Publishing needs Docker, for the .NET SDK, and
 works from an x64 or an arm64 machine: either builds a version for both.
 
 **`make runner-test` and `make runner-publish` test only the architecture of the machine
-they run on.** The weekly update and a pull request test both, each on a machine of its
-own.
+they run on.** A pull request tests both, each on a machine of its own, and so does the
+weekly update, but only for a version that isn't published yet.
 
 **GitHub sets a deadline.** It stops giving jobs to a runner 63 days after a
 newer version is available, or sooner for a critical security fix. The weekly
@@ -786,8 +786,12 @@ this order:
 ### Publish by hand
 
 Build, test and publish a version, in about 7 minutes. Nobody uses it yet. The tests
-cover only your machine's architecture. To test the other one too, run `make runner-test`
-on a machine of that one, or let `make runner-update` do it all:
+cover only your machine's architecture, and no update tests the other one later: an update
+tests only a version that isn't published yet, and just proves one that is. So before you
+make the version live, the tests must have passed on both architectures, for the same files
+and the same GitHub release: by `make runner-test RELEASE=<release>` on a machine of the
+other one, or by the checks of the pull request, which run them on both. Or publish nothing
+by hand, and let `make runner-update` do it all:
 
 ```bash
 make runner-publish                    # GitHub's newest release; ends with "published: <version>"
@@ -854,8 +858,8 @@ then fails; do both again:
    make canary-runs
    ```
 
-3. If it passed, make it live. The next service job of every repo uses it; a job
-   that has started keeps its version to its end:
+3. If it passed, and the tests did on both architectures (above), make it live. The next
+   service job of every repo uses it; a job that has started keeps its version to its end:
 
    ```bash
    make runner-live VERSION=<version>

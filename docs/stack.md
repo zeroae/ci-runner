@@ -1339,7 +1339,7 @@ credential hold it:
 | `find` | finds the release, and names the version it makes with our files | none |
 | `decide` | stops the run if `main` has newer files of ours. Else looks at the bucket: the version is live or refused (nothing more happens, but a candidate that still names it is cleared), published but not live (it is proved again), or new | publishing role |
 | `patch` | applies the patch | none |
-| `test` | the scripts' tests, and GitHub's suite with ours in it, on a native machine of each architecture. It passes only if both do | none |
+| `test` | the scripts' tests, and GitHub's suite with ours in it, on a native machine of each architecture. It passes only if both do. Like `patch` and `build`, it is skipped for a version that is published already, by hand too | none |
 | `build` | builds the version, for both architectures | none |
 | `publish` | uploads it, unless an earlier run did, and makes it the candidate | publishing role |
 | `prove` | runs `prove.js`, and `prove.js cancel` unless that passed | the proof's App |
