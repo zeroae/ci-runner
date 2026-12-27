@@ -888,8 +888,8 @@ log stream, made of the region, the log group and the stream only.
   `withPullReason()` finds the service by the image that the reason names, in full or by its
   repository, among those without an `imageDigest`, which ECS shows of an image that was
   pulled. If only the repository is named and several have it, or the reason names none, so
-  that it may be about the runner's own, the message says "maybe" and lists the services. ECS tries the
-  pull again for over a minute before it stops the task for a wrong tag.
+  that it may be about the runner's own, the message says "maybe" and lists the services.
+  ECS tries the pull again for over a minute before it stops the task for a wrong tag.
 - One without a health check that exits is left out, since it may be a one-off that
   prepares files. If ECS gives a reason, such as `OutOfMemoryError`, it is told of, with
   a word that this by itself doesn't fail the job.

@@ -123,10 +123,17 @@ repo. Whoever deploys a branch owns the stack until they report back.
     --parameter-overrides OnDemandVcpuCap=8' EXIT
   ```
 
-- **Compare the code, not `CodeSha256`.** To check that a function runs a build's code,
-  download it (`aws lambda get-function --query Code.Location`) and compare it with the
-  template's `ZipFile`. The hash covers the zip's timestamp too, so it changes with each
-  deploy of the same code.
+- **Compare the code, not `CodeSha256`.** The hash covers the zip's timestamp
+  too, so the same code gets a new one each time CloudFormation packs it. To
+  check that a function runs a build's code, get the link to its zip:
+
+  ```bash
+  $AWS lambda get-function --function-name ci-runner-launcher \
+    --query Code.Location --output text
+  ```
+
+  Then compare the zip's `index.js` with the function's `ZipFile` in
+  `build/template.yaml`, decoded: it is a JSON string there.
 - **Image changes need `main`.** A change under `image/` reaches the runners
   only once `image.yml` publishes it from `main` (see "Image changes land on
   `main` first" in [stack.md](stack.md)); a branch deploy can't prove it.
