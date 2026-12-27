@@ -374,8 +374,10 @@ tries a service job again ("Read the logs", below). A task's stop code is in
 `Cannot...ContainerError`), and otherwise most likely means that there was no Spot
 capacity for it. The launcher and the notifier also count a network interface that is
 `ATTACHED`, which can be the only sign while images are pulled. You can't see that one
-afterwards: a stopped task shows its interface as `DELETED`. So trust their log lines
-over `describe-tasks`. A job that sits
+afterwards: a stopped task shows its interface as `DELETED`. So trust the launcher's log
+over `describe-tasks`: it remembers the interface. The notifier looks anew at each event,
+so it may miss one that is gone by then, and log `had no Spot capacity` for a reclaim. If
+it also logged `reported` for the task, that line is the right one. A job that sits
 *Waiting for a runner* is not lost: see [traps.md](traps.md), then the launcher's
 log.
 
@@ -750,6 +752,9 @@ again. Find out which of these it is:
   - `the patched runner stopped while it held the job`: most likely the patch: mend it.
     Nothing is left to tell GitHub, so only the launcher's line has this message
     (`"unreported": true`), and GitHub fails the job about 10 minutes later.
+  - `the patched runner stopped before it held the job` or `the patched runner did not take
+    the job GitHub gave it`: most likely the patch too. If the line has
+    `"unreported": true`, the job's page doesn't have the message.
   - `the runner exited with code ...`: the version's runner failed inside the task, so
     suspect the patch. Read the task's log.
   - a service that failed to start: read the reason, and its log if the message links to
