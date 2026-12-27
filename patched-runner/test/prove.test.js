@@ -38,12 +38,13 @@ function isApp(authorization) {
 // `candidate` is the version the canary repo's jobs run on. Each job ends `takes`
 // ms after its start as `conclusion`, or as its check of the version says, and the run
 // with its last job. `jobs` has other values of these for one architecture's job, and
-// `copy` names the architectures that the canary repo's copy of the workflow knows. An
+// `copy` names the architectures that the canary repo's copy of the workflow knows. The run
+// ends as `ended`, if given, whatever its jobs do. An
 // ordinary cancellation does nothing if `stuck`. `answer` may stand in for GitHub's,
 // and `lost` starts the run without an answer. GitHub takes `slow` ms per answer, and
 // lists a run `listed` ms after its start. A job never gets a runner if `waits`. The proof is killed `kill` ms after its
 // start, as GitHub kills a step: `dead` then resolves.
-function setup({ copy = arches, jobs = {}, candidate = VERSION, takes = 90e3, conclusion, stuck, waits, lost, slow = 0, listed = 0, kill = Infinity, answer = () => undefined, env = ENV } = {}) {
+function setup({ copy = arches, jobs = {}, ended, candidate = VERSION, takes = 90e3, conclusion, stuck, waits, lost, slow = 0, listed = 0, kill = Infinity, answer = () => undefined, env = ENV } = {}) {
   let clock = T0;
   let run;
   let die;
@@ -74,7 +75,7 @@ function setup({ copy = arches, jobs = {}, candidate = VERSION, takes = 90e3, co
       run = {
         name: runName(body.inputs), listed: clock + listed, jobs: copy.map(jobOf),
         get ends() { return Math.max(...this.jobs.map((j) => j.ends)); },
-        get conclusion() { return this.jobs.map((j) => j.conclusion).find((c) => c !== 'success') || 'success'; },
+        get conclusion() { return ended || this.jobs.map((j) => j.conclusion).find((c) => c !== 'success') || 'success'; },
       };
       if (lost) throw new TypeError('fetch failed');
       return body.return_run_details ? res(200, { workflow_run_id: 9001, html_url: LINK }) : res(204);
@@ -349,6 +350,25 @@ test('a job that fails on one architecture alone fails the proof', async () => {
   }
 });
 
+test('a run that passed though the job of one architecture did not succeed fails the proof, and the log says how that job ended', async () => {
+  for (const arch of ['x64', 'arm64']) {
+    // As with `continue-on-error`, or an `if:` that leaves the job out.
+    for (const conclusion of ['failure', 'skipped']) {
+      const t = setup({ ended: 'success', jobs: { [arch]: { conclusion } } });
+      assert.equal(await t.prove(VERSION), 1);
+      assert.deepEqual([t.out, t.err], [['proof failed'], [`the run passed, but its proof job on ${arch} ended as ${conclusion}`]]);
+    }
+  }
+});
+
+test('a job that GitHub still lists as unfinished, though the run has passed, is asked for again', async () => {
+  const labels = (arch) => ({ labels: [arch] });
+  const jobs = [{ ...labels('x64'), status: 'completed', conclusion: 'success' }, { ...labels('arm64'), status: 'in_progress', conclusion: null }];
+  const t = setup({ answer: (call, n) => (/\/jobs$/.test(call) && n < 3 ? [200, { jobs }] : undefined) });
+  assert.equal(await t.prove(VERSION), 0);
+  assert.deepEqual([t.out, t.err], [['proof passed'], []]);
+});
+
 test('which jobs ran is asked again while GitHub fails, and a proof that never hears it fails without quoting GitHub', async () => {
   const words = `${LINK} of zeroae/${CANARY} failed`;
   for (const other of [[502, { message: words }], [200, { jobs: words }], [200, { jobs: [] }], new TypeError(words)]) {
@@ -393,6 +413,13 @@ test('when only one job hasn\'t finished, the log names it', async () => {
   const t = setup({ jobs: { x64: { takes: Infinity } } });
   assert.equal(await t.prove(VERSION), 1);
   assert.deepEqual(t.err, ['the proof job on x64 had not finished after 20 minutes, and was cancelled']);
+});
+
+test('a job that GitHub lists without its labels is told of without an architecture', async () => {
+  const jobs = [{ status: 'completed', conclusion: 'success', labels: [] }, { status: 'queued', conclusion: null }];
+  const t = setup({ takes: Infinity, answer: (call) => (/\/jobs$/.test(call) ? [200, { jobs }] : undefined) });
+  assert.equal(await t.prove(VERSION), 1);
+  assert.deepEqual(t.err, ['the proof job never got a runner in 20 minutes, and was cancelled']);
 });
 
 test('a proof that ends early leaves neither job running, whether each has a runner or waits for one', async () => {

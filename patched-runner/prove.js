@@ -69,15 +69,21 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
   const isOn = (arch) => (job) => (job.labels || []).includes(arch);
 
   // A run passes if every job it has does. So each architecture must have had one, which
-  // an old copy of the workflow has not. A job that is skipped passes too, and ran nowhere.
+  // an old copy of the workflow has not. A run also passes with a job that was skipped, or
+  // that failed under `continue-on-error`, so each must have succeeded itself. GitHub may
+  // still list one as unfinished just after the run's end.
   async function needEachArch(end, run, token) {
     let jobs;
-    while (!(jobs = await jobsOf(run, token)).length) {
+    while (!(jobs = await jobsOf(run, token)).length || jobs.some((j) => j.status !== 'completed')) {
       if (now() >= end) throw new Failure('the proof job passed, but GitHub didn\'t say on which architectures it ran');
       await sleep(POLL_MS);
     }
-    const missing = ARCHES.filter((arch) => !jobs.some((j) => isOn(arch)(j) && j.conclusion !== 'skipped'));
+    const missing = ARCHES.filter((arch) => !jobs.some(isOn(arch)));
     if (missing.length) throw new Failure(`no job ran on ${missing.join(' or ')}, so the canary repo's copy of the proof workflow is an old one: copy patched-runner/${WORKFLOW} there again`);
+    for (const arch of ARCHES) {
+      const own = jobs.filter(isOn(arch));
+      if (!own.some((j) => j.conclusion === 'success')) throw new Failure(`the run passed, but its proof job on ${arch} ended as ${own[0].conclusion}`);
+    }
   }
 
   // How far the jobs of a run got that is out of time. A job that still waits for a
@@ -86,7 +92,10 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
   async function unfinished(run, token) {
     const jobs = await jobsOf(run, token);
     // The one architecture meant, unless it is all of them or GitHub didn't say.
-    const on = (some) => (some.length && some.length < jobs.length ? ` on ${ARCHES.find((arch) => isOn(arch)(some[0]))}` : '');
+    const on = (some) => {
+      const arch = some.length < jobs.length && ARCHES.find((a) => some.some(isOn(a)));
+      return arch ? ` on ${arch}` : '';
+    };
     const failed = jobs.filter((j) => j.status === 'completed' && j.conclusion !== 'success');
     const queued = jobs.filter((j) => j.status === 'queued');
     const late = queued.length ? queued : jobs.filter((j) => j.status !== 'completed');

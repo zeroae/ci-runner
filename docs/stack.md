@@ -1284,9 +1284,10 @@ are, the second waits until the first one's task has stopped. A job has 10 minut
 has a runner, and the one that waited has what is left of the 20.
 
 **An old copy of the workflow**, which knows only `x64`, would pass by itself. So after a
-run that passed, `prove.js` reads its jobs, and fails the proof unless one ran with the
-label `x64` and one with `arm64`. It says then to copy the workflow again. The App may read
-this already. Nothing tells an old copy that has both jobs and differs in something else.
+run that passed, `prove.js` reads its jobs, and fails the proof unless one with the label
+`x64` succeeded and one with `arm64`. If there is none, it says to copy the workflow again. If
+there is one that was skipped or failed, which a run can pass with, it says how that one
+ended. The App may read this already. Nothing tells an old copy that has both jobs and differs in something else.
 
 `prove.js cancel` is the second step of the workflow's `prove` job, and runs unless the
 proof passed. It cancels the run that the proof left, with both jobs: this run was

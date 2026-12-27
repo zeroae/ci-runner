@@ -727,8 +727,9 @@ again. Find out which of these it is:
 - **The proof itself couldn't run**: its log says `PROOF_APP_ID is not set`, or that
   GitHub answered 401, 403, 404 or 422 (the canary repo's copy of the proof workflow
   is an old one), or that `no job ran on arm64`, which is an old copy too: copy it
-  again. Check what the proof needs, at the end of "Publish by hand".
-  Meanwhile, prove the version by hand as described there, and
+  again. So is one with `the run passed, but its proof job on arm64 ended as` something else
+  than a success: ours fails with any of its jobs. Check what the proof needs, at the end
+  of "Publish by hand". Meanwhile, prove the version by hand as described there, and
   make it live.
 - **A job never got a runner**: the log and the issue both say so, and the log names the
   architecture if it was only one. If the log also says that the other job failed, start
