@@ -805,7 +805,7 @@ capacity's budget and waiting line, and the wait for capacity.
 
   | The image | What ECS shows | The message |
   |---|---|---|
-  | published for a list of architectures without `arm64` | `does not contain descriptor matching platform` as the task's reason, with neither the image nor the container: the kind `platform` in `KINDS` | names the image if the job has one service, a container shows the reason or only one service's image has no `imageDigest`, else lists the services whose image has none. If every service's image has one, AWS's words stay |
+  | published for a list of architectures without `arm64` | `does not contain descriptor matching platform` as the task's reason, with neither the image nor the container: the kind `platform` in `KINDS` | names the image if the job has one service or a container shows the reason, else lists every service. An `imageDigest` clears none: ECS shows one of this image too, that of its list (seen live on 2026-12-27) |
   | built for `x64` only, with no list | the service ends with exit code 255, which any program may; its log says `exec format error`, and the launcher may not read that | gives the exit code, and says that the image may have no `arm64` version (`exitOf()`), unless ECS gives a reason or had shown the service as healthy. Nor is it said of code 0, or of 137 and 143, a signal's: that program ran, or ECS stopped it |
 
   The second fails the job only if the service has a health check. Else the job starts
@@ -927,8 +927,10 @@ log stream, made of the region, the log group and the stream only.
 - Fargate gives the reason of a failed pull for the task alone (seen live on 2026-12-27).
   `withPullReason()` finds the service by the image that the reason names, in full or by its
   repository, among those without an `imageDigest`, which ECS shows of an image that was
-  pulled. If only the repository is named and several have it, or the reason names none, so
-  that it may be about the runner's own, the message says "maybe" and lists the services.
+  pulled. For an image without the task's architecture ECS shows one too, that of its list,
+  so there any service's image may be it. If only the repository is named and several have
+  it, or the reason names none, so that it may be about the runner's own, the message says
+  "maybe" and lists the services.
   An image with no `arm64` version is never the runner's, which is published for both
   architectures, so there the message has no "maybe" ("The job's architecture", above).
   AWS tells of only one image: if another service's has no `imageDigest` either, the

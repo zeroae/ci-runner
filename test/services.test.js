@@ -1559,15 +1559,16 @@ test('an image that Fargate could not pull is told with its service, though it g
     [`${E}failed to resolve ref ${ecr}:7`, { cache: [`${ecr}:7.2`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', `${E}failed to resolve ref ${ecr}:7`)],
     // One that was pulled isn't blamed, whatever the reason says.
     [RATE, { cache: ['o/other'], db: ['redis:7', 'sha256:1'] }, maybe(RATE, 'cache')],
-    // None is named, and it may be the runner's.
-    [PLATFORM, { cache: ['o/arm'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache')],
-    [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db') + MORE],
-    [PLATFORM, { cache: ['o/arm'], db: ['o/arm'] }, maybe(PLATFORM, 'cache, db')],
+    // None is named, and it may be the runner's. A digest clears no image of this: ECS shows
+    // that of its list.
+    [PLATFORM, { cache: ['o/arm', 'sha256:2'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache, db, web')],
+    [PLATFORM, { cache: ['o/arm'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache, db, web')],
+    [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db, web') + MORE],
     [TIMEOUT, { cache: ['redis', 'sha256:2'], db: ['postgres', 'sha256:1'] }, TIMEOUT],
     [missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest'), { cache: ['redis'], db: ['postgres'] }, missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest')],
     [OURS, { cache: ['redis'], db: ['postgres'], ours: ['runner', '0-volumes'] }, OURS],
     // One image, spelled in two ways.
-    [PLATFORM, { cache: ['redis'], db: ['docker.io/library/redis:latest'] }, maybe(PLATFORM, 'cache, db')],
+    [PLATFORM, { cache: ['redis'], db: ['docker.io/library/redis:latest'] }, maybe(PLATFORM, 'cache, db, web')],
     // It is ECS that says whose it is, if it does.
     [RATE, { cache: ['redis:6'], db: ['redis:7', undefined, RATE] }, unpulled('db', RATE) + MORE],
     [RATE, { cache: ['redis'], db: ['redis:latest', undefined, RATE] }, unpulled('db', RATE)],
@@ -1915,14 +1916,15 @@ for (const [what, services, task, why] of [
   ['that of two services whose containers say so', [redis, java], { ...notPulled({ cache: { ...none, reason: NO_PLATFORM }, java: { ...none, reason: NO_PLATFORM } }), stoppedReason: 'Task failed to start' },
     `Task failed to start; ${noVersion('cache', 'redis')}; ${noVersion('java', IBM)}`],
   ['that of a service whose container says so, cut off', [redis, java], notPulled({ cache: none, java: { ...none, reason: NO_PLATFORM.slice(0, -10) } }), noVersion('java', IBM)],
-  // As Fargate shows each container's image, and a digest once it has been pulled.
-  ['that of the one service whose image was not pulled', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM } }), noVersion('java', IBM)],
-  ['that of two of three services', [redis, { ...redis, id: 'db', ports: [] }, java], notPulled({ cache: { ...none, image: 'redis' }, db: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM } }),
+  // Fargate shows a digest of such an image too, that of its list: seen live on 2026-12-27.
+  ['its one service\'s, which has a digest', [java], notPulled({ java: { ...none, image: IBM, imageDigest: 'sha256:2' } }), noVersion('java', IBM)],
+  ['that of one of two services, which both have a digest', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM, imageDigest: 'sha256:2' } }),
+    `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
+  ['that of one of two services, of which one has a digest', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM } }),
     `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
   // Its container has another reason: that is no doubt about whose image it is.
-  ['that of the one service whose image was not pulled, and which has another reason too', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM, reason: 'ResourceInitializationError: unable to pull secrets' } }),
+  ['its one service\'s, which has another reason too', [java], notPulled({ java: { ...none, image: IBM, reason: 'ResourceInitializationError: unable to pull secrets' } }),
     `${noVersion('java', IBM)}; java: ResourceInitializationError: unable to pull secrets`],
-  ['none of its services\', which were all pulled', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM, imageDigest: 'sha256:2' } }), NO_PLATFORM],
   // ECS tells of one image, and hadn't come to the other's. A list has it already.
   ['that of a service whose container says so, while another\'s was not pulled either', [redis, java], notPulled({ cache: { ...none, image: 'redis' }, java: { ...none, image: IBM, reason: NO_PLATFORM } }),
     `${noVersion('java', IBM)}; other images weren't pulled either and may be wrong too`],

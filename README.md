@@ -195,7 +195,7 @@ jobs:
   version:
   - If it is published for a list of architectures without `arm64`, the job fails before
     its first step, with a message that says so. AWS doesn't say which image it is, so with
-    several services the message lists each one whose image wasn't pulled.
+    several services the message lists them all.
   - An image built for `x64` only, with no such list, can't be told: AWS may start it all
     the same, and it stops at once. With a health check, the job fails before its first
     step, and the message says that the image *may* have no `arm64` version. **Without one,
