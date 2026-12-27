@@ -54,7 +54,7 @@ Passing a **service job** that GitHub has already assigned from the launcher to 
 _Avoid_: reassignment, takeover
 
 **Patched runner**:
-GitHub's runner with our patch, which can accept a **service job** in the launcher and run it in the job's own task. Each build of it is a version, and a published version never changes.
+GitHub's runner with our patch, which can accept a **service job** in the launcher and run it in the job's own task. Each build of it is a version, which serves both architectures, and a published version never changes.
 _Avoid_: custom runner, fork
 
 **Live version**:

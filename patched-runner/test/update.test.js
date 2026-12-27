@@ -6,6 +6,8 @@
 const { describe, test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const { createUpdate } = require('../update.js');
 const { createProof } = require('../prove.js');
 const { skip, startEmulator } = require('../../test/aws-emulator.js');
@@ -154,6 +156,8 @@ for (const [what, broken, step] of [
   ['a bucket that can\'t be read', 'list', 'decide'],
   ['a patch that doesn\'t apply', 'source', 'patch'],
   ['a failed test', 'test', 'test'],
+  ['a test that fails on x64 alone', 'test on x64', 'test'],
+  ['a test that fails on arm64 alone', 'test on arm64', 'test'],
   ['a failed build', 'build', 'build'],
   ['a failed upload', 'publish', 'publish'],
 ]) {
@@ -165,6 +169,21 @@ for (const [what, broken, step] of [
     assert.ok(!w.ran.includes('live') && !w.ran.includes('clean'));
   });
 }
+
+test('the workflow tests on a native machine of each architecture, on a pull request and in the update, and publishes only if both pass', () => {
+  const workflow = fs.readFileSync(path.join(__dirname, '../../.github/workflows/patched-runner.yml'), 'utf8');
+  const job = (name) => workflow.split(/^ {2}(?=[a-z-]+:$)/m).find((j) => j.startsWith(`${name}:\n`));
+  for (const [name, suite] of [['pull-request', 'build.sh test'], ['test', 'make runner-test']]) {
+    const text = job(name);
+    assert.ok(text.includes(suite), name);
+    const machines = [...text.matchAll(/- arch: (\S+)\n +runner: (\S+)\n/g)].map(([, arch, runner]) => [arch, runner]);
+    assert.deepEqual(machines, [['x64', 'ubuntu-latest'], ['arm64', 'ubuntu-24.04-arm']], name);
+    assert.match(text, /\n {4}runs-on: \$\{\{ matrix\.runner \}\}\n/, name);
+    assert.doesNotMatch(text, /continue-on-error/, name);
+  }
+  // GitHub calls a job with a matrix a success only if each of its machines is one.
+  assert.match(job('publish'), /needs\.test\.result == 'success'/);
+});
 
 test('a failed proof leaves the live version alone and clears the candidate, and the next run proves the same version again without building it', async () => {
   const w = setup({ proof: () => failed('proof failed') });
@@ -248,15 +267,15 @@ describe('on the real bucket', { skip, concurrency: 2 }, () => {
   };
   const pointer = async (b, key) => ((await b.keys()).includes(key) ? (await b.read(key)).trim() : undefined);
 
-  test('the first update takes over from a version made by hand, which has no record of its release and is in no entry', async () => {
+  test('the first update takes over from a version made by hand, which has no record of its release and no arm64 archive, and is in no entry', async () => {
     const byHand = '2.340.0-f907751448b2';
     const { b, w } = await real({ proof: async () => ({ status: await pointer(b, 'candidate') === NEW ? 0 : 1, stdout: '' }) });
-    await b.published(byHand);
+    await b.publishedForX64(byHand);
     await b.put('live', `${byHand}\n`);
     const r = await run(w);
     assert.deepEqual([r.next, r.failed], ['build', []], r.say);
     assert.deepEqual([await pointer(b, 'live'), await pointer(b, 'candidate')], [NEW, undefined]);
-    assert.deepEqual(JSON.parse(await b.read(`versions/${NEW}/release.json`)), { release: '2.340.0', commit: 'c'.repeat(40), sha256: 'd'.repeat(64) });
+    assert.deepEqual(JSON.parse(await b.read(`versions/${NEW}/release.json`)), { release: '2.340.0', commit: 'c'.repeat(40), sha256: { x64: 'd'.repeat(64), arm64: 'e'.repeat(64) } });
     // Our files changed, so it needed help; the version to go back to is kept.
     assert.match((await b.publish('record')).stdout, new RegExp(`^\\S+ ${NEW} replaced=${byHand} by=update helped=yes\n$`));
     assert.ok((await b.keys()).includes(`versions/${byHand}/launcher.tar.gz`));

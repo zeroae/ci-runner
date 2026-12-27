@@ -161,8 +161,8 @@ each built and smoke-tested on its own native runner.
 
 ### Services on Fargate
 
-A job on `ci-fargate-spot` or `ci-fargate`, on `x64`, can declare `services:`
-if its `runs-on` also carries the label `ci-services`:
+A job on `ci-fargate-spot` or `ci-fargate`, on `x64` or `arm64`, can declare
+`services:` if its `runs-on` also carries the label `ci-services`:
 
 ```yaml
 jobs:
@@ -190,6 +190,17 @@ jobs:
   images at `public.ecr.aws/docker/library/`: Docker Hub limits how many images
   an address may pull without an account. Image and ports take expressions, and a
   service whose image is empty is left out.
+- **On `arm64`** the same `services:` work, with every setting below: of an image
+  published for both architectures, each job gets its own. An image needs an `arm64`
+  version:
+  - If it is published for a list of architectures without `arm64`, the job fails before
+    its first step, with a message that says so. AWS doesn't say which image it is, so with
+    several services the message lists them all.
+  - An image built for `x64` only, with no such list, can't be told: AWS may start it all
+    the same, and it stops at once. With a health check, the job fails before its first
+    step, and the message says that the image *may* have no `arm64` version. **Without one,
+    the job goes on without that service**, as with any service that stops. That
+    service's log, in the stack's log group, then says `exec format error`.
 - **`env:`** takes the same expressions as on EC2, `${{ secrets.X }}` included,
   and each value arrives exactly as written, to that service only. The values
   are kept in a secret that is deleted soon after the job, and we write them to no
@@ -302,12 +313,11 @@ A page that a step writes and nginx serves:
           curl -fsS localhost     # hello
 ```
 
-Not supported: any other option under `options`, host folders under `volumes`, and
-`credentials` of a service, UDP, a service named `runner`,
-`container:` and `arm64`. A job that uses one fails before its first
-step; run it on `ci-spot` or `ci-ondemand`, where services run in Docker and
+Not supported: any other option under `options`, host folders under `volumes`,
+`credentials` of a service, UDP, a service named `runner` and `container:`. A job that
+uses one fails before its first step; run it on `ci-spot` or `ci-ondemand`, where services run in Docker and
 `ci-services` changes nothing. Without the label, a Fargate job that declares
-`services:` fails on the missing Docker daemon.
+`services:` fails too, with a message that says to add it.
 
 **Deploy jobs** keep their AWS access as before (typically GitHub OIDC into the
 repo's own role). A trust policy that pins `runner_environment: github-hosted`

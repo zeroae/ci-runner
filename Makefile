@@ -59,16 +59,16 @@ RUNNER = STACK=$(STACK) PROFILE=$(PROFILE) REGION=$(REGION) patched-runner/publi
 # read it from the environment, as it can also be the JSON of `build.sh release`.
 export RELEASE ?=
 
-runner-test: ## Run the patched runner's tests, and GitHub's own suite with ours in it (needs Docker, about 4 minutes); RELEASE=2.339.1 for that release
+runner-test: ## Run the patched runner's tests, and GitHub's own suite with ours in it, for this machine's architecture only (needs Docker, about 4 minutes); RELEASE=2.339.1 for that release
 	node --test patched-runner/test/*.test.js
 	patched-runner/build.sh test "$$RELEASE"
 
-runner-build: ## Build the patched runner into build/patched-runner/<version> (needs Docker); RELEASE=2.339.1 for that release
+runner-build: ## Build the patched runner for both architectures into build/patched-runner/<version> (needs Docker); RELEASE=2.339.1 for that release
 	patched-runner/build.sh build "$$RELEASE"
 
 # The release is looked up once, so that what was tested is what is published.
 # No $(MAKE) here: `make -n` runs a line that has it, and would publish.
-runner-publish: ## Test, build and publish the patched runner, which nobody uses until it is the candidate or live; RELEASE=2.339.1 for that release
+runner-publish: ## Test the patched runner for this machine's architecture only, then build it for both and publish it. Nobody uses it until it is the candidate or live; RELEASE=2.339.1 for that release
 	node --test patched-runner/test/*.test.js
 	RELEASE=$$(patched-runner/build.sh release "$$RELEASE") && export RELEASE \
 	  && patched-runner/build.sh test "$$RELEASE" && $(RUNNER) publish

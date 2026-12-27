@@ -644,8 +644,8 @@ its own idle exit, is unchanged; only the task definitions use the wrapper.
 runbook's "Run a task by hand".
 
 **The hook.** `fargate/hook.js` tells a job that asks for a container what to
-change: add `ci-services` for `services:` on `x64`, and use `ci-spot` or
-`ci-ondemand` for `services:` on `arm64`, `container:` and Docker actions. It is a
+change: add `ci-services` for `services:`, and use `ci-spot` or
+`ci-ondemand` for `container:` and Docker actions. It is a
 GitHub container hook: with `ACTIONS_RUNNER_CONTAINER_HOOKS` set, the runner
 calls it in place of Docker, and only for a job that asks for a container. What
 the runner sends, read in its source at 2.339.1 (`ContainerHookManager.cs` and its
@@ -711,6 +711,7 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
   ordinary `RunTask` without a task definition and a command; `readJob(ms)` reads
   the job from GitHub within that time; `remaining` gives the milliseconds the launcher has left.
+- `arch` is the job's architecture, `x64` or `arm64` ("The job's architecture", below).
 - `capacity` is the job's capacity label, and `other` the other Fargate one, if the
   job's vCPUs fit that one's whole budget. `retrying` is told of each new attempt after
   a lack of capacity, for the log.
@@ -742,10 +743,11 @@ What it does, in order:
    launch, which is retried: on the live version its proof would prove nothing.
    Then it fetches the version's `launcher.tar.gz`, unless this copy of the
    launcher has it unpacked already, and removes the versions that the pointers,
-   as this copy last read them, no longer name.
+   as this copy last read them, no longer name. For an `arm64` job it also looks whether
+   the version has an `arm64` archive. One that can't be looked for fails the launch too.
 2. Starts the patched runner in a private folder under `/tmp`, removed when the
-   call ends, with an environment of `PATH`, `HOME`, `TMPDIR`, `CI_HANDOFF_DIR` and
-   one .NET setting: no AWS credentials.
+   call ends, with an environment of `PATH`, `HOME`, `TMPDIR`, `CI_HANDOFF_DIR`,
+   `CI_TASK_ARCH` and one .NET setting: no AWS credentials.
 3. Reads the job's services as GitHub evaluated them. `refusal()` is the one place
    that decides what isn't supported: it returns the message the job is failed
    with, which names the service and the setting, never a value. A setting it
@@ -760,7 +762,7 @@ What it does, in order:
    that holds a secret.
 4. Creates the **job stack** and waits for it, about 10 s.
 5. Writes the job's secret (below). The runner's entry holds the assignment, the
-   runner's configuration, and a link to `task.tar.gz`, signed for 15 minutes.
+   runner's configuration, and a link to the task's archive, signed for 15 minutes.
 6. Checks that GitHub still has the job in progress on this runner, then calls
    `RunTask`. A job cancelled by then gets no task. If ECS has no capacity, it does
    this step again for up to 5 minutes ("Waiting for capacity", below).
@@ -784,6 +786,30 @@ What it does, in order:
    first step: its services, or its wait for them, would go on. If it can't, the
    job's log line says why in `unstopped`, and the sweeper stops the task 2 hours
    after its start.
+
+**The job's architecture.** The launcher and its patched runner are `x64`, and the task has
+the job's own. `ARCHES` in `functions/services.js` holds what differs: ECS's name for it,
+and the task's archive, `task.tar.gz` or `task-arm64.tar.gz`. The patched runner is told
+it in `CI_TASK_ARCH`, for a service's `env:` that reads `runner.arch`. The images aren't
+chosen here: ECS takes from each the version for the task's architecture, and the
+launcher never asks a registry. All else is one path, so both architectures share a
+capacity's budget and waiting line, and the wait for capacity.
+
+- **A version with no `arm64` archive**, as after a rollback to one made before there was
+  any, still runs `x64` jobs. An `arm64` one is accepted and then failed, with a message
+  that says not to change the workflow. The launcher looks for the archive with a `HEAD`,
+  which its `s3:GetObject` and `s3:ListBucket` cover, before the job is accepted, so a
+  look that fails costs only a retry.
+- **An image with no `arm64` version**, as measured in
+  [#95](https://github.com/zeroae/ci-runner/issues/95#issuecomment-8057867665):
+
+  | The image | What ECS shows | The message |
+  |---|---|---|
+  | published for a list of architectures without `arm64` | `does not contain descriptor matching platform` as the task's reason, with neither the image nor the container: the kind `platform` in `KINDS` | names the image if the job has one service or a container shows the reason, else lists every service. An `imageDigest` clears none: ECS shows one of this image too, that of its list (seen live on 2026-12-27) |
+  | built for `x64` only, with no list | the service ends with exit code 255, which any program may; its log says `exec format error`, and the launcher may not read that | gives the exit code, and says that the image may have no `arm64` version (`exitOf()`), unless ECS gives a reason or had shown the service as healthy. Nor is it said of code 0, or of 137 and 143, a signal's: that program ran, or ECS stopped it |
+
+  The second fails the job only if the service has a health check. Else the job starts
+  without its service. On `x64` no message speaks of `arm64`, and AWS's words stay as they are.
 
 **Waiting for capacity.** Fargate, Spot above all, may have no capacity for a while.
 GitHub never queues an accepted job again, so the launcher waits it out.
@@ -901,10 +927,15 @@ log stream, made of the region, the log group and the stream only.
 - Fargate gives the reason of a failed pull for the task alone (seen live on 2026-12-27).
   `withPullReason()` finds the service by the image that the reason names, in full or by its
   repository, among those without an `imageDigest`, which ECS shows of an image that was
-  pulled. If only the repository is named and several have it, or the reason names none, so
-  that it may be about the runner's own, the message says "maybe" and lists the services.
+  pulled. For an image without the task's architecture ECS shows one too, that of its list,
+  so there any service's image may be it. If only the repository is named and several have
+  it, or the reason names none, so that it may be about the runner's own, the message says
+  "maybe" and lists the services.
+  An image with no `arm64` version is never the runner's, which is published for both
+  architectures, so there the message has no "maybe" ("The job's architecture", above).
   AWS tells of only one image: if another service's has no `imageDigest` either, the
-  message says that other images may be wrong too. ECS may just not have come to it.
+  message says that other images may be wrong too, unless it lists them all already. ECS
+  may just not have come to it.
   ECS tries the pull again for over a minute before it stops the task for a wrong tag.
 - One without a health check that exits is left out, since it may be a one-off that
   prepares files. If ECS gives a reason, such as `OutOfMemoryError`, it is told of, with
@@ -992,7 +1023,7 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
 **The task** has the tags, size, network, disk and environment of an ordinary
 one, so the budgets, the sweeper and the reclaim report find it the same way.
 Its `runner` container's first process is a short script (`START`) that caps
-cargo's jobs through the image's wrapper, downloads and unpacks `task.tar.gz` over
+cargo's jobs through the image's wrapper, downloads and unpacks the task's archive over
 the image's own runner, and turns into `start.py`. The secret is only ever in that
 process's environment, and `start.py` drops it, so a step finds it in no process.
 That is why the wrapper doesn't stay around, and why the task has no init process,
@@ -1199,8 +1230,8 @@ prove or roll back the patched runner" has the commands.
   `HandoffL0.cs`, inside GitHub's own suite.
 - **`start.py`** and **`hook.js`** run in the task (below).
 - **`build.sh`** makes a version, of GitHub's newest full release or of one it is
-  given. It asks GitHub for the release's commit and its x64 archive's SHA-256,
-  and checks both. It also says whether `main` has newer ones of the files that decide
+  given. It asks GitHub for the release's commit and the SHA-256 of its x64 and arm64
+  archives, and checks them all. A machine of either architecture builds both. It also says whether `main` has newer ones of the files that decide
   a version. **`publish.sh`** publishes a version, which moves no pointer,
   and moves the pointers.
 - **`prove.js`** proves a version, **`update.js`** decides what the weekly
@@ -1208,23 +1239,29 @@ prove or roll back the patched runner" has the commands.
   below). **`github.js`** holds their calls to GitHub.
 - **`.github/workflows/patched-runner.yml`** runs the update on `main`. On a pull
   request that touches `patched-runner/` or the workflow, it runs the scripts'
-  tests and GitHub's suite, and builds. For the other files it watches (the
+  tests and GitHub's suite, and builds, all on a native machine of each architecture. For the other files it watches (the
   Makefile, the S3 emulator's), it runs only the scripts' tests, so a GitHub
   release that our patch doesn't fit can't fail them.
 
-**A version** is two archives, because the listener runs without the worker and
-is a quarter of the size, and a record of the release. Everything in the archives
+**A version** serves both architectures: an archive for the launcher, which is `x64`,
+one for the task on each architecture, and a record of the release they all come from.
+The launcher has its own because the listener runs without the worker and is a quarter
+of the size. Each architecture has its own listener, built for it. Everything in the archives
 is GitHub's own build, but for our `Runner.Listener.dll` and `handoff/`:
 
 | Object in `RunnerBucketName` | Holds |
 |---|---|
 | `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
-| `versions/<version>/task.tar.gz` (142 MB) | GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
-| `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256}`, the last of the x64 archive. `build.sh` takes this JSON in place of a release, and then builds from exactly that. The versions made before the weekly update have none |
+| `versions/<version>/task.tar.gz` (142 MB) | for a task on `x64`: GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
+| `versions/<version>/task-arm64.tar.gz` (92 MB) | the same for a task on `arm64`. The versions made before service jobs could use `arm64` have none; they are published all the same, and serve `x64` |
+| `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256: {x64, arm64}}`, the last of GitHub's archives. `build.sh` takes this JSON in place of a release, and then builds from exactly that. It refuses a record whose `sha256` is one string: that version has no `arm64` archive, and only the commit that made it builds it again. The versions made before the weekly update have none |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab`. Its metadata holds what the record says of it (below) |
 | `candidate` | the same for the version under test. There is no such object when nothing is |
 | `refused/<version>` | nothing: the mark itself says that someone rolled back from this version. `publish.sh live` writes it when a person goes to an older GitHub release or, of the same release, to a version published earlier or live before. The first move forward after a rollback writes none; a second one, to a version of the same release that was live before and isn't refused itself, marks the version it leaves |
 | `record/<number>` | one entry per time a version went live, from `000001`. JSON: `{version, replaced, at, by}`, where `by` is `person` or `update`, and `replaced` is `none` for a first version. An entry that can't be written is a warning, since the version is live by then. The next change of version adds it from the pointer's metadata, and until then no old version is removed |
+
+`launcher.tar.gz` goes up last, so a version that has it is whole, and any other is an
+upload that stopped halfway: it can be neither live nor the candidate.
 
 **Its name** is `<release>-<hash>`. The hash covers our own files that decide what
 it holds (`listener.patch`, `start.py`, `hook.js` and `build.sh`) and nothing of
@@ -1237,16 +1274,31 @@ about 1.5 s (ten copies, 2026-12-24: 1.5 to 1.9 s) and 410 MB of memory.
 **Proving a version.** `patched-runner/prove.js <version>` starts the canary
 repo's proof job, waits for the run it started, and ends with status 0 and the
 line `proof passed`, or with status 1 and the line `proof failed`; the reason goes
-to the error output. It moves no pointer: make the version the candidate first. A job that
-hasn't finished 20 minutes after its start, its wait for a runner included, is
-cancelled and has failed. If GitHub still has it `queued` by then, the reason is that it
-never got a runner, and the workflow hands that on (`runner=none`), so that the update's
+to the error output. It moves no pointer: make the version the candidate first.
+
+That run has a job for each architecture, and both must pass. Both must finish within 20
+minutes of the start, their wait for a runner included; otherwise the run is cancelled,
+with both jobs, and the proof has failed. If GitHub still has one of them `queued` by
+then, the reason is that it never got a runner, and names its architecture if the other
+job did get one. The workflow hands that on (`runner=none`), so that the update's
 issue says that the version need not be at fault: the job may have waited for the
-capacity. A version whose runner can't take a job leaves it `queued` too.
+capacity. It isn't handed on if the other job failed, since that may be the version's
+fault. A version whose runner can't take a job leaves it `queued` too.
+
+**The two jobs share the budget** of `ci-fargate` (`FargateVcpuCap`, 8 vCPUs) and its one
+waiting line. Each takes 2 vCPUs, so they run at the same time if 4 are free. If only 2
+are, the second waits until the first one's task has stopped. A job has 10 minutes once it
+has a runner, and the one that waited has what is left of the 20.
+
+**An old copy of the workflow**, which knows only `x64`, would pass by itself. So after a
+run that passed, `prove.js` reads its jobs, and fails the proof unless one with the label
+`x64` succeeded and one with `arm64`. If there is none, it says to copy the workflow again. If
+there is one that was skipped or failed, which a run can pass with, it says how that one
+ended. The App may read this already. Nothing tells an old copy that has both jobs and differs in something else.
 
 `prove.js cancel` is the second step of the workflow's `prove` job, and runs unless the
-proof passed. It cancels a job that the proof left: this run was cancelled, or GitHub's
-answer to the start got lost. GitHub signals only a step's own process, and gives it 10
+proof passed. It cancels the run that the proof left, with both jobs: this run was
+cancelled, or GitHub's answer to the start got lost. GitHub signals only a step's own process, and gives it 10
 seconds, so the proof can't do this itself. The proof saves its run's id under
 `RUNNER_TEMP`, and sends along this run's id and attempt, which the proof workflow shows
 in its run's name. `cancel` finds the run by either, waits 60 s for the ordinary
@@ -1256,12 +1308,13 @@ GitHub gives a cancelled job, and leaves the jobs of other runs alone.
 Since this repo's logs are public, `prove.js` prints no link, no
 name of the canary repo, and nothing that GitHub answers but the status.
 
-The proof job is the workflow
+The proof job, one for each architecture, is the workflow
 [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml), which the
 canary repo holds a copy of on its `main`. It is a service job on `ci-fargate`, so
 that a Spot reclaim can't fail it. It passes only if:
 
 - `CI_RUNNER_VERSION` is the version under test;
+- `runner.arch` and `uname -m` are both of the job's own architecture;
 - its service, a Postgres with a health check, takes a connection as soon as the steps
   start. Nothing tries again, so a job that didn't wait for its services can fail;
 - the password from the canary repo's secret `POSTGRES_PASSWORD`, which the service got
@@ -1293,8 +1346,8 @@ credential hold it:
 | `find` | finds the release, and names the version it makes with our files | none |
 | `decide` | stops the run if `main` has newer files of ours. Else looks at the bucket: the version is live or refused (nothing more happens, but a candidate that still names it is cleared), published but not live (it is proved again), or new | publishing role |
 | `patch` | applies the patch | none |
-| `test` | the scripts' tests, and GitHub's suite with ours in it | none |
-| `build` | builds the version | none |
+| `test` | the scripts' tests, and GitHub's suite with ours in it, on a native machine of each architecture. It passes only if both do. Like `patch` and `build`, it is skipped for a version that is published already, by hand too | none |
+| `build` | builds the version, for both architectures | none |
 | `publish` | uploads it, unless an earlier run did, and makes it the candidate | publishing role |
 | `prove` | runs `prove.js`, and `prove.js cancel` unless that passed | the proof's App |
 | `live` | puts it live, only after a passed proof, and only if `main` still has the same files of ours and no newer GitHub release is live, unless a person named this one | publishing role |
@@ -1379,7 +1432,8 @@ with `CI_HANDOFF_DIR` naming an empty folder, and with
 `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` where there is no ICU, as in Lambda.
 The runner's root is the folder that holds `bin/`: it writes `.runner`,
 `.credentials` and `.credentials_rsaparams` there, so each job needs its own
-root. It never starts a worker. The two sides talk through files in the folder:
+root. `CI_TASK_ARCH`, `x64` or `arm64`, tells it the architecture of the job's task, for
+`runner.arch` (below). It never starts a worker. The two sides talk through files in the folder:
 
 | File | Written by | Meaning |
 |---|---|---|
@@ -1399,7 +1453,16 @@ In `services`, GitHub's evaluator has run, with the contexts the worker gives
 it. A service's `env:` may read `runner` and `github.workspace`, so the patch fills
 them in as the task's runner will: `/home/runner` and `/opt/hostedtoolcache` are
 written into `Handoff.cs`, and must follow `START` and the image. A missing value
-would evaluate to an empty string without an error. `container` says whether the job declares `container:`. `ports` are as
+would evaluate to an empty string without an error.
+
+`runner.arch` is the one that the launcher must give, since its own architecture can
+differ from the task's: with `CI_TASK_ARCH=arm64` it is `ARM64`, with `x64` it is `X64`.
+Without the variable, or with an empty one, it is the architecture of the listener
+itself. Any other value, `ARM64` too, is an `error` in `services` that names it, whether
+or not the job reads `runner.arch`. A version from before the variable ignores it. The
+launcher always sets it.
+
+`container` says whether the job declares `container:`. `ports` are as
 declared (`6379:6379` or `6379`). `env` is an object of strings, `volumes` a list,
 and `options`, `entrypoint` and `command` are the strings the job gives, not split.
 Each of these five is there only if the service sets it, so a launcher that

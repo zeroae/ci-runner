@@ -32,8 +32,10 @@ const DOCKER = `#!/bin/bash
 echo "$*" >> "$(dirname "$0")/ran"
 for a; do case $a in *:/runner) src=\${a%:/runner} ;; esac; done
 [[ "$*" != *'dev.sh test'* || ! -e $(dirname "$0")/tests-fail ]] || exit 1
+for a; do case $a in -p:PackageRuntime=*) runtime=\${a#*=} ;; esac; done
+[[ -n $runtime && ! -e $(dirname "$0")/no-$runtime ]] || exit 0
 mkdir -p "$src/_layout/bin"
-cp "$src/listener.cs" "$src/_layout/bin/Runner.Listener.dll"
+echo "$(cat "$src/listener.cs") for $runtime" > "$src/_layout/bin/Runner.Listener.dll"
 `;
 
 // GitHub with these releases, the first of them the newest full one.
@@ -56,16 +58,23 @@ function setup(...releases) {
   // Oldest first, as their commits came.
   for (const r of [...releases].reverse()) {
     const commit = sh(upstream, `echo ${r.listener || 'theirs'} > listener.cs; echo ${r.name} > version; git add -A; git commit -qm ${r.name}; git tag v${r.name}; git rev-parse HEAD`, git);
-    const root = temp('archive-');
-    sh(root, 'mkdir bin; cd bin; echo stock > Runner.Listener.dll; touch Runner.Listener Runner.Listener.runtimeconfig.json Lib.dll Runner.Worker.dll; echo \'{"targets":{"net8.0":{"Runner.Listener/1":{"runtime":{"Runner.Listener.dll":{}}},"Lib/1":{"runtime":{"lib/Lib.dll":{}}}}}}\' > Runner.Listener.deps.json');
-    const file = `actions-runner-linux-x64-${r.name}.tar.gz`;
-    const archive = execFileSync('tar', ['-czf', '-', '-C', root, '.']);
-    const about = { tag_name: `v${r.name}`, prerelease: !!r.prerelease, draft: false, assets: [{ name: `actions-runner-osx-x64-${r.name}.tar.gz`, digest: `sha256:${'0'.repeat(64)}` }, { name: file, digest: r.digest === undefined ? `sha256:${sha256(archive)}` : r.digest }] };
+    const assets = [{ name: `actions-runner-osx-x64-${r.name}.tar.gz`, digest: `sha256:${'0'.repeat(64)}` }];
+    const sums = {};
+    for (const arch of ['x64', 'arm64']) {
+      if (arch === r.lacks) continue;
+      const root = temp('archive-');
+      sh(root, `mkdir bin; cd bin; echo stock > Runner.Listener.dll; echo ${arch} > Runner.Listener; touch Runner.Listener.runtimeconfig.json Lib.dll Runner.Worker.dll; echo '{"targets":{"net8.0":{"Runner.Listener/1":{"runtime":{"Runner.Listener.dll":{}}},"Lib/1":{"runtime":{"lib/Lib.dll":{}}}}}}' > Runner.Listener.deps.json`);
+      const file = `actions-runner-linux-${arch}-${r.name}.tar.gz`;
+      const archive = execFileSync('tar', ['-czf', '-', '-C', root, '.']);
+      sums[arch] = sha256(archive);
+      assets.push({ name: file, digest: arch === r.noChecksum ? null : `sha256:${sums[arch]}` });
+      put(`https://github.com/actions/runner/releases/download/v${r.name}/${file}`, archive);
+    }
+    const about = { tag_name: `v${r.name}`, prerelease: !!r.prerelease, draft: false, assets };
     put(`${API}/releases/tags/v${r.name}`, about);
     if (!r.prerelease) put(`${API}/releases/latest`, about);
     put(`${API}/commits/v${r.name}`, { sha: r.commit || commit });
-    put(`https://github.com/actions/runner/releases/download/v${r.name}/${file}`, archive);
-    made[r.name] = { release: r.name, commit, sha256: sha256(archive) };
+    made[r.name] = { release: r.name, commit, sha256: sums };
   }
   fs.writeFileSync(path.join(bin, 'web.json'), JSON.stringify(web));
   const env = {
@@ -85,7 +94,7 @@ function ok(r) {
 }
 const inArchive = (file, name) => execFileSync('tar', ['-xzOf', file, `./${name}`], { encoding: 'utf8' });
 
-test('it takes GitHub\'s newest full release, and says which commit and archive that is', () => {
+test('it takes GitHub\'s newest full release, and says which commit and archives that is', () => {
   const g = setup({ name: '2.341.0', prerelease: true }, { name: '2.340.0' }, { name: '2.339.1' });
   assert.deepEqual(JSON.parse(ok(g.build('release'))), g.made['2.340.0']);
   assert.match(ok(g.build('version')), /^2\.340\.0-[0-9a-f]{12}$/);
@@ -117,14 +126,26 @@ test('the hash in a version\'s name covers our own files, and not the release', 
   }
 });
 
-test('a version holds GitHub\'s archive with our listener, and the record of its release', () => {
+test('a version holds a task archive for each architecture and the launcher\'s, which is x64, and the record of their release', () => {
   const g = setup({ name: '2.340.0' });
   const dir = ok(g.build('build'));
   assert.equal(path.basename(dir), ok(g.build('version')));
-  assert.deepEqual(fs.readdirSync(dir).sort(), ['launcher.tar.gz', 'release.json', 'task.tar.gz']);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['launcher.tar.gz', 'release.json', 'task-arm64.tar.gz', 'task.tar.gz']);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'release.json'))), g.made['2.340.0']);
-  for (const f of ['launcher.tar.gz', 'task.tar.gz']) assert.equal(inArchive(path.join(dir, f), 'bin/Runner.Listener.dll'), 'ours\n', f);
-  assert.equal(inArchive(path.join(dir, 'task.tar.gz'), 'handoff/hook.js'), fs.readFileSync(path.join(FILES, 'hook.js'), 'utf8'));
+  for (const [f, arch] of [['launcher.tar.gz', 'x64'], ['task.tar.gz', 'x64'], ['task-arm64.tar.gz', 'arm64']]) {
+    // GitHub's own program, and our listener built for it.
+    assert.equal(inArchive(path.join(dir, f), 'bin/Runner.Listener'), `${arch}\n`, f);
+    assert.equal(inArchive(path.join(dir, f), 'bin/Runner.Listener.dll'), `ours for linux-${arch}\n`, f);
+    if (f === 'launcher.tar.gz') continue;
+    for (const ours of ['start.py', 'hook.js']) assert.equal(inArchive(path.join(dir, f), `handoff/${ours}`), fs.readFileSync(path.join(FILES, ours), 'utf8'), f);
+  }
+});
+
+test('an architecture whose listener isn\'t built gets no other one\'s, and there is no version', () => {
+  const g = setup({ name: '2.340.0' });
+  fs.writeFileSync(path.join(g.bin, 'no-linux-arm64'), '');
+  assert.notEqual(g.build('build').status, 0);
+  assert.ok(!g.left().includes(ok(g.build('version'))));
 });
 
 test('the record of a release builds the same version again, with nothing looked up', () => {
@@ -142,7 +163,9 @@ test('nothing is built from another commit or another archive than the release\'
   const good = g.made['2.340.0'];
   for (const [bad, why] of [
     [{ ...good, commit: 'a'.repeat(40) }, /v2\.340\.0 is now .*, not a{40}/],
-    [{ ...good, sha256: 'b'.repeat(64) }, /checksum/],
+    [{ ...good, sha256: { ...good.sha256, x64: 'b'.repeat(64) } }, /linux-x64-2\.340\.0\.tar\.gz: FAILED/],
+    [{ ...good, sha256: { ...good.sha256, arm64: 'b'.repeat(64) } }, /linux-arm64-2\.340\.0\.tar\.gz: FAILED/],
+    [{ ...good, sha256: { x64: good.sha256.x64 } }, /a release needs .* x64 and arm64/],
     [{ ...good, commit: undefined }, /a release needs/],
     [{ ...good, release: '../2.340.0' }, /a release needs/],
   ]) {
@@ -150,14 +173,31 @@ test('nothing is built from another commit or another archive than the release\'
     assert.notEqual(r.status, 0);
     assert.match(r.stderr, why);
   }
-  assert.deepEqual(g.left().filter((f) => f !== 'src'), []);
+  assert.ok(!g.left().some((f) => f.startsWith('2.340.0-')));
 });
 
-test('a release without GitHub\'s checksum of the archive is refused', () => {
-  const g = setup({ name: '2.340.0', digest: null });
-  const r = g.build('build');
+test('a release that lacks one architecture\'s archive, or its checksum, is refused, and it says which', () => {
+  for (const arch of ['x64', 'arm64']) {
+    for (const what of ['lacks', 'noChecksum']) {
+      const g = setup({ name: '2.340.0', [what]: arch });
+      for (const command of ['release', 'build']) {
+        const r = g.build(command);
+        assert.notEqual(r.status, 0);
+        assert.match(r.stderr, new RegExp(`GitHub's 2\\.340\\.0 has no ${arch} archive with a checksum`));
+        assert.equal(r.stdout, '');
+      }
+      assert.deepEqual(g.left(), []);
+    }
+  }
+});
+
+test('the record of a version from before there was an arm64 archive is refused, and it says where to build that one', () => {
+  const g = setup({ name: '2.340.0' });
+  const { release, commit, sha256: sums } = g.made['2.340.0'];
+  const r = g.build('build', JSON.stringify({ release, commit, sha256: sums.x64 }));
   assert.notEqual(r.status, 0);
-  assert.match(r.stderr, /a release needs/);
+  assert.match(r.stderr, /from before versions had an arm64 archive.*check out the commit/);
+  assert.deepEqual(g.left(), []);
 });
 
 test('a patch that doesn\'t apply, or a test that fails, ends in failure', () => {

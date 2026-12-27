@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 'use strict';
 // Proves a version of the patched runner with a real service job: starts the
-// canary repo's proof job (patched-runner-proof.yml), waits for that run, and
-// answers whether it passed.
+// canary repo's proof job (patched-runner-proof.yml) on each architecture, waits for
+// that run, and answers whether both passed.
 //
 //   prove.js <version>    make it the candidate first: publish.sh candidate <version>
 //   prove.js cancel       in the same job of a workflow, once a proof ended early:
-//                         cancel the job it started, if that still runs
+//                         cancel the jobs it started, if one still runs
 //
 // A proof ends with status 0 and the line `proof passed`, or with status 1 and the
 // line `proof failed`; why it failed goes to the error output. This repo's logs
@@ -21,14 +21,15 @@
 // start the job, and PROOF_CANARY_REPO, the canary repo's name without the org.
 // Of what GitHub gives every job, and a proof can do without: RUNNER_TEMP, where
 // it saves the started run's id for `cancel`, GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT,
-// which name that run in case the id never came, and GITHUB_OUTPUT, where a proof whose
-// job never got a runner puts `runner=none`.
+// which name that run in case the id never came, and GITHUB_OUTPUT, where a proof with
+// a job that never got a runner puts `runner=none`, unless the other job failed.
 const fs = require('node:fs');
 const path = require('node:path');
 const { ORG, VERSION, Failure, reason, createGitHub, fetchInTime, fetchWithin } = require('./github.js');
 
 const WORKFLOW_NAME = 'patched-runner-proof';
 const WORKFLOW = `${WORKFLOW_NAME}.yml`;
+const ARCHES = ['x64', 'arm64'];
 const POLL_MS = 10e3;
 // The wait for a runner included: a candidate that can't take a job leaves it queued.
 const LIMIT_MS = 20 * 60e3;
@@ -60,10 +61,48 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
     return false;
   }
 
-  // Whether the job still waits for a runner. If GitHub doesn't say, nothing is claimed.
-  async function neverStarted(run, token) {
-    const { jobs = [] } = await gh('reading whether the proof job started', 'GET', `${run}/jobs`, token).catch(() => ({}));
-    return jobs.length > 0 && jobs.every((j) => j.status === 'queued');
+  // The run's jobs, or none if GitHub doesn't say.
+  async function jobsOf(run, token) {
+    const { jobs } = await gh('reading the proof\'s jobs', 'GET', `${run}/jobs`, token).catch(() => ({}));
+    return Array.isArray(jobs) ? jobs : [];
+  }
+  const isOn = (arch) => (job) => (job.labels || []).includes(arch);
+
+  // A run passes if every job it has does. So each architecture must have had one, which
+  // an old copy of the workflow has not. A run also passes with a job that was skipped, or
+  // that failed under `continue-on-error`, so each must have succeeded itself. GitHub may
+  // still list one as unfinished just after the run's end.
+  async function needEachArch(end, run, token) {
+    let jobs;
+    while (!(jobs = await jobsOf(run, token)).length || jobs.some((j) => j.status !== 'completed')) {
+      if (now() >= end) throw new Failure('the run passed, but GitHub didn\'t say in time how its job on each architecture ended');
+      await sleep(POLL_MS);
+    }
+    const missing = ARCHES.filter((arch) => !jobs.some(isOn(arch)));
+    if (missing.length) throw new Failure(`no job ran on ${missing.join(' or ')}, so the canary repo's copy of the proof workflow is an old one: copy patched-runner/${WORKFLOW} there again`);
+    for (const arch of ARCHES) {
+      const own = jobs.filter(isOn(arch));
+      if (!own.some((j) => j.conclusion === 'success')) throw new Failure(`the run passed, but its proof job on ${arch} ended as ${own[0].conclusion}`);
+    }
+  }
+
+  // How far the jobs of a run got that is out of time. A job that still waits for a
+  // runner is `waited`, but not if the other one failed: that may be the version's fault.
+  // If GitHub doesn't say, nothing is claimed.
+  async function unfinished(run, token) {
+    const jobs = await jobsOf(run, token);
+    // The one architecture meant, unless it is all of them or GitHub didn't say.
+    const on = (some) => {
+      const arch = some.length < jobs.length && ARCHES.find((a) => some.some(isOn(a)));
+      return arch ? ` on ${arch}` : '';
+    };
+    const failed = jobs.filter((j) => j.status === 'completed' && j.conclusion !== 'success');
+    const queued = jobs.filter((j) => j.status === 'queued');
+    const late = queued.length ? queued : jobs.filter((j) => j.status !== 'completed');
+    return {
+      waited: queued.length > 0 && !failed.length,
+      why: `${failed.length ? `the proof job${on(failed)} failed, ` : ''}the proof job${on(late)} ${queued.length ? 'never got a runner in' : 'had not finished after'} 20 minutes`,
+    };
   }
 
   const needApp = () => need('PROOF_APP_ID', 'PROOF_APP_PRIVATE_KEY', 'PROOF_CANARY_REPO');
@@ -85,13 +124,13 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
     if (idFile) try { fs.writeFileSync(idFile, String(id)); } catch { /* the proof goes on */ }
     const run = `${repo}/actions/runs/${id}`;
     const conclusion = await conclusionBy(end, run, token);
-    if (conclusion === 'success') return;
+    if (conclusion === 'success') { await needEachArch(end, run, token); return; }
     if (conclusion) throw new Failure(`the proof job ended as ${conclusion}`);
-    const waited = await neverStarted(run, token);
+    const { waited, why } = await unfinished(run, token);
     // For the update's issue: a job that waited behind others is not the version's fault.
     if (waited && env.GITHUB_OUTPUT) try { fs.appendFileSync(env.GITHUB_OUTPUT, 'runner=none\n'); } catch { /* the log still says it */ }
     // Left alone, it could still take a runner.
-    throw new Failure(`the proof job ${waited ? 'never got a runner in' : 'had not finished after'} 20 minutes, and ${await cancelRun(run, token) ? 'was' : 'could not be'} cancelled`);
+    throw new Failure(`${why}, and ${await cancelRun(run, token) ? 'was' : 'could not be'} cancelled`);
   }
 
   function savedId() {

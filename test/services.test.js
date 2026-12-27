@@ -50,6 +50,7 @@ const running = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING', containers: [
 // Where a service's own log opens in the CloudWatch console, which writes / as $252F.
 const logOf = (id) => `https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#logsV2:log-groups/log-group/$252Fecs$252Fci-runner-runner/log-events/runner$252F${id}$252Fnew1`;
 const redis = { id: 'cache', image: 'redis', ports: ['6379'], settings: [] };
+const withCache = { report: { services: [redis] } };
 const MSG = {
   repo: 'zeroae/app', job_id: 555, run_id: 444, head_sha: 'abc123', job_name: 'build (x64, a)', services: true,
   label: 'ci-fargate-spot', vcpus: 4, arch: 'x64', labels: ['self-hosted', 'ci-fargate-spot', 'ci-cpu-4', 'x64', 'ci-services', 'ci-job-444-1-build-0'], installation_id: 181,
@@ -78,9 +79,10 @@ const MSG = {
 // started by the job stack, if not that, and `late` the list from which on it shows it.
 // GitHub also answers 502 to every read of the job while `outage`, given the seconds that
 // went by since the first request for its task, says so; with 'missing', it answers 404.
-// `line` is the waiting line's table, which two setups can share.
-function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0, canary = '', meanwhile = () => {} } = {}) {
-  const env = { ...ENV, CANARY_REPO: canary };
+// `line` is the waiting line's table, which two setups can share, and `zones` those of
+// the subnets.
+function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0, canary = '', meanwhile = () => {}, zones = ENV.SUBNET_AZ_IDS } = {}) {
+  const env = { ...ENV, CANARY_REPO: canary, SUBNET_AZ_IDS: zones };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -88,7 +90,7 @@ function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0,
   const calls = [];
   const logs = [];
   const sent = [];
-  const objects = { live: `${VERSION}\n`, [`versions/${VERSION}/launcher.tar.gz`]: archive };
+  const objects = { live: `${VERSION}\n`, [`versions/${VERSION}/launcher.tar.gz`]: archive, [`versions/${VERSION}/task-arm64.tar.gz`]: '' };
   const job = { status: 'queued', steps: [] };
   let clock = T0 + spent;
   let reads = 0;
@@ -211,6 +213,7 @@ function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0,
         if (objects[key] instanceof Error) throw objects[key];
         return Buffer.from(objects[key]);
       },
+      has: async (key, ms = Infinity) => { call('s3.has', key); hang(ms, hangs.aws); if (objects[key] instanceof Error) throw objects[key]; return key in objects; },
       link: async (key, seconds) => `https://signed.example/${key}?for=${seconds}`,
     },
     cloudformation: {
@@ -340,6 +343,33 @@ test('the task is an ordinary one but for its definition and command: same tags,
   assert.match(template, new RegExp(`EphemeralStorage: \\{ SizeInGiB: ${d.EphemeralStorage.SizeInGiB} \\}`));
 });
 
+// The same job on the other architecture, and what its task is made of there.
+const ARM = { arch: 'arm64', labels: MSG.labels.map((l) => (l === 'x64' ? 'arm64' : l)) };
+const ARCHES = [['x64', {}, 'X86_64', 'task.tar.gz'], ['arm64', ARM, 'ARM64', 'task-arm64.tar.gz']];
+for (const [arch, m, cpu, file] of ARCHES) {
+  for (const label of ['ci-fargate-spot', 'ci-fargate']) {
+    test(`a service job on ${arch} and ${label} gets the task definition and the archive of its architecture`, async () => {
+      const t = setup({ plan: withCache });
+      assert.equal(await t.deliver({ ...m, label }), 0);
+      assert.equal(t.failed(), '');
+      assert.equal(t.logs[0].handoff, 'taken over');
+      assert.deepEqual(t.definition().RuntimePlatform, { OperatingSystemFamily: 'LINUX', CpuArchitecture: cpu });
+      assert.equal(runnerEntry(t.of('putSecret')[0]).archive, `https://signed.example/versions/${VERSION}/${file}?for=900`);
+      // The launcher itself is x64, whatever the task is.
+      assert.deepEqual(t.of('s3.get'), ['live', `versions/${VERSION}/launcher.tar.gz`]);
+      const tags = Object.fromEntries(t.of('runTask')[0].tags.map((x) => [x.key, x.value]));
+      assert.equal(tags['ci-runner:arch'], arch);
+    });
+  }
+
+  test(`the patched runner is told that the job's task is on ${arch}, for a service's env: that reads runner.arch`, async () => {
+    const t = setup({ plan: withCache });
+    await t.deliver(m);
+    const { env } = JSON.parse(t.saw()[0].slice('started '.length));
+    assert.equal(env.CI_TASK_ARCH, arch);
+  });
+}
+
 test('no container of the task has an AWS role, and only the runner gets the secret, as its first process', async () => {
   const t = setup({ plan: { report: { services: [redis, { id: 'web', image: 'ghcr.io/x/y:1', ports: ['80:80'], settings: [] }] } } });
   await t.deliver();
@@ -358,6 +388,29 @@ test('no container of the task has an AWS role, and only the runner gets the sec
     assert.deepEqual(container(d, id).Secrets, []);
     assert.equal(container(d, id).LogConfiguration.Options['awslogs-group'], '/ecs/ci-runner-runner');
   }
+});
+
+test('every setting that a service has on x64 it has on arm64: the stack, the secret and the request differ in the architecture alone', async () => {
+  const services = [
+    { ...redis, env: { PASSWORD: 's3cret', CI: '' }, options: '--health-cmd "redis-cli ping" --health-interval 5s', command: 'redis-server --dir "/my data"', entrypoint: 'docker-entrypoint.sh', volumes: ['data:/data', 'conf:/etc/redis:ro'] },
+    { id: 'web', image: 'ghcr.io/x/y:1', ports: ['80:80'], settings: [], volumes: ['data:/www:ro'] },
+  ];
+  const [x64, arm64] = await Promise.all([{}, ARM].map(async (m) => {
+    const t = setup({ plan: { report: { services } } });
+    await t.deliver(m);
+    assert.equal(t.logs[0].handoff, 'taken over');
+    const { runner, ...values } = JSON.parse(t.of('putSecret')[0].SecretString);
+    const [{ tags, ...request }] = t.of('runTask');
+    return { template: t.template(), values, runner: runnerEntry(t.of('putSecret')[0]), request, tags };
+  }));
+  assert.equal(arm64.values['cache.PASSWORD'], 's3cret');
+  const properties = (r) => r.template.Resources.TaskDefinition.Properties;
+  assert.deepEqual([properties(x64).RuntimePlatform.CpuArchitecture, properties(arm64).RuntimePlatform.CpuArchitecture], ['X86_64', 'ARM64']);
+  properties(arm64).RuntimePlatform.CpuArchitecture = 'X86_64';
+  arm64.runner.archive = arm64.runner.archive.replace('task-arm64.tar.gz', 'task.tar.gz');
+  // The labels and the architecture, for the budgets and the reports.
+  arm64.tags = arm64.tags.map(({ key, value }) => ({ key, value: value.replace('arm64', 'x64') }));
+  assert.deepEqual(arm64, x64);
 });
 
 // Values that a shell, JSON or CloudFormation would change, or an empty one.
@@ -524,6 +577,46 @@ for (const [pointer, m] of [['live', {}], ['candidate', CANARY]]) {
   }
 }
 
+const NO_ARM64 = (version) => `This service job can't run on arm64 now: the CI runners use version ${version} of the patched runner, which was made without arm64. Nothing is wrong with the workflow, so don't change it. Re-run the job once whoever runs the CI runners has moved them to a version with arm64.`;
+
+test('on a version with no arm64 archive, as after a rollback, an arm64 job fails before its first step with a message that says so, and x64 jobs still run', async () => {
+  const t = setup({ plan: withCache });
+  delete t.objects[`versions/${VERSION}/task-arm64.tar.gz`];
+  assert.equal(await t.next(ARM), VERSION);
+  assert.equal(t.failed(), NO_ARM64(VERSION));
+  assert.deepEqual([t.of('createStack'), t.of('runTask'), t.sent], [[], [], []]);
+  assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), version: VERSION }]);
+  const asked = t.of('s3.has').length;
+  assert.equal(await t.next(), VERSION);
+  assert.equal(t.logs[0].handoff, 'taken over');
+  assert.equal(t.of('s3.has').length, asked, 'nothing more is asked for an x64 job');
+});
+
+test('an arm64 job whose archive can\'t be looked for is retried, and never told that there is none', async () => {
+  const t = setup({ plan: withCache });
+  t.objects[`versions/${VERSION}/task-arm64.tar.gz`] = new Error('Service Unavailable');
+  assert.equal(await t.deliver(ARM), 1);
+  assert.equal(t.logs.at(-1).error, 'Service Unavailable');
+  assert.deepEqual([t.saw(), t.of('runTask')], [[], []]);
+});
+
+test('the look for the arm64 archive ends in time if S3 hangs, and the job is retried', async () => {
+  const hangs = { from: 0, aws: true };
+  const t = setup({ plan: withCache, timed: true, hangs });
+  // From then on.
+  Object.defineProperty(t.objects, `versions/${VERSION}/launcher.tar.gz`, { get: () => { hangs.from = LIMIT; return archive; } });
+  assert.equal(await t.deliver(ARM), 1);
+  assert.equal(t.of('s3.has').length, 1);
+  assert.ok(t.left() > LIMIT - 60e3, `${t.left()} ms left`);
+});
+
+test('an arm64 job that can\'t run with its services is told that first, whatever its version lacks', async () => {
+  const t = setup({ plan: { report: { container: true } } });
+  delete t.objects[`versions/${VERSION}/task-arm64.tar.gz`];
+  await t.deliver(ARM);
+  assert.equal(t.failed(), cant('container: needs Docker'));
+});
+
 test('the next job of the same launcher copy gets the version that is live by then, and a version is fetched once', async () => {
   const t = published(setup());
   assert.equal(await t.next(), V1);
@@ -600,7 +693,7 @@ test('the patched runner finds no AWS credentials in its environment, and its pr
   try { await t.deliver(); } finally { process.env = saved; }
   const started = JSON.parse(t.saw()[0].slice('started '.length));
   assert.deepEqual(started.argv, ['run', '--jitconfig']);
-  assert.deepEqual(Object.keys(started.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').sort(), ['CI_HANDOFF_DIR', 'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT', 'HOME', 'PATH', 'TMPDIR']);
+  assert.deepEqual(Object.keys(started.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').sort(), ['CI_HANDOFF_DIR', 'CI_TASK_ARCH', 'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT', 'HOME', 'PATH', 'TMPDIR']);
   assert.equal(started.env.PATH, ENV.PATH);
   assert.equal(started.mode, 0o700);
   assert.ok(!fs.existsSync(started.root));
@@ -893,7 +986,6 @@ const REFUSED = [
   // CloudFormation would resolve it, with the launcher's rights.
   ['a CloudFormation reference as an image', { report: { services: [{ ...redis, image: '{{resolve:secretsmanager:ci-runner/github-app}}' }] } }, cant('the image of the service cache is not a valid name')],
   ['container:', { report: { container: true } }, cant('container: needs Docker')],
-  ['arm64', { report: { services: [redis] } }, cant('ci-services is not supported on arm64 yet'), { arch: 'arm64' }],
   ['services that don\'t evaluate', { report: { error: 'Unrecognized function' } }, 'GitHub could not evaluate this job\'s services: Unrecognized function'],
   ['a job too large for the secret', { job: JSON.stringify(crypto.randomBytes(60000).toString('base64')) }, tooLarge('')],
   ['env: values too large for the secret', { report: { services: [{ ...redis, env: { A: 'x'.repeat(40000), B: 'x'.repeat(26000) } }] } }, TOO_LARGE],
@@ -906,14 +998,15 @@ const REFUSED = [
 ];
 // Together, since each mostly waits for its patched runner to start.
 test('a job that can\'t run with its services is failed on GitHub, gets no stack and no task, and is not retried', { concurrency: 8 }, (all) => Promise.all(
-  REFUSED.map(([what, plan, why, message = {}]) => all.test(what, async () => {
+  // In the same words on both architectures.
+  REFUSED.flatMap(([what, plan, why]) => ARCHES.map(([arch, m]) => all.test(`${what}, on ${arch}`, async () => {
     const t = setup({ plan });
-    assert.equal(await t.deliver(message), 0);
+    assert.equal(await t.deliver(m), 0);
     if (why instanceof RegExp) assert.match(t.failed(), why); else assert.equal(t.failed(), why);
     assert.deepEqual([t.of('createStack'), t.of('runTask'), t.sent], [[], [], []]);
     assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), version: VERSION }]);
     assert.deepEqual(t.runners(), []);
-  })),
+  }))),
 ));
 
 test('a job stack that can\'t be made, or a task that ECS refuses, fails the accepted job with the reason', async () => {
@@ -933,17 +1026,17 @@ test('a job stack that can\'t be made, or a task that ECS refuses, fails the acc
   }
 });
 
-const withCache = { report: { services: [redis] } };
 const wait = (logs) => logs.filter((l) => l.no_capacity);
-for (const [how, given] of [
+for (const [how, given, arch, m, cpu] of [
   ['refuses the request', { run: (n) => (n < 3 ? refused() : MADE) }],
   ['refuses the request with an error', { run: (n) => (n < 3 ? awsError('ClientException', 400, NO_CAPACITY) : MADE) }],
   ['stops the task before it starts', { task: (_, n) => (n < 3 ? unplaced() : running) }],
   ['stops the task as for a Spot reclaim', { task: (_, n) => (n < 3 ? unplaced({ stopCode: 'SpotInterruption', stoppedReason: 'Your Spot Task was interrupted.' }) : running) }],
-]) {
-  test(`a service job waits out a capacity shortage in which ECS ${how}, and starts once capacity is back`, async () => {
+].flatMap(([how, given]) => ARCHES.map(([arch, m, cpu]) => [how, given, arch, m, cpu]))) {
+  test(`a service job on ${arch} waits out a capacity shortage in which ECS ${how}, and starts once capacity is back`, async () => {
     const t = setup({ plan: withCache, timed: true, ...given });
-    assert.equal(await t.deliver(), 0);
+    assert.equal(await t.deliver(m), 0);
+    assert.equal(t.definition().RuntimePlatform.CpuArchitecture, cpu);
     assert.equal(t.failed(), '');
     assert.equal(t.of('runTask').length, 3);
     assert.equal(t.of('createStack').length, 1);
@@ -965,9 +1058,9 @@ for (const [how, given] of [
 const requestTimes = (t) => t.times.map((at) => (at - t.times[0]) / 1e3);
 
 test('a job is failed when capacity does not come back in 5 minutes, and no attempt starts after them', async () => {
-  for (const given of [{ run: refused() }, { task: unplaced() }, { task: unplaced({ stopCode: 'SpotInterruption', stoppedReason: undefined }) }]) {
+  for (const [given, m] of [{ run: refused() }, { task: unplaced() }, { task: unplaced({ stopCode: 'SpotInterruption', stoppedReason: undefined }) }].flatMap((g) => ARCHES.map(([, m]) => [g, m]))) {
     const t = setup({ plan: withCache, timed: true, watch: Infinity, ...given });
-    assert.equal(await t.deliver(), 0);
+    assert.equal(await t.deliver(m), 0);
     const times = requestTimes(t);
     assert.ok(times.at(-1) <= 300 && times.at(-1) >= 270, `the last at ${times.at(-1)} s`);
     assert.ok(times.length >= 15, `${times.length} attempts`);
@@ -978,6 +1071,15 @@ test('a job is failed when capacity does not come back in 5 minutes, and no atte
     assert.equal(wait(t.logs).length, times.length - 1, 'one line for each retry');
     assert.deepEqual([t.sent, t.of('createFleet')], [[], []], 'never queued again, nor moved to another capacity');
     assert.deepEqual([...new Set(t.of('runTask').map((i) => i.capacityProviderStrategy[0].capacityProvider))], ['FARGATE_SPOT']);
+  }
+});
+
+test('an arm64 service job never asks for the zone where Fargate has no arm64, in any attempt; an x64 one always may use it', async () => {
+  for (const [m, subnets] of [[ARM, ['subnet-a', 'subnet-c']], [{}, ['subnet-a', 'subnet-b', 'subnet-c']]]) {
+    const t = setup({ plan: withCache, timed: true, zones: 'use1-az1,use1-az3,use1-az4', run: (n) => (n < 3 ? refused() : MADE) });
+    await t.deliver(m);
+    assert.deepEqual(t.of('runTask').map((i) => i.networkConfiguration.awsvpcConfiguration.subnets), [subnets, subnets, subnets]);
+    assert.equal(t.logs.at(-1).launched, t.started[0]);
   }
 });
 
@@ -1296,16 +1398,20 @@ test('a job that GitHub shows as ended before an attempt gets no task, though it
 });
 
 test('other jobs launch beside a service job that waits for capacity, within the budget it leaves, all of which is free once its wait ends', async () => {
-  for (const [end, given] of [
-    ['failed', {}],
-    ['cancelled', { plan: { ...withCache, cancelled: 'cancel' }, watch: Infinity }],
+  // Both architectures share a capacity's budget and its waiting line.
+  for (const [end, given, m, others] of [
+    ['failed', {}, {}, {}],
+    ['cancelled', { plan: { ...withCache, cancelled: 'cancel' }, watch: Infinity }, {}, {}],
+    ['failed', {}, ARM, {}],
+    ['cancelled', { plan: { ...withCache, cancelled: 'cancel' }, watch: Infinity }, ARM, ARM],
+    ['failed', {}, {}, ARM],
   ]) {
     const line = fakeTable();
     // Ordinary jobs, each with its own copy of the launcher, at the same moment as the
     // service job: a place that only lapsed would still count.
     const other = async (job_id, vcpus, label = MSG.label) => {
       const o = setup({ line });
-      await o.deliver({ job_id, vcpus, label, services: undefined });
+      await o.deliver({ ...others, job_id, vcpus, label, services: undefined });
       return o.logs[0].launched ? 'launched' : [o.logs[0].deferred, o.logs[0].kept_vcpus];
     };
     let beside;
@@ -1316,7 +1422,7 @@ test('other jobs launch beside a service job that waits for capacity, within the
       }
       return refused();
     } });
-    await t.deliver({ vcpus: 16 });
+    await t.deliver({ ...m, vcpus: 16 });
     // 16 for the service job and 8 for the first of the others are the whole 24.
     assert.deepEqual(beside, ['launched', ['0+2 of 24 fargate-spot vCPUs', 24], 'launched'], end);
     assert.equal(t.logs.at(-1).handoff, end);
@@ -1453,15 +1559,16 @@ test('an image that Fargate could not pull is told with its service, though it g
     [`${E}failed to resolve ref ${ecr}:7`, { cache: [`${ecr}:7.2`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', `${E}failed to resolve ref ${ecr}:7`)],
     // One that was pulled isn't blamed, whatever the reason says.
     [RATE, { cache: ['o/other'], db: ['redis:7', 'sha256:1'] }, maybe(RATE, 'cache')],
-    // None is named, and it may be the runner's.
-    [PLATFORM, { cache: ['o/arm'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache')],
-    [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db') + MORE],
-    [PLATFORM, { cache: ['o/arm'], db: ['o/arm'] }, maybe(PLATFORM, 'cache, db')],
+    // None is named, and it may be the runner's. A digest clears no image of this: ECS shows
+    // that of its list.
+    [PLATFORM, { cache: ['o/arm', 'sha256:2'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache, db, web')],
+    [PLATFORM, { cache: ['o/arm'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache, db, web')],
+    [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db, web') + MORE],
     [TIMEOUT, { cache: ['redis', 'sha256:2'], db: ['postgres', 'sha256:1'] }, TIMEOUT],
     [missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest'), { cache: ['redis'], db: ['postgres'] }, missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest')],
     [OURS, { cache: ['redis'], db: ['postgres'], ours: ['runner', '0-volumes'] }, OURS],
     // One image, spelled in two ways.
-    [PLATFORM, { cache: ['redis'], db: ['docker.io/library/redis:latest'] }, maybe(PLATFORM, 'cache, db')],
+    [PLATFORM, { cache: ['redis'], db: ['docker.io/library/redis:latest'] }, maybe(PLATFORM, 'cache, db, web')],
     // It is ECS that says whose it is, if it does.
     [RATE, { cache: ['redis:6'], db: ['redis:7', undefined, RATE] }, unpulled('db', RATE) + MORE],
     [RATE, { cache: ['redis'], db: ['redis:latest', undefined, RATE] }, unpulled('db', RATE)],
@@ -1786,6 +1893,114 @@ test('the link to a service\'s log opens the stream that its container writes to
     .map((part) => decodeURIComponent(decodeURIComponent(part.replaceAll('$', '%'))));
   assert.equal(group, options['awslogs-group']);
   assert.equal(stream, `${options['awslogs-stream-prefix']}/${id}/new1`);
+});
+
+// An image with no arm64 version, as ECS showed it on 2026-12-25 (#95): `NO_PLATFORM` for
+// one published for a list of architectures, on the task alone, and exit code 255 for one
+// built for x64 only, whose program can't run.
+const NO_PLATFORM = 'CannotPullContainerError: pull image manifest has been retried 7 time(s): image Manifest does not contain descriptor matching platform \'linux/arm64 v8\'';
+const IBM = 'public.ecr.aws/docker/library/ibmjava:8-jre';
+const INSTEAD = 'Use another image, or x64 instead of arm64 in runs-on.';
+const noVersion = (id, image) => `the image of the service ${id}, ${image}, has no arm64 version. ${INSTEAD}`;
+const [none, yes] = [{ lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }, { exitCode: 143, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }];
+const notPulled = (services, runner) => shownAs({ lastStatus: 'STOPPED', desiredStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: NO_PLATFORM }, { lastStatus: 'STOPPED', ...runner }, services);
+const java = { ...redis, id: 'java', image: IBM, ports: [] };
+const healthy = { ...java, options: '--health-cmd true' };
+for (const [what, services, task, why] of [
+  ['its one service\'s, without a health check', [java], notPulled({ java: none }), noVersion('java', IBM)],
+  ['its one service\'s, with a health check', [healthy], notPulled({ java: none }), noVersion('java', IBM)],
+  // ECS says neither which image nor which service.
+  ['that of one of two services', [redis, java], notPulled({ cache: none, java: none }), `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
+  ['that of one of two, while the other ran', [{ ...redis, options: '--health-cmd true' }, java], notPulled({ cache: yes, java: none }), `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
+  ['that of a service whose container says so', [redis, java], notPulled({ cache: none, java: { ...none, reason: NO_PLATFORM } }), noVersion('java', IBM)],
+  ['that of two services whose containers say so', [redis, java], { ...notPulled({ cache: { ...none, reason: NO_PLATFORM }, java: { ...none, reason: NO_PLATFORM } }), stoppedReason: 'Task failed to start' },
+    `Task failed to start; ${noVersion('cache', 'redis')}; ${noVersion('java', IBM)}`],
+  ['that of a service whose container says so, cut off', [redis, java], notPulled({ cache: none, java: { ...none, reason: NO_PLATFORM.slice(0, -10) } }), noVersion('java', IBM)],
+  // Fargate shows a digest of such an image too, that of its list: seen live on 2026-12-27.
+  ['its one service\'s, which has a digest', [java], notPulled({ java: { ...none, image: IBM, imageDigest: 'sha256:2' } }), noVersion('java', IBM)],
+  ['that of one of two services, which both have a digest', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM, imageDigest: 'sha256:2' } }),
+    `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
+  ['that of one of two services, of which one has a digest', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM } }),
+    `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
+  // Its container has another reason: that is no doubt about whose image it is.
+  ['its one service\'s, which has another reason too', [java], notPulled({ java: { ...none, image: IBM, reason: 'ResourceInitializationError: unable to pull secrets' } }),
+    `${noVersion('java', IBM)}; java: ResourceInitializationError: unable to pull secrets`],
+  // ECS tells of one image, and hadn't come to the other's. A list has it already.
+  ['that of a service whose container says so, while another\'s was not pulled either', [redis, java], notPulled({ cache: { ...none, image: 'redis' }, java: { ...none, image: IBM, reason: NO_PLATFORM } }),
+    `${noVersion('java', IBM)}; other images weren't pulled either and may be wrong too`],
+  ['that of a service whose container says so, while the other\'s was pulled', [redis, java], notPulled({ cache: { ...none, image: 'redis', imageDigest: 'sha256:1' }, java: { ...none, image: IBM, reason: NO_PLATFORM } }), noVersion('java', IBM)],
+  // Not a service's: ECS says so of the runner.
+  ['the runner\'s own', [java], notPulled({ java: none }, { reason: NO_PLATFORM }), NO_PLATFORM],
+  ['the runner\'s own in a job without services', [], notPulled({}), NO_PLATFORM],
+]) {
+  test(`an arm64 job that an image has no arm64 version for, ${what}, fails with that, and is no lack of capacity`, async () => {
+    // Whether or not ECS has shown before that it has a machine for the task.
+    for (const before of [[], [{ desiredStatus: 'RUNNING', lastStatus: 'PENDING', containers: [] }]]) {
+      const t = setup({ plan: { report: { services } }, watch: Infinity, timed: true, task: inTurn(...before, task) });
+      assert.equal(await t.deliver(ARM), 0);
+      assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
+      assert.equal(t.of('runTask').length, 1);
+      assert.deepEqual(wait(t.logs), []);
+    }
+  });
+}
+
+// How a service exited, as each architecture's job is told: never on x64 that its image
+// may be why, which would be a wrong cause there.
+const MAY = ' (its image may have no arm64 version)';
+for (const [arch, m, , , may] of [[...ARCHES[0], ''], [...ARCHES[1], MAY]]) {
+  test(`a service that exits and so fails an ${arch} job is named with its exit code${may && ', and its image as a reason that there may be'}`, async () => {
+    const ended = 'The job\'s task ended before its first step: Task failed to start; ';
+    const waited = 'stopped while the job waited for its services to be healthy:';
+    // 255 is how an image built for x64 only ended on arm64 (#95), but any program may.
+    for (const [task, why] of [
+      // One that ended without an error did run, and so may one that a signal stopped.
+      ...[[255, may], [1, may], [0, ''], [137, ''], [143, '']].map(([exitCode, said]) => [failedToStart({ db: { exitCode, healthStatus: 'UNKNOWN' } }), `${ended}the service db ${waited}\ndb exited with code ${exitCode}${said}. Its log: ${logOf('db')}`]),
+      // ECS says why, or has shown that its program ran.
+      [failedToStart({ db: { exitCode: 137, reason: 'OutOfMemoryError: container killed', healthStatus: 'UNKNOWN' } }), `The job's task ended before its first step: Task failed to start\ndb exited with code 137 (OutOfMemoryError: container killed). Its log: ${logOf('db')}`],
+      [failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' } }), `${ended}the service db ${waited}\ndb exited with code 2. Its log: ${logOf('db')}`],
+    ]) {
+      const t = setup({ plan: checked('db'), watch: Infinity, task });
+      await t.deliver(m);
+      assert.equal(t.failed(), why);
+    }
+  });
+
+  test(`a service that exits beside an unhealthy one is told the same way on ${arch}`, async () => {
+    const t = setup({ plan: checked('db', 'cache'), watch: Infinity, task: waitingFor({ db: 'UNHEALTHY', cache: { exitCode: 255, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' } }) });
+    await t.deliver(m);
+    assert.equal(t.failed(), `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache exited with code 255${may}. Its log: ${logOf('cache')}`);
+  });
+}
+
+test('an arm64 service whose program can\'t be executed is told of its image first, and of its settings only for an image that has an arm64 version', async () => {
+  const reason = cannotStart('exec: "/entry.sh": exec format error');
+  const mayLack = 'the service cache could not be started (exec format error): its image, redis, may have no arm64 version';
+  for (const [m, settings, said] of [
+    [ARM, {}, mayLack],
+    [ARM, { entrypoint: '/entry.sh', command: 'x' }, `${mayLack}. If it has one, check its entrypoint and command`],
+    [{}, {}, `cache: ${reason}`],
+    [{}, { entrypoint: '/entry.sh' }, 'the service cache could not be started (exec format error): check its entrypoint'],
+  ]) {
+    const task = failedToStart({ cache: { reason } });
+    const t = setup({ plan: { report: { services: [{ ...redis, ...settings }] } }, watch: Infinity, task: { ...task, stoppedReason: reason } });
+    await t.deliver(m);
+    assert.equal(t.failed(), `The job's task ended before its first step: ${said}`);
+  }
+  // Any other error has nothing to do with the architecture.
+  const denied = cannotStart('exec: "/entry.sh": permission denied');
+  const t = setup({ plan: { report: { services: [{ ...redis, entrypoint: '/entry.sh' }] } }, watch: Infinity, task: failedToStart({ cache: { reason: denied } }) });
+  await t.deliver(ARM);
+  assert.equal(t.failed(), 'The job\'s task ended before its first step: Task failed to start; the service cache could not be started (permission denied): check its entrypoint');
+});
+
+test('on x64 an image with no version for it is told in AWS\'s words, as ever', async () => {
+  const reason = NO_PLATFORM.replace('arm64 v8', 'amd64');
+  for (const [container, why] of [[none, reason], [{ ...none, reason }, unpulled('java', reason)]]) {
+    const t = setup({ plan: { report: { services: [java] } }, watch: Infinity, task: { ...notPulled({ java: container }), stoppedReason: reason } });
+    await t.deliver();
+    assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
+  }
 });
 
 // The four of them: no health check, or one.
@@ -2186,20 +2401,23 @@ test('a failed message comes back after 2 minutes, an ordinary job\'s too, howev
 });
 
 // What finds a task by its tags finds a service job's.
-const serviceTask = async () => {
+const serviceTask = async (m) => {
   const t = setup({ plan: { report: { services: [redis] } } });
-  await t.deliver({ vcpus: 16 });
+  await t.deliver({ ...m, vcpus: 16 });
   const [{ tags }] = t.of('runTask');
   return { taskArn: TASK, tags, desiredStatus: 'RUNNING', lastStatus: 'RUNNING', createdAt: new Date(T0) };
 };
 
 test('a service job\'s task counts towards its capacity\'s vCPU budget by its size', async () => {
-  // Another job's.
-  const task = await serviceTask();
-  task.tags = task.tags.map((x) => (x.key === 'ci-runner:job-id' ? { ...x, value: '556' } : x));
-  const t = setup({ tasks: [task] });
-  await t.deliver({ vcpus: 16 });
-  assert.equal(t.logs[0].deferred, '16+16 of 24 fargate-spot vCPUs');
+  // Of either architecture, for a job of either.
+  for (const [running, next] of [[{}, {}], [ARM, ARM], [ARM, {}], [{}, ARM]]) {
+    // Another job's.
+    const task = await serviceTask(running);
+    task.tags = task.tags.map((x) => (x.key === 'ci-runner:job-id' ? { ...x, value: '556' } : x));
+    const t = setup({ tasks: [task] });
+    await t.deliver({ ...next, vcpus: 16 });
+    assert.equal(t.logs[0].deferred, '16+16 of 24 fargate-spot vCPUs');
+  }
 });
 
 test('the sweeper stops a service job\'s task after 2 hours', async () => {

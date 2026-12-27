@@ -37,9 +37,19 @@ concurrency:
   queue: max
 
 jobs:
+  # On a native machine of each architecture, as in the update: GitHub's suite, with
+  # ours in it, runs only for the machine's own. Either one builds a version for both.
   pull-request:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # each architecture says how it went
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -128,9 +138,18 @@ jobs:
         env:
           RELEASE: ${{ needs.find.outputs.release }}
 
+  # `needs.test.result` is a success only if both architectures are one.
   test:
     needs: [find, patch]
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # each architecture says how it went
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -203,7 +222,7 @@ jobs:
     environment: runner-proof
     timeout-minutes: 35
     outputs:
-      runner: ${{ steps.prove.outputs.runner }} # `none` if the proof job never got one
+      runner: ${{ steps.prove.outputs.runner }} # `none` if a proof job never got one
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

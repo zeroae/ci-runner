@@ -66,6 +66,13 @@ const REPORTED_MARGIN_MS = 25e3;
 // later link would last no longer.
 const LINK_SECONDS = 15 * 60;
 
+// What differs between a job's architectures, by its label: ECS's name for it, and the
+// part of a version that its task runs.
+const ARCHES = {
+  x64: { cpu: 'X86_64', archive: 'task.tar.gz' },
+  arm64: { cpu: 'ARM64', archive: 'task-arm64.tar.gz' },
+};
+
 // The tags a job stack takes from its task's: they name the main stack, and the
 // job and runner that the task carries too.
 const STACK_TAGS = ['ci-runner:stack', 'ci-runner:runner', 'ci-runner:repo', 'ci-runner:job-id', 'ci-runner:run-id'];
@@ -248,14 +255,13 @@ function exposure(services, token) {
 // {{resolve:...}} in it with the launcher's rights: so ids, images, ports and the
 // names of variables and volumes must be made of the characters such names have, and
 // options:, command:, entrypoint: and the paths of volumes must not have one.
-function refusal({ container, services, error }, arch, token) {
+function refusal({ container, services, error }, token) {
   // GitHub's own words, with the job's secrets masked.
   if (error) return `GitHub could not evaluate this job's services: ${error}`;
   // First, since the messages below show names.
   const exposed = exposure(services, token);
   if (exposed) return exposed;
   const why = () => {
-    if (arch !== 'x64') return `ci-services is not supported on ${arch} yet`;
     if (container) return 'container: needs Docker';
     const taken = new Map();
     for (const { id, image, ports, env = {}, options, command = '', entrypoint = '', volumes = [], settings, ...others } of services) {
@@ -289,6 +295,10 @@ function refusal({ container, services, error }, arch, token) {
   return reason && `${CANT}: ${reason}. ${ELSEWHERE}`;
 }
 
+// Why a job can't run on a version that has nothing for its architecture. Only whoever
+// holds the stack can change the version.
+const noArchive = (arch, version) => `This service job can't run on ${arch} now: the CI runners use version ${version} of the patched runner, which was made without ${arch}. Nothing is wrong with the workflow, so don't change it. Re-run the job once whoever runs the CI runners has moved them to a version with ${arch}.`;
+
 // Why RunTask started no task, in ECS's words.
 const refusalsIn = ({ failures }) => [...new Set((failures || []).map((f) => `${f.reason}${f.detail ? `: ${f.detail}` : ''}`))].join('; ') || 'no failure given';
 
@@ -315,14 +325,24 @@ function notOpened(task, services) {
   return `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? withoutValues(reason, services) : `${OPENER} ended with code ${exitCode}`}`;
 }
 
+// Said of a service's image where that may be why it failed, and nothing shows it.
+const MAY_LACK = 'may have no arm64 version';
+
 // What a service that ECS can't start is told with, in place of ECS's reason, which
-// quotes its settings; nothing for one that sets none, or that started.
+// quotes its settings; nothing for one that started, or that sets none, unless its image
+// may be why.
 const START_SETTINGS = ['entrypoint', 'command', 'volumes'];
 const START_ERRORS = /no such file or directory|permission denied|executable file not found in \$PATH|exec format error|not a directory|is a directory|read-only file system/g;
-function unstartable({ name, reason = '' }, services) {
-  const settings = START_SETTINGS.filter((s) => (services.find(({ id }) => id === name) || {})[s]?.length);
-  if (!settings.length || !reason.startsWith('CannotStartContainerError')) return undefined;
+function unstartable({ name, reason = '' }, { arch, services }) {
+  const service = services.find(({ id }) => id === name) || {};
+  const settings = START_SETTINGS.filter((s) => service[s]?.length);
+  if (!reason.startsWith('CannotStartContainerError')) return undefined;
   const error = (reason.match(START_ERRORS) || []).pop();
+  // On arm64 this is how a program built for x64 ends, before any setting is to blame.
+  if (arch === 'arm64' && error === 'exec format error') {
+    return `the service ${name} could not be started (${error}): its image, ${service.image}, ${MAY_LACK}${settings.length ? `. If it has one, check its ${settings.join(' and ')}` : ''}`;
+  }
+  if (!settings.length) return undefined;
   return `the service ${name} could not be started${error ? ` (${error})` : ''}: check its ${settings.join(' and ')}`;
 }
 
@@ -381,12 +401,16 @@ const quotingNone = (call, services) => call.catch((e) => { throw new Error(with
 // apart. Any other reason is `other`. AWS documents its words neither for a lack of
 // capacity nor for the account's limit: these are the ones known.
 const KINDS = [
+  // The image is there, but not for the task's architecture: measured in #95.
+  ['platform', /^CannotPullContainerError.*does not contain descriptor matching platform/s],
   ['image', /^CannotPullContainerError/],
   ['start', /^Cannot(?:Start|Create)ContainerError/],
   ['capacity', /^(?:\w+: )?Capacity is unavailable/i],
   ['limit', /^(?:\w+: )?You.ve reached the limit on the number of /i],
 ];
 const kindOf = (reason) => (KINDS.find(([, words]) => words.test(reason)) || ['other'])[0];
+// The kinds of a failed pull.
+const isOfPull = (reason) => ['image', 'platform'].includes(kindOf(reason));
 // The kinds that are about the whole task, also where ECS gives one for a container.
 const isOfTask = (reason) => ['capacity', 'limit'].includes(kindOf(reason));
 // AWS's reason, with a word on what it means where it could be taken for a shortage.
@@ -424,9 +448,22 @@ const UNSURE = ['ConflictException', 'RequestAbortedException', 'RequestTimeoutE
 const isThrottle = ({ name, $metadata }) => $metadata?.httpStatusCode === 429 || /Throttl|TooManyRequests|RequestLimitExceeded/.test(name);
 const isRefusal = ({ name, $metadata }) => $metadata?.httpStatusCode >= 400 && $metadata.httpStatusCode < 500 && !UNSURE.includes(name);
 
-// What is said of a service that exited, wherever it is said: the place for a word on
-// its image, where that may be why, as on another architecture.
-const exitOf = ({ name, exitCode }) => `${name} exited with code ${exitCode}`;
+// What is said of an image with no arm64 version, which is that of one of these services:
+// ECS may not say which. For an arm64 job only: on x64, AWS's own words stay.
+const INSTEAD = 'Use another image, or x64 instead of arm64 in runs-on.';
+const noVersionIn = (services, cut) => (services.length === 1
+  ? `the image of the service ${services[0].id}, ${cut(services[0].image)}, has no arm64 version. ${INSTEAD}`
+  : `the image of one of its services has no arm64 version, and AWS doesn't say which: ${services.map(({ id, image }) => `${id} (${cut(image)})`).join(', ')}. ${INSTEAD}`);
+const lacksArm64 = (reason, arch) => arch === 'arm64' && kindOf(reason) === 'platform';
+
+// What is said of a service that exited, wherever it is said. On arm64 its image may be
+// why: one built for x64 only is started all the same, and its program then ends at once.
+// The code doesn't tell: that one is 255, which any program may end with (#95), and a script
+// in the image may give another error. But a program that ended with 0 did run, and one that
+// a signal ended ran or was stopped by ECS. So nothing is said of the image then, nor where
+// ECS gives a reason, or has shown the service as healthy.
+const exitOf = ({ name, exitCode, reason, healthStatus }, arch) => `${name} exited with code ${exitCode}${
+  arch === 'arm64' && ![0, ...BY_SIGNAL].includes(exitCode) && !reason && healthStatus !== 'HEALTHY' ? ` (its image ${MAY_LACK})` : ''}`;
 
 // How a service failed, as ECS shows its container, or nothing: { name, kind, say, ran,
 // blamed }. `kind` is the kind of ECS's reason, or without one `exit` or `unhealthy`.
@@ -434,7 +471,7 @@ const exitOf = ({ name, exitCode }) => `${name} exited with code ${exitCode}`;
 // is none of the service's. One that isn't `blamed` has no
 // health check and exited, which by itself never fails the job: it may be a one-off
 // that prepares files. So it is only told of if ECS gives a reason.
-function failureOf(c, { checked, services }) {
+function failureOf(c, { arch, checked, services }) {
   const exited = Number.isInteger(c.exitCode);
   const blamed = checked.includes(c.name) || !exited;
   const own = c.reason && !isOfTask(c.reason) ? c.reason : '';
@@ -442,14 +479,15 @@ function failureOf(c, { checked, services }) {
   if (!own && !(exited ? blamed : c.healthStatus === 'UNHEALTHY')) return undefined;
   const reason = withoutValues(own, services);
   // Any other kind, one that KINDS gets later too, is told in ECS's words.
-  const other = (cut) => (exited ? `${exitOf(c)} (${cut(reason)})${blamed ? '' : ', which by itself doesn\'t fail the job'}` : `${c.name}: ${cut(reason)}`);
+  const other = (cut) => (exited ? `${exitOf(c, arch)} (${cut(reason)})${blamed ? '' : ', which by itself doesn\'t fail the job'}` : `${c.name}: ${cut(reason)}`);
   const say = {
+    platform: (cut) => (lacksArm64(own, arch) ? noVersionIn(services.filter(({ id }) => id === c.name), cut) : say.image(cut)),
     image: (cut) => `the image of the service ${c.name} could not be pulled: ${cut(reason)}`,
-    start: (cut) => unstartable(c, services) || `${c.name}: ${cut(reason)}`,
-    exit: () => exitOf(c),
+    start: (cut) => unstartable(c, { arch, services }) || `${c.name}: ${cut(reason)}`,
+    exit: () => exitOf(c, arch),
     unhealthy: () => `${c.name} is unhealthy: its --health-cmd kept failing`,
-  }[kind] || other;
-  return { name: c.name, kind, say, blamed, ran: !['image', 'start'].includes(kind) && hasRun(c) };
+  };
+  return { name: c.name, kind, say: say[kind] || other, blamed, ran: !['platform', 'image', 'start'].includes(kind) && hasRun(c) };
 }
 // Whether a container is known to have run, and so has a log. ECS may show its health
 // before it shows it as RUNNING. A health check runs inside the container, so either
@@ -508,30 +546,31 @@ function imageOf(image) {
 // The task, with the reason that an image couldn't be pulled at each container with that
 // image: Fargate gives it for the task alone. An error may name the image in full, or only
 // its repository (a rate limit), or not at all (an image for another platform). ECS shows a
-// digest of each image that was pulled. Where that leaves a doubt, the reason says "maybe".
+// digest of each image that was pulled, but also of one for another platform: that of its
+// list. Where that leaves a doubt, the reason says "maybe", as `maybe` tells.
 function withPullReason(task, services) {
   const { stoppedReason: reason, containers = [] } = task;
-  if (kindOf(reason) !== 'image' || containers.some((c) => kindOf(c.reason) === 'image')) return task;
+  if (!isOfPull(reason) || containers.some((c) => isOfPull(c.reason))) return task;
   const names = (text, ends) => new RegExp(`(?:(?<![\\w.-])|(?=/))${text.replace(/[^\w]/g, '\\$&')}(?![${ends}])`).test(reason);
-  const unpulled = containers.filter((c) => c.image && !c.imageDigest).map((c) => ({ ...c, ...imageOf(c.image) }));
+  const suspects = containers.filter((c) => c.image && (!c.imageDigest || kindOf(reason) === 'platform')).map((c) => ({ ...c, ...imageOf(c.image) }));
   // A name goes on after an @, with a digest; a repository's has ended there.
-  const inFull = unpulled.filter((c) => names(c.whole, '\\w.@-'));
-  const known = inFull.length ? inFull : unpulled.filter((c) => names(c.repository, '\\w.-'));
+  const inFull = suspects.filter((c) => names(c.whole, '\\w.@-'));
+  const known = inFull.length ? inFull : suspects.filter((c) => names(c.repository, '\\w.-'));
   if (inFull.length || known.length === 1) {
     return { ...task, containers: containers.map((c) => (known.some(({ name }) => name === c.name) ? { ...c, reason } : c)) };
   }
-  const maybe = (known.length ? known : unpulled).map((c) => c.name).filter((name) => services.some(({ id }) => id === name));
+  const maybe = (known.length ? known : suspects).map((c) => c.name).filter((name) => services.some(({ id }) => id === name));
   if (!maybe.length) return task;
-  return { ...task, stoppedReason: `${reason} (maybe the image of ${maybe.length > 1 ? 'one of the services' : 'the service'} ${maybe.join(', ')})` };
+  return { ...task, maybe: true, stoppedReason: `${reason} (maybe the image of ${maybe.length > 1 ? 'one of the services' : 'the service'} ${maybe.join(', ')})` };
 }
 
 // Whether a service's image can't be pulled and another service's wasn't pulled either.
 // AWS tells of only one image, so the other may be wrong too, or ECS had not come to it.
-// A reason that no container has is either told with a "maybe", of one of those not pulled,
-// or not about a service's image. Two services may spell one image differently.
-function othersUnpulled({ containers = [] }, services, maybe) {
+// A reason that no container has is either told with a "maybe", of the services whose image
+// it may be, or not about a service's image. Two services may spell one image differently.
+function othersUnpulled({ containers = [], maybe = false }, services) {
   const own = containers.filter((c) => services.some(({ id }) => id === c.name));
-  const told = containers.filter((c) => kindOf(c.reason) === 'image');
+  const told = containers.filter((c) => isOfPull(c.reason));
   const unpulled = new Set(own.filter((c) => !c.imageDigest).map((c) => imageOf(c.image).whole));
   if (!told.length) return maybe && unpulled.size > 1;
   told.forEach((c) => unpulled.delete(imageOf(c.image).whole));
@@ -542,7 +581,7 @@ function othersUnpulled({ containers = [] }, services, maybe) {
 // may still run the job. One told to stop may: its runner has not ended yet.
 function endOf(ended, about) {
   if (!ended || !(ended.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(ended.lastStatus))) return undefined;
-  const { services } = about;
+  const { arch, services } = about;
   const task = withPullReason(ended, services);
   const containers = task.containers || [];
   const failures = failuresIn(task, about);
@@ -552,11 +591,20 @@ function endOf(ended, about) {
   // service's is told with its name instead.
   const { stoppedReason } = task;
   const repeats = (c) => c.reason && stoppedReason && !others.includes(c)
-    && (c.reason.includes(stoppedReason) || (unstartable(c, services) && stoppedReason.includes(c.reason)));
+    && (c.reason.includes(stoppedReason) || (unstartable(c, about) && stoppedReason.includes(c.reason)));
   // One about the whole task is told once, wherever ECS gives it, and in full if one of
   // them is cut off.
   const [ofTask] = [stoppedReason, ...containers.map((c) => c.reason)].filter(isOfTask).sort((a, b) => b.length - a.length);
   const ownReason = isOfTask(stoppedReason) || containers.some(repeats) ? '' : stoppedReason || task.stopCode || 'no reason given';
+
+  // For an image with no arm64 version, unless it can only be the runner's.
+  const noVersion = services.length > 0 && lacksArm64(ownReason, arch) && !others.some((c) => lacksArm64(c.reason, arch));
+  // Its message lists each service whose image it may be, unless a container has the reason.
+  const listed = noVersion && !failures.some((f) => f.kind === 'platform');
+  const own = (cut) => {
+    if (!noVersion) return cut(withoutValues(ownReason, services));
+    return listed ? noVersionIn(services, cut) : '';
+  };
 
   // ECS ends a task that it can't start the runner in, for a service it waited for
   // stopped, and says neither that nor which: by then it has stopped them all. A
@@ -567,22 +615,21 @@ function endOf(ended, about) {
   const shown = ({ name }) => containers.find((c) => c.name === name);
   const bySignal = (f) => BY_SIGNAL.includes(shown(f).exitCode);
   let stopped = '';
-  if (ofTask || others.length || reasons.some((f) => f.blamed)) {
+  if (ofTask || noVersion || others.length || reasons.some((f) => f.blamed)) {
     // Something else ended it. Only an error may be a failure of the service's own.
     exits = exits.filter((f) => shown(f).exitCode !== 0 && !bySignal(f))
       .map((f) => ({ ...f, say: (cut) => `${f.say(cut)}, maybe only because the task ended` }));
   } else if (exits.length) {
-    const suspects = exits.filter((f) => !(shown(f).healthStatus === 'HEALTHY' && bySignal(f)));
-    if (suspects.length) exits = suspects;
+    const named = exits.filter((f) => !(shown(f).healthStatus === 'HEALTHY' && bySignal(f)));
+    if (named.length) exits = named;
     stopped = `${exits.length > 1 ? 'one of the services' : `the service ${exits[0].name}`} stopped while the job waited for its services to be healthy:`;
   }
   const { exitCode } = shown({ name: RUNNER }) || {};
   const what = (cut) => [
-    cut(withoutValues(ownReason, services)),
+    own(cut),
     ofTask && explained(ofTask, cut(withoutValues(ofTask, services))),
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
-    // If no container has the reason, a changed task is one that says "maybe".
-    othersUnpulled(task, services, task !== ended) && 'other images weren\'t pulled either and may be wrong too',
+    !listed && othersUnpulled(task, services) && 'other images weren\'t pulled either and may be wrong too',
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
     Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
     stopped,
@@ -616,7 +663,7 @@ const tooLarge = (what) => new Error(`This job's services are too large for one 
 // The job stack: the job's task definition, and the secret, which is empty
 // here. Whoever can read a stack can read its template, so nothing secret goes
 // in it: of an env: value, only the variable's name and the entry that holds it.
-function jobTemplate(name, version, services, { cpu, memory }, env) {
+function jobTemplate(name, version, services, { arch, request: { overrides: { cpu, memory } } }, env) {
   const Tags = [{ Key: 'ci-runner:stack', Value: env.STACK_NAME }];
   const LogConfiguration = { LogDriver: 'awslogs', Options: {
     'awslogs-group': env.RUNNER_LOG_GROUP, 'awslogs-region': { Ref: 'AWS::Region' }, 'awslogs-stream-prefix': LOG_PREFIX,
@@ -639,7 +686,7 @@ function jobTemplate(name, version, services, { cpu, memory }, env) {
         // at the same moment, as the jobs of a matrix would be.
         Family: name, Tags,
         RequiresCompatibilities: ['FARGATE'], NetworkMode: 'awsvpc', Cpu: cpu, Memory: memory,
-        EphemeralStorage: { SizeInGiB: 50 }, RuntimePlatform: { OperatingSystemFamily: 'LINUX', CpuArchitecture: 'X86_64' },
+        EphemeralStorage: { SizeInGiB: 50 }, RuntimePlatform: { OperatingSystemFamily: 'LINUX', CpuArchitecture: ARCHES[arch].cpu },
         // ECS's own role. No task role: a job finds no AWS credentials.
         ExecutionRoleArn: env.EXECUTION_ROLE_ARN,
         ...(volumes.length && { Volumes: volumes.map((v) => ({ Name: v })) }),
@@ -713,7 +760,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // rolled back, without a restart. Only what they name stays unpacked, two
   // versions at most: the copy's temporary space holds no more than a few. A copy
   // handles one job at a time, so nothing removed here is in use.
-  async function patchedRunner(repo) {
+  // `archive` is the task's part of it, or nothing if the version was made before there
+  // was one for arm64.
+  async function patchedRunner(repo, arch) {
     const version = await versionFor(repo);
     const dir = path.join(work, version);
     fs.mkdirSync(work, { recursive: true });
@@ -727,7 +776,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       unpack(await s3.get(`versions/${version}/launcher.tar.gz`, CALL_MS), dir);
       unpacked.add(version);
     }
-    return { version, dir };
+    // Every version has the one for x64. If S3 can't say, the launch fails and is retried:
+    // GitHub's job isn't accepted yet.
+    const archive = `versions/${version}/${ARCHES[arch].archive}`;
+    return { version, dir, archive: arch === 'x64' || await s3.has(archive, CALL_MS) ? archive : undefined };
   }
 
   async function until(check, ms) {
@@ -738,15 +790,16 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // Runs the patched runner for one job, in a root of its own: it writes the
   // runner's configuration there. They talk through files (docs/stack.md,
   // "The patched runner").
-  function start(dir, jitConfig) {
+  function start(dir, jitConfig, arch) {
     const root = fs.mkdtempSync(path.join(work, 'job-'));
     const files = path.join(root, 'handoff');
     fs.mkdirSync(files);
     fs.cpSync(path.join(dir, 'bin'), path.join(root, 'bin'), { recursive: true });
-    // Its environment is only this: none of the launcher's AWS credentials.
+    // Its environment is only this: none of the launcher's AWS credentials. It evaluates
+    // the services' env:, whose runner.arch is that of the task, not of the launcher.
     const child = spawn(path.join(root, 'bin/Runner.Listener'), ['run', '--jitconfig', jitConfig], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
+      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
     });
     let output = '';
     let exited = false;
@@ -805,8 +858,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
   // Creates the job stack and answers its outputs. A stack that fails is left
   // as it is: only the sweeper deletes job stacks.
-  async function createJobStack(name, version, services, { overrides, tags }, { remaining, callMs }) {
-    const body = JSON.stringify(jobTemplate(name, version, services, overrides, env));
+  async function createJobStack(name, version, services, launch) {
+    const { request: { tags }, remaining, callMs } = launch;
+    const body = JSON.stringify(jobTemplate(name, version, services, launch, env));
     if (Buffer.byteLength(body) > TEMPLATE_LIMIT) {
       throw tooLarge(`${Buffer.byteLength(body)} bytes of at most 51,200 in its CloudFormation template`);
     }
@@ -855,10 +909,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // If ECS stops the task because it has no capacity for it, answers { lack }, its reason,
   // once the task has ended: no part of it can run any more. `lastly` is when no new task
   // would be started for the job; from then on this throws what `unplaced` makes.
-  async function takeover(held, task, services, { request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
+  async function takeover(held, task, services, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
-    const about = { checked, services, group: env.RUNNER_LOG_GROUP, task };
+    const about = { arch, checked, services, group: env.RUNNER_LOG_GROUP, task };
     let released = false;
     // The task as last shown, and why it ended, once it has.
     let seen;
@@ -1085,9 +1139,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       ...outcome, ...(['taken over', 'not seen'].includes(outcome.handoff) ? { task: attempt.task } : await cleanUp(attempt, stackName, timed)), version,
     });
     try {
-      const runner = await patchedRunner(repo);
+      const runner = await patchedRunner(repo, arch);
       version = runner.version;
-      held = start(runner.dir, jitConfig);
+      held = start(runner.dir, jitConfig, arch);
       const ours = (j) => Boolean(j && j.status === 'in_progress' && j.runner_id === runnerId);
       // The job, after a moment if GitHub doesn't show it with this runner yet.
       const settled = (j) => (ours(j) || completed(j) ? j : readUntil(readJob, ours, remaining));
@@ -1098,13 +1152,13 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (wait.why) throw new Error(wait.why);
 
       const report = held.services();
-      const refused = refusal(report, arch, held.token());
+      const refused = refusal(report, held.token());
       if (refused) throw new Error(refused);
       const { services } = report;
-      const archive = `versions/${version}/task.tar.gz`;
+      if (!runner.archive) throw new Error(noArchive(arch, version));
       // Before the stack is made: it may be too large.
-      const secret = secretOf(held.bootstrap(await s3.link(archive, LINK_SECONDS)), services);
-      const stack = await createJobStack(stackName, version, services, request, timed);
+      const secret = secretOf(held.bootstrap(await s3.link(runner.archive, LINK_SECONDS)), services);
+      const stack = await createJobStack(stackName, version, services, timed);
       await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
 
       // Before each request: a job cancelled or lost meanwhile gets no task, so this throws.

@@ -32,7 +32,8 @@ function read(key) {
 const publish = (...args) => spawnSync(path.join(__dirname, '..', 'publish.sh'), args, { env, encoding: 'utf8' });
 
 // A built version, as build.sh leaves it.
-function built(version, files = ['release.json', 'task.tar.gz', 'launcher.tar.gz']) {
+const FILES = ['release.json', 'task.tar.gz', 'task-arm64.tar.gz', 'launcher.tar.gz'];
+function built(version, files = FILES) {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'built-')), version);
   fs.mkdirSync(dir);
   for (const f of files) fs.writeFileSync(path.join(dir, f), `${f} of ${version}`);
@@ -47,14 +48,12 @@ test('a bucket with nothing published lists nothing', { skip }, () => {
 
 const pointers = () => ['live', 'candidate'].map((key) => (s3('list-objects-v2', '--prefix', key).Contents ? read(key) : undefined));
 
-test('publishing uploads all three files and moves no pointer; a published version is made live by name, and an earlier one again', { skip }, () => {
+test('publishing uploads all four files and moves no pointer; a published version is made live by name, and an earlier one again', { skip }, () => {
   const first = publish('publish', built('2.339.1-aaaaaaaaaaaa'));
   assert.equal(first.status, 0, first.stderr);
   assert.match(first.stdout, /^published: 2\.339\.1-aaaaaaaaaaaa$/m);
   assert.deepEqual(pointers(), [undefined, undefined]);
-  assert.equal(read('versions/2.339.1-aaaaaaaaaaaa/launcher.tar.gz'), 'launcher.tar.gz of 2.339.1-aaaaaaaaaaaa');
-  assert.equal(read('versions/2.339.1-aaaaaaaaaaaa/task.tar.gz'), 'task.tar.gz of 2.339.1-aaaaaaaaaaaa');
-  assert.equal(read('versions/2.339.1-aaaaaaaaaaaa/release.json'), 'release.json of 2.339.1-aaaaaaaaaaaa');
+  for (const f of FILES) assert.equal(read(`versions/2.339.1-aaaaaaaaaaaa/${f}`), `${f} of 2.339.1-aaaaaaaaaaaa`);
 
   assert.equal(publish('publish', built('2.340.0-bbbbbbbbbbbb')).status, 0);
   assert.equal(publish('live', '2.340.0-bbbbbbbbbbbb').status, 0);
@@ -104,9 +103,20 @@ test('an upload that stopped halfway is neither overwritten nor made live', { sk
   assert.deepEqual(pointers(), [live, undefined]);
 });
 
+test('a version that lacks one of its archives is never taken for published, whichever it is', { skip }, () => {
+  const live = read('live');
+  for (const [i, lacking] of ['task.tar.gz', 'task-arm64.tar.gz', 'launcher.tar.gz'].entries()) {
+    const version = `2.345.${i}-dddddddddddd`;
+    assert.notEqual(publish('publish', built(version, FILES.filter((f) => f !== lacking))).status, 0, lacking);
+    assert.doesNotMatch(publish('list').stdout, new RegExp(version), lacking);
+    for (const pointer of ['live', 'candidate']) assert.notEqual(publish(pointer, version).status, 0, lacking);
+  }
+  assert.deepEqual(pointers(), [live, undefined]);
+});
+
 test('a build without the record of its release is not published', { skip }, () => {
   const before = s3('list-objects-v2').Contents.length;
-  assert.notEqual(publish('publish', built('2.343.0-ffffffffffff', ['task.tar.gz', 'launcher.tar.gz'])).status, 0);
+  assert.notEqual(publish('publish', built('2.343.0-ffffffffffff', FILES.slice(1))).status, 0);
   assert.equal(s3('list-objects-v2').Contents.length, before);
 });
 

@@ -16,21 +16,22 @@ const done = (stdout = '') => ({ status: 0, stdout, stderr: '' });
 const failed = (stderr, status = 1) => ({ status, stdout: '', stderr });
 
 // build.sh, for a GitHub whose newest release is `newest`. `broken` names the
-// step that fails: release, source, test or build. `outdated` says whether main has
+// step that fails: release, source, test or build, or `test on arm64` for the tests on
+// that machine alone. `outdated` says whether main has
 // newer files of ours by now.
 function fakeBuild(w) {
   return (command, release) => {
     if (w.broken === command) return failed(`${command} failed`);
     if (command === 'outdated') return w.outdated ? done() : failed('', 3);
     w.ran.push(command);
-    const about = release && release.startsWith('{') ? JSON.parse(release) : { release: release || w.newest, commit: 'c'.repeat(40), sha256: 'd'.repeat(64) };
+    const about = release && release.startsWith('{') ? JSON.parse(release) : { release: release || w.newest, commit: 'c'.repeat(40), sha256: { x64: 'd'.repeat(64), arm64: 'e'.repeat(64) } };
     const version = `${about.release}-${w.ours}`;
     if (command === 'release') return done(`${JSON.stringify(about)}\n`);
     if (command === 'version') return done(`${version}\n`);
     if (command !== 'build') return done();
     const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'built-')), version);
     fs.mkdirSync(dir);
-    for (const f of ['release.json', 'task.tar.gz', 'launcher.tar.gz']) fs.writeFileSync(path.join(dir, f), JSON.stringify(about));
+    for (const f of ['release.json', 'task.tar.gz', 'task-arm64.tar.gz', 'launcher.tar.gz']) fs.writeFileSync(path.join(dir, f), JSON.stringify(about));
     return done(`${dir}\n`);
   };
 }
@@ -155,7 +156,12 @@ async function run(w, { release = '', version: proved = '', cancelled, crashed, 
   await job('decide', results.find === 'success', () => updateFor('decide').decide(version));
   const { next } = outputs.decide || {};
   await job('patch', next === 'build', direct('build.sh', 'source', found));
-  await job('test', results.patch === 'success', direct('build.sh', 'test', found));
+  // A job with a matrix: each machine runs to its end, and one that fails fails the job.
+  await job('test', results.patch === 'success', async () => {
+    let status = 0;
+    for (const arch of ['x64', 'arm64']) if ((await script('build.sh', 'test', found)).status !== 0 || w.broken === `test on ${arch}`) status = 1;
+    return status;
+  });
   let folder;
   await job('build', results.patch === 'success', async () => { const r = await script('build.sh', 'build', found); folder = r.stdout.trim(); return r.status; });
   await job('publish', next === 'prove' || (results.test === 'success' && results.build === 'success'), () => updateFor('publish').publish(version, next === 'build' ? folder : undefined));

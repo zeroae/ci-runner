@@ -22,6 +22,11 @@ const workflow = fs.readFileSync(path.join(__dirname, '..', 'patched-runner-proo
 const stepOf = (name) => workflow.match(new RegExp(`- name: ${name}\\n {8}run: \\|\\n((?: {10}.*\\n)+)`))[1];
 const checkOfVersion = stepOf('The job runs on the version under test');
 const runName = (given) => workflow.match(/^run-name: (.*)$/m)[1].replace(/\$\{\{ inputs\.(\w+) \}\}/g, (_, i) => given[i] || '').trim();
+// The labels of each of the workflow's jobs, one for each architecture of its matrix, in
+// the run 9001's first attempt.
+const arches = (workflow.match(/^ +arch: \[(.*)\]$/m) || [, 'x64'])[1].split(', ');
+const labelsOf = (arch, index) => workflow.match(/^ {4}runs-on: \[(.*)\]$/m)[1].replaceAll('"', '').split(', ')
+  .map((l) => l.replace(/\$\{\{ (.*?) \}\}/g, (_, of) => ({ 'matrix.arch': arch, 'github.run_id': 9001, 'github.run_attempt': 1, 'strategy.job-index': index })[of]));
 const inputs = [...workflow.match(/\n {4}inputs:\n((?: {6}.*\n)+)/)[1].matchAll(/^ {6}(\w+):$/gm)].map((m) => m[1]);
 
 function isApp(authorization) {
@@ -30,13 +35,16 @@ function isApp(authorization) {
     && crypto.verify('sha256', Buffer.from(`${head}.${body}`), keys.publicKey, Buffer.from(signature, 'base64url'));
 }
 
-// `candidate` is the version the canary repo's jobs run on. The run ends `takes`
-// ms after its start as `conclusion`, or as its check of the version says; an
+// `candidate` is the version the canary repo's jobs run on. Each job ends `takes`
+// ms after its start as `conclusion`, or as its check of the version says, and the run
+// with its last job. `jobs` has other values of these for one architecture's job, and
+// `copy` names the architectures that the canary repo's copy of the workflow knows. The run
+// ends as `ended`, if given, whatever its jobs do. An
 // ordinary cancellation does nothing if `stuck`. `answer` may stand in for GitHub's,
 // and `lost` starts the run without an answer. GitHub takes `slow` ms per answer, and
-// lists a run `listed` ms after its start. The job never gets a runner if `waits`. The proof is killed `kill` ms after its
+// lists a run `listed` ms after its start. A job never gets a runner if `waits`. The proof is killed `kill` ms after its
 // start, as GitHub kills a step: `dead` then resolves.
-function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, waits, lost, slow = 0, listed = 0, kill = Infinity, answer = () => undefined, env = ENV } = {}) {
+function setup({ copy = arches, jobs = {}, ended, candidate = VERSION, takes = 90e3, conclusion, stuck, waits, lost, slow = 0, listed = 0, kill = Infinity, answer = () => undefined, env = ENV } = {}) {
   let clock = T0;
   let run;
   let die;
@@ -60,19 +68,29 @@ function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, waits, lo
     if (call === `POST ${REPO}/actions/workflows/patched-runner-proof.yml/dispatches`) {
       if (body.ref !== 'main' || Object.keys(body.inputs).some((i) => !inputs.includes(i))) return res(422, { message: 'Unexpected inputs provided' });
       const checked = spawnSync('bash', ['-e', '-c', checkOfVersion], { env: { PATH: process.env.PATH, VERSION: body.inputs.version, CI_RUNNER_VERSION: candidate } });
-      run = { name: runName(body.inputs), listed: clock + listed, ends: clock + takes, conclusion: conclusion || (checked.status === 0 ? 'success' : 'failure') };
+      const jobOf = (arch, i) => {
+        const own = { takes, waits, conclusion: conclusion || (checked.status === 0 ? 'success' : 'failure'), ...jobs[arch] };
+        return { ...own, labels: labelsOf(arch, i), ends: clock + own.takes };
+      };
+      run = {
+        name: runName(body.inputs), listed: clock + listed, jobs: copy.map(jobOf),
+        get ends() { return Math.max(...this.jobs.map((j) => j.ends)); },
+        get conclusion() { return ended || this.jobs.map((j) => j.conclusion).find((c) => c !== 'success') || 'success'; },
+      };
       if (lost) throw new TypeError('fetch failed');
       return body.return_run_details ? res(200, { workflow_run_id: 9001, html_url: LINK }) : res(204);
     }
     if (call === `GET ${REPO}/actions/runs/9001`) return clock >= run.ends ? res(200, { status: 'completed', conclusion: run.conclusion, html_url: LINK }) : res(200, { status: 'queued', conclusion: null });
-    if (call === `GET ${REPO}/actions/runs/9001/jobs`) return res(200, { jobs: [{ status: waits ? 'queued' : 'in_progress', html_url: LINK }] });
+    if (call === `GET ${REPO}/actions/runs/9001/jobs`) {
+      return res(200, { jobs: run.jobs.map((j) => ({ labels: j.labels, html_url: LINK, ...(clock >= j.ends ? { status: 'completed', conclusion: j.conclusion } : { status: j.waits ? 'queued' : 'in_progress', conclusion: null }) })) });
+    }
     if (call.startsWith(`GET ${REPO}/actions/workflows/patched-runner-proof.yml/runs?`)) {
       const theirs = { id: 8999, display_title: runName({ started_by: '76-1' }), status: 'in_progress' };
       return res(200, { workflow_runs: [...(run && clock >= run.listed ? [{ id: 9001, display_title: run.name, html_url: LINK }] : []), theirs] });
     }
     const cancel = call.match(/^POST .*\/actions\/runs\/9001\/(cancel|force-cancel)$/);
     if (cancel) {
-      if (!stuck || cancel[1] === 'force-cancel') run = { ...run, ends: clock + 5e3, conclusion: 'cancelled' };
+      if (!stuck || cancel[1] === 'force-cancel') for (const j of run.jobs) if (j.ends > clock) Object.assign(j, { ends: clock + 5e3, conclusion: 'cancelled' });
       return res(202, {});
     }
     return res(404, { message: 'Not Found' });
@@ -307,4 +325,112 @@ test('as a command it answers by its exit status, and by one line on its output'
   assert.deepEqual([r.status, r.stdout, r.stderr], [1, 'proof failed\n', 'PROOF_APP_ID is not set\n']);
   const c = spawnSync(process.execPath, [path.join(__dirname, '..', 'prove.js'), 'cancel'], { env: { PATH: process.env.PATH }, encoding: 'utf8' });
   assert.deepEqual([c.status, c.stdout, c.stderr], [1, '', 'PROOF_APP_ID is not set\n']);
+});
+
+// From here on: the proof's two jobs, one for each architecture.
+test('an old copy of the workflow, which knows only x64, fails the proof, and the log says what to copy', async () => {
+  const t = setup({ copy: ['x64'] });
+  assert.equal(await t.prove(VERSION), 1);
+  assert.deepEqual([t.out, t.err], [['proof failed'], ['no job ran on arm64, so the canary repo\'s copy of the proof workflow is an old one: copy patched-runner/patched-runner-proof.yml there again']]);
+});
+
+test('a version passes only with a job on each architecture, each with a job label of its own', async () => {
+  const t = setup();
+  assert.equal(await t.prove(VERSION), 0);
+  const labels = t.run().jobs.map((j) => j.labels);
+  assert.deepEqual(labels.map((l) => l.filter((x) => ['x64', 'arm64'].includes(x))), [['x64'], ['arm64']]);
+  assert.deepEqual(labels.map((l) => l.filter((x) => x.startsWith('ci-job-'))), [['ci-job-9001-1-proof-0'], ['ci-job-9001-1-proof-1']]);
+});
+
+test('a job that fails on one architecture alone fails the proof', async () => {
+  for (const arch of ['x64', 'arm64']) {
+    const t = setup({ jobs: { [arch]: { conclusion: 'failure' } } });
+    assert.equal(await t.prove(VERSION), 1);
+    assert.deepEqual([t.out, t.err], [['proof failed'], ['the proof job ended as failure']]);
+  }
+});
+
+test('a run that passed though the job of one architecture did not succeed fails the proof, and the log says how that job ended', async () => {
+  for (const arch of ['x64', 'arm64']) {
+    // As with `continue-on-error`, or an `if:` that leaves the job out.
+    for (const conclusion of ['failure', 'skipped']) {
+      const t = setup({ ended: 'success', jobs: { [arch]: { conclusion } } });
+      assert.equal(await t.prove(VERSION), 1);
+      assert.deepEqual([t.out, t.err], [['proof failed'], [`the run passed, but its proof job on ${arch} ended as ${conclusion}`]]);
+    }
+  }
+});
+
+test('a job that GitHub still lists as unfinished, though the run has passed, is asked for again', async () => {
+  const labels = (arch) => ({ labels: [arch] });
+  const jobs = [{ ...labels('x64'), status: 'completed', conclusion: 'success' }, { ...labels('arm64'), status: 'in_progress', conclusion: null }];
+  const t = setup({ answer: (call, n) => (/\/jobs$/.test(call) && n < 3 ? [200, { jobs }] : undefined) });
+  assert.equal(await t.prove(VERSION), 0);
+  assert.deepEqual([t.out, t.err], [['proof passed'], []]);
+});
+
+test('which jobs ran is asked again while GitHub fails, and a proof that never hears it fails without quoting GitHub', async () => {
+  const words = `${LINK} of zeroae/${CANARY} failed`;
+  for (const other of [[502, { message: words }], [200, { jobs: words }], [200, { jobs: [] }], new TypeError(words)]) {
+    const answer = (until) => (call, n) => (/\/jobs$/.test(call) && n < until ? other : undefined);
+    assert.equal(await setup({ answer: answer(4) }).prove(VERSION), 0);
+    const t = setup({ answer: answer(Infinity) });
+    assert.equal(await t.prove(VERSION), 1);
+    assert.deepEqual([t.out, t.err], [['proof failed'], ['the run passed, but GitHub didn\'t say in time how its job on each architecture ended']]);
+    assert.ok(t.minutes() < 21, `${t.minutes()} minutes`);
+  }
+});
+
+test('each job checks its own architecture, by the runner and by the machine', () => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'uname-'));
+  const check = (ARCH, RUNNER_SAYS, machine) => {
+    fs.writeFileSync(path.join(bin, 'uname'), `#!/bin/sh\necho ${machine}\n`, { mode: 0o755 });
+    return spawnSync('bash', ['-ec', stepOf('The job runs on its own architecture')], { env: { PATH: `${bin}:${process.env.PATH}`, ARCH, RUNNER_SAYS } }).status;
+  };
+  assert.deepEqual([check('x64', 'X64', 'x86_64'), check('arm64', 'ARM64', 'aarch64')], [0, 0]);
+  for (const wrong of [['x64', 'ARM64', 'aarch64'], ['arm64', 'X64', 'x86_64'], ['arm64', 'X64', 'aarch64'], ['arm64', 'ARM64', 'x86_64'], ['', 'X64', 'x86_64']]) {
+    assert.equal(check(...wrong), 1, wrong.join(' '));
+  }
+});
+
+test('when only one job never got a runner, the log names it, and the update hears of it unless the other job failed', async () => {
+  const output = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'output-')), 'out');
+  const waiting = { takes: Infinity, waits: true };
+  for (const [x64, said, heard] of [
+    [{}, 'the proof job on arm64 never got a runner in 20 minutes', true],
+    [{ takes: Infinity }, 'the proof job on arm64 never got a runner in 20 minutes', true],
+    // Then the version may well be at fault.
+    [{ conclusion: 'failure' }, 'the proof job on x64 failed, the proof job on arm64 never got a runner in 20 minutes', false],
+  ]) {
+    const t = setup({ jobs: { x64, arm64: waiting }, env: { ...ENV, GITHUB_OUTPUT: output() } });
+    assert.equal(await t.prove(VERSION), 1);
+    assert.deepEqual([t.out, t.err], [['proof failed'], [`${said}, and was cancelled`]]);
+    assert.equal(fs.existsSync(t.env.GITHUB_OUTPUT) && fs.readFileSync(t.env.GITHUB_OUTPUT, 'utf8'), heard && 'runner=none\n');
+  }
+});
+
+test('when only one job hasn\'t finished, the log names it', async () => {
+  const t = setup({ jobs: { x64: { takes: Infinity } } });
+  assert.equal(await t.prove(VERSION), 1);
+  assert.deepEqual(t.err, ['the proof job on x64 had not finished after 20 minutes, and was cancelled']);
+});
+
+test('a job that GitHub lists without its labels is told of without an architecture', async () => {
+  const jobs = [{ status: 'completed', conclusion: 'success', labels: [] }, { status: 'queued', conclusion: null }];
+  const t = setup({ takes: Infinity, answer: (call) => (/\/jobs$/.test(call) ? [200, { jobs }] : undefined) });
+  assert.equal(await t.prove(VERSION), 1);
+  assert.deepEqual(t.err, ['the proof job never got a runner in 20 minutes, and was cancelled']);
+});
+
+test('a proof that ends early leaves neither job running, whether each has a runner or waits for one', async () => {
+  for (const jobs of [{}, { arm64: { waits: true } }, { x64: { takes: 30e3 }, arm64: { waits: true } }]) {
+    for (const stuck of [false, true]) {
+      const t = await left({ jobs, stuck });
+      assert.deepEqual([t.status, t.err], [0, ['the proof job was cancelled']]);
+      assert.ok(t.run().jobs.every((j) => Number.isFinite(j.ends)));
+      const late = setup({ takes: Infinity, jobs, stuck });
+      assert.equal(await late.prove(VERSION), 1);
+      assert.ok(late.run().jobs.every((j) => Number.isFinite(j.ends)));
+    }
+  }
 });
