@@ -1324,10 +1324,30 @@ test('other jobs launch beside a service job that waits for capacity, within the
   }
 });
 
+// What Fargate shows of a task, as seen live on 2026-12-27: its network interface, and
+// while it pulls the images no more than that.
+const eni = (status) => ({ attachments: [{ type: 'ElasticNetworkInterface', status }] });
+test('an image that takes long to pull is not taken for a lack of capacity, after a shortage either', async () => {
+  for (const [refusals, plan] of [[0, withCache], [19, withCache], [0, checked('cache')], [19, checked('cache')]]) {
+    let since;
+    const t = setup({ plan, timed: true, run: (n) => (n <= refusals ? refused() : MADE), task: () => {
+      since ??= t.waited();
+      const s = t.waited() - since;
+      const pending = { desiredStatus: 'RUNNING', lastStatus: s < 9 ? 'PROVISIONING' : 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }, { name: 'cache', lastStatus: 'PENDING' }] };
+      if (s < 330) return { ...pending, ...eni(s < 3 ? 'PRECREATED' : s < 6 ? 'ATTACHING' : 'ATTACHED') };
+      return { ...running, pullStartedAt: new Date(T0), ...eni('ATTACHED') };
+    } });
+    await t.deliver();
+    assert.equal(t.failed(), '');
+    assert.equal(t.logs.at(-2).handoff, 'taken over', `${refusals} refusals`);
+  }
+});
+
 test('the patched runner keeps its session until ECS has a machine for the task', async () => {
-  const waits = [{ desiredStatus: 'RUNNING', lastStatus: 'PROVISIONING' }, { desiredStatus: 'RUNNING', lastStatus: 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }, { name: 'cache', lastStatus: 'PENDING' }] }];
+  const waits = [{ desiredStatus: 'RUNNING', lastStatus: 'PROVISIONING', ...eni('ATTACHING') }, { desiredStatus: 'RUNNING', lastStatus: 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }, { name: 'cache', lastStatus: 'PENDING' }] }];
   for (const placed of [
     { ...waits[1], pullStartedAt: new Date(T0) },
+    { ...waits[1], ...eni('ATTACHED') },
     { ...waits[1], lastStatus: 'ACTIVATING' },
     { ...waits[1], containers: [{ name: 'runner', lastStatus: 'PENDING' }, { name: 'cache', lastStatus: 'RUNNING' }] },
   ]) {
@@ -1395,6 +1415,57 @@ for (const [what, task, why] of [
     assert.deepEqual(t.sent, [], 'GitHub never queues it again');
   });
 }
+
+test('an image that Fargate could not pull is told with its service, though it gives the reason for the task alone', async () => {
+  const E = 'CannotPullContainerError: ';
+  // Seen live on 2026-12-27.
+  const NO_TAG = `${E}pull image manifest has been retried 7 time(s): failed to resolve ref public.ecr.aws/docker/library/redis:no-such-tag: public.ecr.aws/docker/library/redis:no-such-tag: not found`;
+  const RATE = `${E}pull image manifest has been retried 5 time(s): httpReadSeeker: failed open: unexpected status code https://registry-1.docker.io/v2/library/redis/manifests/sha256:0a: 429 Too Many Requests`;
+  const PLATFORM = `${E}pull image manifest has been retried 1 time(s): image Manifest does not contain descriptor matching platform 'linux/amd64'`;
+  const TIMEOUT = `${E}failed to copy: Get "https://prod-us-east-1-starport-layer-bucket.s3.us-east-1.amazonaws.com/1": i/o timeout`;
+  const missing = (image) => `${E}failed to resolve ref ${image}: not found`;
+  const maybe = (reason, ids) => `${reason} (maybe the image of ${ids.includes(',') ? 'one of the services' : 'the service'} ${ids})`;
+  const ecr = 'public.ecr.aws/docker/library/redis';
+  // The image of each, with its digest if it was pulled.
+  for (const [reason, { cache, db, web = ['o/web', 'sha256:3'] }, why] of [
+    [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', NO_TAG)],
+    [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:no-such-tag`] }, `${unpulled('cache', NO_TAG)}; ${unpulled('db', NO_TAG)}`],
+    // Neither was pulled, and one name holds the other.
+    [missing(`${ecr}:7-nope`), { cache: [`${ecr}:7-nope`], db: [`${ecr}:7`] }, unpulled('cache', missing(`${ecr}:7-nope`))],
+    [missing('us.gcr.io/p/a:1'), { cache: ['us.gcr.io/p/a:1'], db: ['gcr.io/p/a:1'] }, unpulled('cache', missing('us.gcr.io/p/a:1'))],
+    [missing('ghcr.io/o/a.b:1'), { cache: ['ghcr.io/o/a.b:1'], db: ['ghcr.io/o/a-b:1'] }, unpulled('cache', missing('ghcr.io/o/a.b:1'))],
+    [missing('ghcr.io/o/a-b:1'), { cache: ['ghcr.io/o/a-b:1'], db: ['ghcr.io/o/a.b:1'] }, unpulled('cache', missing('ghcr.io/o/a-b:1'))],
+    [missing('docker.io/library/redis:6'), { cache: ['redis:6'], db: ['docker.io/redis:7'] }, unpulled('cache', missing('docker.io/library/redis:6'))],
+    [missing('docker.io/library/rediss:latest'), { cache: ['rediss'], db: ['redis'] }, unpulled('cache')],
+    [missing('ghcr.io/o/a:latest@sha256:0b'), { cache: ['ghcr.io/o/a:latest@sha256:0b'], db: ['o/a'] }, unpulled('cache', missing('ghcr.io/o/a:latest@sha256:0b'))],
+    [missing('docker.io/library/redis:7@sha256:0b'), { cache: ['redis:7@sha256:0b'], db: ['redis:7'] }, unpulled('cache', missing('docker.io/library/redis:7@sha256:0b'))],
+    // Only its repository is named, which others have too.
+    [missing('docker.io/library/redis@sha256:0b'), { cache: ['redis:6'], db: ['postgres'] }, unpulled('cache', missing('docker.io/library/redis@sha256:0b'))],
+    [RATE, { cache: ['redis:6'], db: ['postgres:18'] }, unpulled('cache', RATE)],
+    [RATE, { cache: ['redis:6'], db: ['redis:7', 'sha256:1'] }, unpulled('cache', RATE)],
+    [RATE, { cache: ['redis:6'], db: ['r.example/redis:7', 'sha256:1'] }, unpulled('cache', RATE)],
+    [RATE, { cache: ['redis:6'], db: ['redis:7'], web: ['o/web'] }, maybe(RATE, 'cache, db')],
+    // The tag is cut off, so it looks like that of the other, which was pulled.
+    [`${E}failed to resolve ref ${ecr}:7`, { cache: [`${ecr}:7.2`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', `${E}failed to resolve ref ${ecr}:7`)],
+    // One that was pulled isn't blamed, whatever the reason says.
+    [RATE, { cache: ['o/other'], db: ['redis:7', 'sha256:1'] }, maybe(RATE, 'cache')],
+    // None is named, and it may be the runner's.
+    [PLATFORM, { cache: ['o/arm'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache')],
+    [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db')],
+    [TIMEOUT, { cache: ['redis', 'sha256:2'], db: ['postgres', 'sha256:1'] }, TIMEOUT],
+    [missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest'), { cache: ['redis'], db: ['postgres'] }, missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest')],
+    // It is ECS that says whose it is, if it does.
+    [RATE, { cache: ['redis:6'], db: ['redis:7', undefined, RATE] }, unpulled('db', RATE)],
+  ]) {
+    const container = (name, [image, imageDigest, said]) => ({ name, image, imageDigest, reason: said, lastStatus: 'STOPPED' });
+    const t = setup({ plan: { report: { services: [redis, { ...redis, id: 'db', ports: [] }, { ...redis, id: 'web', ports: [] }] } }, watch: Infinity, task: {
+      desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'TaskFailedToStart', stoppedReason: reason,
+      containers: [container('runner', ['1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest']), container('cache', cache), container('db', db), container('web', web)],
+    } });
+    await t.deliver();
+    assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
+  }
+});
 
 // ECS's words for an entrypoint: that isn't in the image, as seen live on 2026-12-25.
 const cannotStart = (why) => `CannotStartContainerError: ResourceInitializationError: failed to create new container runtime task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: ${why}`;
