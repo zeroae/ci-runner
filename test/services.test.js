@@ -1324,13 +1324,15 @@ test('an image that Fargate could not pull is told with its service, though it g
   const RATE = `${E}pull image manifest has been retried 5 time(s): httpReadSeeker: failed open: unexpected status code https://registry-1.docker.io/v2/library/redis/manifests/sha256:0a: 429 Too Many Requests`;
   const PLATFORM = `${E}pull image manifest has been retried 1 time(s): image Manifest does not contain descriptor matching platform 'linux/amd64'`;
   const TIMEOUT = `${E}failed to copy: Get "https://prod-us-east-1-starport-layer-bucket.s3.us-east-1.amazonaws.com/1": i/o timeout`;
+  const OURS = `${E}failed to copy: httpReadSeeker: failed open: unexpected status code https://1.dkr.ecr.us-east-1.amazonaws.com/v2/ci-runner/manifests/sha256:0a: 403 Forbidden`;
+  const NO_NETWORK = 'ResourceInitializationError: unable to pull secrets or registry auth: i/o timeout';
   const missing = (image) => `${E}failed to resolve ref ${image}: not found`;
   const maybe = (reason, ids) => `${reason} (maybe the image of ${ids.includes(',') ? 'one of the services' : 'the service'} ${ids})`;
   const ecr = 'public.ecr.aws/docker/library/redis';
   // Said where another service's image has no digest either: ECS may not have come to it.
   const MORE = '; other images weren\'t pulled either and may be wrong too';
   // The image of each, with its digest if it was pulled.
-  for (const [reason, { cache, db, web = ['o/web', 'sha256:3'] }, why] of [
+  for (const [reason, { cache, db, web = ['o/web', 'sha256:3'], ours = ['runner'] }, why] of [
     [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', NO_TAG)],
     [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:no-such-tag`] }, `${unpulled('cache', NO_TAG)}; ${unpulled('db', NO_TAG)}`],
     // Neither was pulled, and one name holds the other.
@@ -1358,14 +1360,21 @@ test('an image that Fargate could not pull is told with its service, though it g
     [PLATFORM, { cache: ['o/arm'], db: ['o/arm'] }, maybe(PLATFORM, 'cache, db')],
     [TIMEOUT, { cache: ['redis', 'sha256:2'], db: ['postgres', 'sha256:1'] }, TIMEOUT],
     [missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest'), { cache: ['redis'], db: ['postgres'] }, missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest')],
+    [OURS, { cache: ['redis'], db: ['postgres'], ours: ['runner', '0-volumes'] }, OURS],
+    // One image, spelled in two ways.
+    [PLATFORM, { cache: ['redis'], db: ['docker.io/library/redis:latest'] }, maybe(PLATFORM, 'cache, db')],
     // It is ECS that says whose it is, if it does.
     [RATE, { cache: ['redis:6'], db: ['redis:7', undefined, RATE] }, unpulled('db', RATE) + MORE],
+    [RATE, { cache: ['redis'], db: ['redis:latest', undefined, RATE] }, unpulled('db', RATE)],
     [RATE, { cache: ['redis:6', undefined, RATE], db: ['redis:7', undefined, RATE] }, `${unpulled('cache', RATE)}; ${unpulled('db', RATE)}`],
+    // It isn't about an image.
+    [NO_NETWORK, { cache: ['redis'], db: ['postgres'] }, NO_NETWORK],
+    [NO_CAPACITY, { cache: ['redis'], db: ['postgres'] }, NO_CAPACITY],
   ]) {
     const container = (name, [image, imageDigest, said]) => ({ name, image, imageDigest, reason: said, lastStatus: 'STOPPED' });
     const t = setup({ plan: { report: { services: [redis, { ...redis, id: 'db', ports: [] }, { ...redis, id: 'web', ports: [] }] } }, watch: Infinity, task: {
-      desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'TaskFailedToStart', stoppedReason: reason,
-      containers: [container('runner', ['1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest']), container('cache', cache), container('db', db), container('web', web)],
+      desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'TaskFailedToStart', stoppedReason: reason, pullStartedAt: new Date(T0),
+      containers: [...ours.map((name) => container(name, ['1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest'])), container('cache', cache), container('db', db), container('web', web)],
     } });
     await t.deliver();
     assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);

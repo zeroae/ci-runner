@@ -527,13 +527,14 @@ function withPullReason(task, services) {
 
 // Whether a service's image can't be pulled and another service's wasn't pulled either.
 // AWS tells of only one image, so the other may be wrong too, or ECS had not come to it.
-// A reason that no container has is told with a "maybe", of one of those not pulled.
-function othersUnpulled({ stoppedReason, containers = [] }, services) {
+// A reason that no container has is either told with a "maybe", of one of those not pulled,
+// or not about a service's image. Two services may spell one image differently.
+function othersUnpulled({ containers = [] }, services, maybe) {
   const own = containers.filter((c) => services.some(({ id }) => id === c.name));
   const told = containers.filter((c) => kindOf(c.reason) === 'image');
-  const unpulled = new Set(own.filter((c) => c.image && !c.imageDigest).map((c) => c.image));
-  if (!told.length) return kindOf(stoppedReason) === 'image' && unpulled.size > 1;
-  told.forEach((c) => unpulled.delete(c.image));
+  const unpulled = new Set(own.filter((c) => !c.imageDigest).map((c) => imageOf(c.image).whole));
+  if (!told.length) return maybe && unpulled.size > 1;
+  told.forEach((c) => unpulled.delete(imageOf(c.image).whole));
   return own.some((c) => told.includes(c)) && unpulled.size > 0;
 }
 
@@ -580,7 +581,8 @@ function endOf(ended, about) {
     cut(withoutValues(ownReason, services)),
     ofTask && explained(ofTask, cut(withoutValues(ofTask, services))),
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
-    othersUnpulled(task, services) && 'other images weren\'t pulled either and may be wrong too',
+    // If no container has the reason, a changed task is one that says "maybe".
+    othersUnpulled(task, services, task !== ended) && 'other images weren\'t pulled either and may be wrong too',
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
     Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
     stopped,
