@@ -11,6 +11,7 @@
 //               report the job failed if this is 'failing', or else once the
 //               file it names exists in the handoff's folder
 //   deaf        never reports the job failed
+// It notes a message of several lines as one, with \r between them.
 //   crashes     exits without a word: as soon as it holds the job, or once
 //               released if this is 'released', or as cancelled takes a file
 // Not a test file itself (`make test` runs *.test.js).
@@ -47,7 +48,7 @@ setInterval(() => {
   // The runner looks for these two only while it holds the job, in this order.
   if (!fs.existsSync(file('ready'))) return;
   if (fs.existsSync(file('done'))) { saw('done'); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
-  if (plan.cancelled !== 'failing' && !plan.deaf && fs.existsSync(file('failed'))) { saw('failed ' + fs.readFileSync(file('failed'), 'utf8')); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
+  if (plan.cancelled !== 'failing' && !plan.deaf && fs.existsSync(file('failed'))) { saw('failed ' + fs.readFileSync(file('failed'), 'utf8').replaceAll('\\n', '\\r')); fs.writeFileSync(file('stopped'), ''); process.exit(0); }
 }, 5);
 `;
 const archive = (() => {
