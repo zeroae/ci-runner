@@ -1843,6 +1843,18 @@ test('a job is failed, and its task stopped, before the launcher\'s own time run
   })))));
 });
 
+test('each call to AWS before the task has a time limit: with all of them as slow as that, the job still gets its task', async () => {
+  // From the first read of the pointers on. A call without a limit would take for ever.
+  for (const m of [undefined, CANARY]) {
+    const t = published(setup({ canary: 'canary', plan: withCache, timed: true, spent: 210e3, hangs: { from: Infinity, aws: true, github: false, slow: true } }));
+    t.objects.candidate = `${V2}\n`;
+    assert.equal(await t.deliver(m), 0);
+    assert.ok(t.left() >= 5e3, `${t.left()} ms left`);
+    assert.deepEqual(t.logs.filter((l) => l.handoff).map((l) => [l.handoff, l.version]), [['taken over', m ? V2 : V1]]);
+    assert.equal(t.of('putSecret').length, 1);
+  }
+});
+
 test('a job whose services are healthy, but that has no time left to be seen starting, is left to its task', async () => {
   let time = 450e3;
   const t = setup({ plan: checked('db'), watch: Infinity, task: () => { time -= 200e3; return waitingFor({ db: 'HEALTHY' }); }, remaining: () => time });
