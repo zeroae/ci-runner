@@ -367,17 +367,21 @@ CI runner ran no job when the warning came. An instance from `make hand-launch`,
 or a task run by hand, carries no job tags, so the notifier ignores it and logs
 `ignored: <instance> is no job instance of this stack` (`... no job task
 ...` for a task). A line `ignored <id>: AWS had no Spot capacity for it, so its runner
-never started` means the task never had a machine, so nothing was reclaimed: the launcher
+never started` almost always means that the task never had a machine, so nothing was
+reclaimed (the exception is below): the launcher
 tries a service job again ("Read the logs", below). A task's stop code is in
 `describe-tasks` (below): `SpotInterruption` is a reclaim if the task ever had a machine
 (it has a `pullStartedAt`, or a container with an exit code or a
 `Cannot...ContainerError`), and otherwise most likely means that there was no Spot
 capacity for it. The launcher and the notifier also count a network interface that is
 `ATTACHED`, which can be the only sign while images are pulled. You can't see that one
-afterwards: a stopped task shows its interface as `DELETED`. So trust the launcher's log
-over `describe-tasks`: it remembers the interface. The notifier looks anew at each event,
-so it may miss one that is gone by then, and log `had no Spot capacity` for a reclaim. If
-it also logged `reported` for the task, that line is the right one. A job that sits
+afterwards: a stopped task shows its interface as `DELETED`. The notifier looks anew at
+each event, so it may miss one that is gone by then, and log `had no Spot capacity` for a
+reclaim. If it also logged `reported` for the task, that line is the right one. For a
+service job, trust the launcher's log over both, since it remembers the interface: a
+`no_capacity` line, or a `why` that starts with `AWS had no`, is a shortage, and a `why`
+that starts with `The job's task ended before its first step: Your Spot Task was
+interrupted` is a reclaim. A job that sits
 *Waiting for a runner* is not lost: see [traps.md](traps.md), then the launcher's
 log.
 
@@ -753,8 +757,9 @@ again. Find out which of these it is:
     Nothing is left to tell GitHub, so only the launcher's line has this message
     (`"unreported": true`), and GitHub fails the job about 10 minutes later.
   - `the patched runner stopped before it held the job` or `the patched runner did not take
-    the job GitHub gave it`: most likely the patch too. If the line has
-    `"unreported": true`, the job's page doesn't have the message.
+    the job GitHub gave it`: most likely the patch too: mend it. With `"unreported": true`,
+    the message may not be on the job's page, and GitHub fails a job that is still in
+    progress about 10 minutes later.
   - `the runner exited with code ...`: the version's runner failed inside the task, so
     suspect the patch. Read the task's log.
   - a service that failed to start: read the reason, and its log if the message links to

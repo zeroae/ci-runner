@@ -1366,9 +1366,11 @@ files of ours. There is one issue, open while the patched runner is not up to da
   `github-actions[bot]`, since anyone can open an issue here.
 - The date is GitHub's own (`runtime_deprecates_at` of
   `GET /orgs/{org}/actions/runners/deprecations/{version}`). GitHub gives it late,
-  and only the App may ask, so without it the date is an estimate: 63 days from the
-  first newer release. On 2026-12-24, GitHub's date for 2.335.1 was 66 days after
-  2.336.0.
+  and in the workflow only the App may ask, so without it the date is an estimate: 63
+  days from the first newer release. GitHub's documentation asks for admin access, but
+  reading self-hosted runners is enough for an App: on 2026-12-27 it was told that 2.339.1
+  has no date yet. GitHub's date for 2.330.0 was 63 days after 2.331.0, and the one for
+  2.335.1 was 66 days after 2.336.0.
 - GitHub hides a secret in a log but not in an issue. So the text is made only from
   the words in `report.js` and from versions and dates that match a pattern.
 
