@@ -17,9 +17,9 @@
 // Not a test file itself (`make test` runs *.test.js).
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { gzipSync } = require('node:zlib');
+const { temp } = require('./temp.js');
 
 // Runner.Listener run --jitconfig <config>
 const FAKE_RUNNER = `#!/usr/bin/env node
@@ -52,12 +52,10 @@ setInterval(() => {
 }, 5);
 `;
 const archive = (() => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-'));
+  const dir = temp('archive-');
   fs.mkdirSync(path.join(dir, 'bin'));
   fs.writeFileSync(path.join(dir, 'bin/Runner.Listener'), FAKE_RUNNER, { mode: 0o755 });
-  const tar = gzipSync(execFileSync('tar', ['--format=ustar', '-C', dir, '-cf', '-', '.']));
-  fs.rmSync(dir, { recursive: true });
-  return tar;
+  return gzipSync(execFileSync('tar', ['--format=ustar', '-C', dir, '-cf', '-', '.']));
 })();
 
 const jitConfig = (plan) => Buffer.from(JSON.stringify(plan)).toString('base64');

@@ -3,12 +3,12 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { gunzipSync, gzipSync } = require('node:zlib');
 const { unpack } = require('../functions/unpack.js');
+const { temp } = require('./temp.js');
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'unpack-'));
+const tmp = () => temp('unpack-');
 // An archive as patched-runner/build.sh makes one.
 const tar = (dir, ...args) => gzipSync(execFileSync('tar', ['--format=ustar', '--sort=name', '--mtime=@0', '-C', dir, '-cf', '-', ...args, '.']));
 

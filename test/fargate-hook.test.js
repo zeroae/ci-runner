@@ -6,8 +6,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { temp } = require('./temp.js');
 
 // A container as the worker sends it, with the settings it always sends.
 const container = (image, more = {}) => ({
@@ -18,7 +18,7 @@ const redis = container('redis:7', { portMappings: ['6379:6379'] });
 
 // Runs the hook as a task of that architecture would: only its node differs.
 function hook(command, args, arch = 'x64') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-'));
+  const dir = temp('hook-');
   const responseFile = path.join(dir, 'response.json');
   const cpu = path.join(dir, 'cpu.js');
   fs.writeFileSync(cpu, `Object.defineProperty(process, 'arch', { value: '${arch}' });`);
@@ -28,7 +28,6 @@ function hook(command, args, arch = 'x64') {
     input: JSON.stringify({ command, responseFile, args, state: null }), encoding: 'utf8',
   });
   const response = fs.readFileSync(responseFile, 'utf8');
-  fs.rmSync(dir, { recursive: true });
   return { status, stdout, stderr, response };
 }
 

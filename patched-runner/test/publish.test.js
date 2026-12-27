@@ -4,9 +4,9 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { skip, startEmulator } = require('../../test/aws-emulator.js');
+const { temp } = require('../../test/temp.js');
 
 const BUCKET = 'ci-runner-runners-000000000000';
 let aws;
@@ -14,7 +14,7 @@ let env;
 before(async () => {
   if (skip) return;
   aws = await startEmulator();
-  env = { PATH: process.env.PATH, HOME: os.tmpdir(), ...aws.cliEnv, RUNNER_BUCKET: BUCKET, PROFILE: '', REGION: 'us-east-1' };
+  env = { PATH: process.env.PATH, HOME: temp('home-'), ...aws.cliEnv, RUNNER_BUCKET: BUCKET, PROFILE: '', REGION: 'us-east-1' };
   s3('create-bucket');
 });
 after(() => aws?.stop());
@@ -25,7 +25,7 @@ function s3(op, ...args) {
   return r.stdout && JSON.parse(r.stdout);
 }
 function read(key) {
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 's3-')), 'object');
+  const file = path.join(temp('s3-'), 'object');
   s3('get-object', '--key', key, file);
   return fs.readFileSync(file, 'utf8');
 }
@@ -34,7 +34,7 @@ const publish = (...args) => spawnSync(path.join(__dirname, '..', 'publish.sh'),
 // A built version, as build.sh leaves it.
 const FILES = ['release.json', 'task.tar.gz', 'task-arm64.tar.gz', 'launcher.tar.gz'];
 function built(version, files = FILES) {
-  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'built-')), version);
+  const dir = path.join(temp('built-'), version);
   fs.mkdirSync(dir);
   for (const f of files) fs.writeFileSync(path.join(dir, f), `${f} of ${version}`);
   return dir;

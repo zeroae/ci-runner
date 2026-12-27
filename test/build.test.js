@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { build, LIMIT } = require('../scripts/build-template.js');
+const { temp } = require('./temp.js');
 
 const root = path.join(__dirname, '..');
 
@@ -19,7 +20,7 @@ function load(code) {
 }
 
 test('an inline marker and its ZipFile line become one double-quoted ZipFile string', () => {
-  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'tpl-'));
+  const dir = temp('tpl-');
   const src = "'use strict';\n\nexports.handler = () => \"a\\\\b\";\n";
   fs.writeFileSync(path.join(dir, 'f.js'), src);
   fs.writeFileSync(path.join(dir, 't.yaml'), 'A:\n  Code:\n    ZipFile: |\n      //@inline f.js\nB: 2\n');
@@ -31,7 +32,7 @@ test('an inline marker and its ZipFile line become one double-quoted ZipFile str
 });
 
 test('an inlined file\'s local require() is bundled in, so the result runs on its own', () => {
-  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'tpl-'));
+  const dir = temp('tpl-');
   fs.writeFileSync(path.join(dir, 'lib.js'), "'use strict';\nconst secret = 41;\nmodule.exports = { answer: () => secret + 1 };\n");
   fs.writeFileSync(path.join(dir, 'f.js'), "'use strict';\nconst { answer } = require('./lib.js');\nconst secret = 'x';\nexports.value = answer() + secret;\n");
   fs.writeFileSync(path.join(dir, 't.yaml'), 'A:\n  ZipFile: |\n    //@inline f.js\n');
@@ -40,14 +41,14 @@ test('an inlined file\'s local require() is bundled in, so the result runs on it
 });
 
 test('a file is inlined under any key, such as the value of a container\'s environment variable', () => {
-  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'tpl-'));
+  const dir = temp('tpl-');
   fs.writeFileSync(path.join(dir, 'h.js'), "// a comment\nconsole.log(\"a\\n\");\n");
   fs.writeFileSync(path.join(dir, 't.yaml'), 'A:\n  - Name: HOOK\n    Value: |\n      //@inline h.js\nB: 2\n');
   assert.equal(build(path.join(dir, 't.yaml')), 'A:\n  - Name: HOOK\n    Value: "console.log(\\"a\\\\n\\");"\nB: 2\n');
 });
 
 test('whole-line // comments are dropped, but not inside a template literal', () => {
-  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'tpl-'));
+  const dir = temp('tpl-');
   const src = "'use strict';\n// a comment, with a ` in it\n  // indented\nconst t = `a\n// kept: part of the string\nb`;\nexports.t = t; // trailing stays\n";
   fs.writeFileSync(path.join(dir, 'f.js'), src);
   fs.writeFileSync(path.join(dir, 't.yaml'), 'A:\n  ZipFile: |\n    //@inline f.js\n');
@@ -57,7 +58,7 @@ test('whole-line // comments are dropped, but not inside a template literal', ()
 });
 
 test('whole-line YAML comments are dropped, but not inside a block scalar', () => {
-  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'tpl-'));
+  const dir = temp('tpl-');
   fs.writeFileSync(path.join(dir, 't.yaml'),
     '# top\nDescription: >-\n  text\n  # kept: block content\nA:\n    # indented comment\n  B: 1 # trailing stays\n');
   assert.equal(build(path.join(dir, 't.yaml')),

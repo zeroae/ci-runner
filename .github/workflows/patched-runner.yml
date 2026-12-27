@@ -11,6 +11,7 @@ on:
       - "Makefile"
       - "scripts/install-aws-emulator.sh"
       - "test/aws-emulator.js"
+      - "test/temp.js"
       - ".github/workflows/patched-runner.yml"
   push:
     branches: [main]

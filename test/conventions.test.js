@@ -100,3 +100,11 @@ test('the launcher and the notifier tell in the same way whether a task ever had
   assert.ok(launcher, 'the service module has no hadMachine');
   assert.equal(notifier, launcher);
 });
+
+test('the tests make their temporary folders with test/temp.js, which removes them', () => {
+  for (const dir of ['test', 'patched-runner/test']) {
+    for (const f of fs.readdirSync(path.join(root, dir)).filter((name) => name !== 'temp.js' && name !== path.basename(__filename))) {
+      assert.ok(!read(`${dir}/${f}`).includes('mkdtemp'), `${dir}/${f} makes its own`);
+    }
+  }
+});

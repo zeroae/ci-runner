@@ -7,12 +7,11 @@ const assert = require('node:assert/strict');
 const { execFileSync, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { temp } = require('../../test/temp.js');
 
 const API = 'https://api.github.com/repos/actions/runner';
 const FILES = path.join(__dirname, '..');
-const temp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), name));
 const sh = (cwd, script, env) => execFileSync('bash', ['-ec', script], { cwd, env: { ...process.env, ...env }, encoding: 'utf8' }).trim();
 const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 

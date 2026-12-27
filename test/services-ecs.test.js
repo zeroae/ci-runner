@@ -7,11 +7,11 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { skip, startEmulator, network } = require('./aws-emulator.js');
 const { archive, jitConfig } = require('./patched-runner.js');
 const { createServices } = require('../functions/services.js');
+const { temp } = require('./temp.js');
 
 let aws;
 let net;
@@ -39,7 +39,7 @@ const tags = { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': 'ci-runner-20
 // `running` is called with the task once it is started, and answers what GitHub
 // says of the job from then on, if that changes. `arch` is the job's architecture.
 async function launchJob(jobId, steps, running = async () => {}, arch = 'x64') {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
+  const tmp = temp('services-');
   const seen = path.join(tmp, 'seen');
   const services = [
     { id: 'cache', image: 'redis:7-alpine', ports: ['6379:6379'], settings: [], env: { 'a.dotted-name': 'x', EMPTY: '' }, options: '--health-cmd "redis-cli ping" --health-interval 5s',
