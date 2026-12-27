@@ -745,9 +745,13 @@ again. Find out which of these it is:
   - `AWS had no ci-fargate capacity for this job`: no fault of the version. Try again
     later: `make runner-update`.
   - `the patched runner stopped while it held the job`: most likely the patch: mend it.
-    GitHub may show such a job as running for some minutes more.
-  - a service that failed to start: read its log, which the message links to. The proof's
-    Postgres is the same for every version, so try once more first.
+    Nothing is left to tell GitHub, so only the launcher's line has this message
+    (`"unreported": true`), and GitHub fails the job about 10 minutes later.
+  - `the runner exited with code ...`: the version's runner failed inside the task, so
+    suspect the patch. Read the task's log.
+  - a service that failed to start: read the reason, and its log if the message links to
+    one. The proof's Postgres is the same for every version, so try once more first.
+  - any other message says what went wrong, such as the AWS account's own vCPU limit.
 - **The job ran, and failed.** Read its log in the canary repo, and the launcher's
   (see "Read the logs"). If it says that the repo has no secret `POSTGRES_PASSWORD`,
   set it, as at the end of "Publish by hand". If the fault is in the patch, mend it.

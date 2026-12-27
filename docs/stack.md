@@ -855,8 +855,8 @@ of the launcher doesn't have it, 30 s at most for each read; for GitHub to hand 
 over, which takes seconds; and for an uncertain answer to the last attempt, 60 s at most.
 A hand-over at its worst takes 210 s (180 s until the launcher stops waiting, and 30 s
 more if GitHub then shows the job as given). After that and the longest wait for capacity,
-the services have about 4 minutes, or about 2½ if each of those reads is as slow as it may
-be. Each wait ends in time to leave the last 65 s, in
+the services have about 4 minutes. Those reads are three at most, and take up to 90 s
+of them if each is as slow as it may be. Each wait ends in time to leave the last 65 s, in
 which every call is cut off after 5 s, and those for the waiting line, the launcher's last,
 after 3 s. The tests hang each part in turn, and at least 5 s are left.
 
