@@ -258,16 +258,18 @@ test('an ECS failure fails the run after the terminations, and removes no regist
   assert.deepEqual(gh.deleted, []);
 });
 
-test('a registration minted in the last 10 minutes is left alone, even with no instance yet', async () => {
+test('a registration minted in the last 20 minutes is left alone, even with no instance yet', async () => {
   // The launcher mints the JIT config before the instance exists. A name
   // carrying a UTC <YYYYmmddHHMMSS> stamp tells the sweeper its age.
   const gh = fakeGitHub([
     runner(20, 'ci-runner-20261112115500'),      // 5 min old: kept
     runner(21, 'ci-runner-20261112113000-981'),  // 30 min old: removed
     runner(22, 'ci-runner-hand-20261112115959'), // 1 s old: kept
+    runner(23, 'ci-runner-20261112114001-982'),  // just under 20 min old: kept
+    runner(24, 'ci-runner-20261112113959-983'),  // just over: removed
   ]);
   await createHandler({ ec2: fakeEc2([]), secret: app, fetch: gh.fetch, now: () => NOW, env })({});
-  assert.deepEqual(gh.deleted, [21]);
+  assert.deepEqual(gh.deleted, [21, 24]);
 });
 
 test('pages through a group with more than 100 runners', async () => {
@@ -390,9 +392,26 @@ test('keeps the stack of a service job whose task has not stopped yet', async ()
 test('keeps a job stack for as long as the launch that made it can take', async () => {
   // The launcher's time limit, in template.yaml.
   const limit = Number(resource('LauncherFunction').match(/^ {6}Timeout: (\d+)$/m)[1]) / 60;
-  const cloudformation = fakeCloudFormation([jobStack(1, 0, { status: 'CREATE_IN_PROGRESS' }), jobStack(2, limit), jobStack(3, 20)]);
+  const cloudformation = fakeCloudFormation([jobStack(1, 0, { status: 'CREATE_IN_PROGRESS' }), jobStack(2, limit), jobStack(3, 21)]);
   await sweepStacks({ cloudformation });
   assert.deepEqual(cloudformation.deleted, [stackOf(3)]);
+});
+
+test('a job in its longest start keeps its registration and its stack, with no task but one that ended for lack of capacity', async () => {
+  // The launcher's time limit, in template.yaml. Its registration is offline once its
+  // session is released, and may not show as busy.
+  const limit = Number(resource('LauncherFunction').match(/^ {6}Timeout: (\d+)$/m)[1]);
+  const stamp = new Date(NOW - limit * 1e3).toISOString().replace(/\D/g, '').slice(0, 14);
+  const name = `ci-runner-${stamp}-7`;
+  const tags = { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': name, 'ci-runner:runner-id': '50' };
+  const ended = (n, last) => task(`t-${n}`, limit / 60 - n, { desiredStatus: 'STOPPED', lastStatus: last, tags });
+  for (const tasks of [[], [ended(1, 'STOPPED')], [ended(1, 'STOPPED'), ended(2, 'DEPROVISIONING')]]) {
+    const cloudformation = fakeCloudFormation([jobStack(7, limit / 60, { tags })]);
+    const gh = fakeGitHub([runner(50, name)]);
+    const ecs = fakeEcs(tasks);
+    const out = await sweepStacks({ cloudformation, ecs, secret: app, fetch: gh.fetch });
+    assert.deepEqual(out, { terminated: [], stopped: [], removed: [], deleted: [] });
+  }
 });
 
 test('a job whose task starts while the sweeper runs is still seen with it', async () => {

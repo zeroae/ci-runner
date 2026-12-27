@@ -355,8 +355,13 @@ notifier's log for a line `reported <instance or task id>: <repo> job <id>`
 CI runner ran no job when the warning came. An instance from `make hand-launch`,
 or a task run by hand, carries no job tags, so the notifier ignores it and logs
 `ignored: <instance> is no job instance of this stack` (`... no job task
-...` for a task). A task's stop code is in `describe-tasks` (below):
-`SpotInterruption` is a reclaim. A job that sits
+...` for a task). A line `ignored <id>: AWS had no Spot capacity for it, so its runner
+never started` means the task never had a machine, so nothing was reclaimed: the launcher
+tries a service job again ("Read the logs", below). A task's stop code is in
+`describe-tasks` (below): `SpotInterruption` is a reclaim if the task ever had a machine
+(it has a `pullStartedAt`, or a container with an exit code or a
+`Cannot...ContainerError`), and otherwise means that
+there was no Spot capacity for it. A job that sits
 *Waiting for a runner* is not lost: see [traps.md](traps.md), then the launcher's
 log.
 
@@ -389,17 +394,18 @@ of:
 | `"served": "i-..."` | a machine launched for the job is still up and its runner idle; the job is checked again in 5 minutes |
 | `"waiting": "relaunch <n> from <time>"` | the job's runners never took it; it is relaunched no sooner than that |
 | `"deferred": "20+8 of 24 spot vCPUs"` | the job's 8 vCPUs would take the capacity's 20 over its budget of 24; the job is back on the queue in 60 s. With `"kept_vcpus": 10`, 10 more are kept from it, for jobs before it in line and for launches whose machine isn't listed yet, so it can wait although its own would fit |
-| `"no_line": "query: ..."` | that call to the waiting table failed, for that reason. A failed `putItem` leaves the job's place as it was, or the job without one: later jobs may overtake it, and its launch may not count. After a failed `query` it doesn't see the jobs before it or the launches under way. So while this lasts, small jobs can overtake a large one, and a burst can go over the budget. After a failed `deleteItem` the job's vCPUs stay kept until its place lapses: 4 minutes, or 8 if its launch had begun |
+| `"no_line": "query: ..."` | that call to the waiting table failed, for that reason. A failed `putItem` leaves the job's place as it was, or the job without one: later jobs may overtake it, and its launch may not count. After a failed `query` it doesn't see the jobs before it or the launches under way. So while this lasts, small jobs can overtake a large one, and a burst can go over the budget. After a failed `deleteItem` the job's vCPUs stay kept until its place lapses: 4 minutes, or 15½ if its launch had begun |
 | `"dropped": "completed"` (or another status) | the job no longer waits (cancelled, or taken by another runner); nothing launched |
 | `"retrying": "job not readable yet"`, `"since"` | GitHub answered 404 for a job the launcher never read: it does for a second or two after it sends `queued`. The job is read again in 10 s, for up to 5 minutes from `since` |
 | `"dropped": "job not found"`, `"never_readable_s": 300` | the job still read 404 that long after its first 404; nothing launched. Read the job yourself (`gh api repos/<repo>/actions/jobs/<id>`); if it is queued, cancel and re-run it |
 | `"dropped": "job not found"` with no `never_readable_s` | GitHub answered 404 for a job read before (it had a launch, or was deferred or served before): the job is gone, such as a deleted run |
 | `"dropped": "queued too long"`, `"queued_h"` | GitHub still had the job queued 25 hours after its first message, past GitHub's own 24-hour limit; the launcher gave up. Cancel and re-run it |
 | `"dropped": "malformed message"` | a message it can't read, consumed |
+| `"no_capacity": "ci-fargate-spot"`, `"reason"`, `"attempt"`, `"waited_s"` | AWS had no capacity there for a service job, for the reason ECS gave. The launcher asks again now, for the `attempt`th time, `waited_s` after the first; it goes on for up to 5 minutes. The job's `handoff` line still follows |
 | `"handoff": "taken over"`, `"task"`, `"version"` | a service job runs in its own task, on that version of the patched runner; its `launched` line follows |
 | `"handoff": "cancelled"` | a service job was cancelled before its task took it over; with a `task` if one was started |
-| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub. With `"unreported": true`, the message may be missing there. The queue's message is consumed: re-run the job |
-| `"unstopped": "..."` beside a `handoff` | the launcher could not stop the job's task, for that reason. Stop it yourself (`$AWS ecs stop-task --cluster ci-runner --task <arn>`), or the sweeper does 2 hours after its start |
+| `"handoff": "failed"`, `"why"` | a service job failed before its first step, for that reason, which is also the message on the job in GitHub. It has a line for each service that failed, with a link to its log (CloudWatch console, signed in to the stack's account). With `"unreported": true`, the message may be missing there. The queue's message is consumed: re-run the job |
+| `"unstopped": "..."` beside a `handoff` | the launcher could not stop the job's task, for that reason. Without a `task`, ECS never said whether it started one: look with `$AWS ecs list-tasks --cluster ci-runner --started-by <the job stack's name>`. Stop it yourself (`$AWS ecs stop-task --cluster ci-runner --task <arn>`), or the sweeper does 2 hours after its start |
 | `"handoff": "not seen"`, `"why"` | the launcher ran out of time before the job's first step. Its task may still have run it: look at the job on GitHub |
 | `"unassigned": "..."` | GitHub gave a service job to no runner, as behind a concurrency group, or gave its runner another job (a swap). It is tried again at the next check, 5 minutes on, from the end of the waiting line |
 | `"error": "..."` | the attempt failed; the message comes back in 120 s, and after 5 failures it goes to the dead-letter queue. `no instance launched: <code>: <message>` carries EC2 Fleet's errors |
@@ -419,6 +425,17 @@ insights() {
 insights 'filter ispresent(handoff) | stats count(*) as jobs by handoff'
 insights 'filter handoff in ["failed", "not seen"] | fields @timestamp, repo, job_id, why, unreported, task | sort @timestamp desc'
 ```
+
+To count the shortages of capacity: how many jobs met one, how often each asked again,
+and the longest wait; and how many of them failed for it:
+
+```bash
+insights 'filter ispresent(no_capacity) | stats count_distinct(job_id) as jobs, count(*) as retries, max(waited_s) as longest_s by no_capacity, bin(1d)'
+insights 'filter handoff = "failed" and why like /^AWS had no / | stats count(*) as jobs by bin(1d)'
+```
+
+A job whose first attempt was refused, and that then ended before a second one, has no
+such line.
 
 If `status` is `Running`, the counts are partial: ask again. A job refused for a
 setting that isn't supported is `failed` too, and its `why` starts with `This job
@@ -923,7 +940,10 @@ before 2026-12-25 or from a branch that lacks it, a job whose
 services set `env:`, `options:`, `command:`, `entrypoint:` or `volumes:` fails before its
 first step, and so does the proof.
 
-A version from before there was an `arm64` archive serves `x64` service jobs as ever.
+A version from before there was an `arm64` archive serves `x64` service jobs as ever. On
+one, an `arm64` service job fails before its first step, with a message that names the
+version and says not to change the workflow. Those jobs can be re-run once a version with
+`arm64` is live.
 
 Going back marks the version you leave as **refused**: the weekly update never makes
 it live again. The mark is on that exact version, so a new GitHub release or a change
@@ -985,8 +1005,8 @@ deleting the stack leaves it; empty and delete it as under "Find an artifact".
 
 Each service job has a CloudFormation stack, `ci-runner-job-<stamp>-<job id>`,
 with its secret and its task definition (see "A service job" in
-[stack.md](stack.md)). The sweeper deletes it 10 to 20 minutes after it was made
-if its task never started, and otherwise within 10 minutes of the task's stop. A
+[stack.md](stack.md)). The sweeper deletes it within 10 minutes of its task's stop, but
+no sooner than 20 to 30 minutes after it was made, whether a task started or not. A
 stack that stays costs its secret, $0.40 a month, and holds up nothing else.
 
 1. List the job stacks that are left, and put the name of the one to look at in
@@ -1011,7 +1031,7 @@ stack that stays costs its secret, $0.40 a month, and holds up nothing else.
      `not authorized` means the sweeper's role lacks a permission. Add it to
      `SweeperRole` in `template.yaml` and deploy, and the next run deletes the
      stack.
-   - **`CREATE_COMPLETE` or `CREATE_FAILED`, and older than 20 minutes.** Its task
+   - **`CREATE_COMPLETE` or `CREATE_FAILED`, and older than 30 minutes.** Its task
      still runs, or the sweeper fails. Look for the task; the sweeper stops it 2
      hours after its launch. If there is none, read the sweeper's log.
 

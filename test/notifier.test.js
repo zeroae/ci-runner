@@ -3,6 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { createHandler } = require('../functions/notifier.js');
+const machineCases = require('./machine-cases.js');
 
 const T0 = Date.parse('2026-11-12T12:00:00Z');
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -343,6 +344,22 @@ for (const [why, tasks] of [
     await handler(TASK_EVENT);
     assert.deepEqual(gh.keys(), []);
     assert.match(logs.join('\n'), /ignored/);
+  });
+}
+
+// ECS gives SpotInterruption also to a task for which there was no Spot capacity. A
+// service job then waits for capacity, or is failed for the lack of it, by the launcher.
+const never = { lastStatus: 'STOPPED', containers: [{ name: 'runner', lastStatus: 'STOPPED' }, { name: 'db', lastStatus: 'STOPPED' }] };
+for (const [what, shown, reported] of [
+  ...machineCases.map(([sign, shown, had]) => [`a task with ${sign}`, shown, had]),
+  ['a task that never had a machine, still taken down', { ...never, lastStatus: 'DEPROVISIONING' }, false],
+  ['a task whose services were starting', { lastStatus: 'PENDING', containers: [{ name: 'runner', lastStatus: 'PENDING' }, { name: 'db', lastStatus: 'RUNNING' }] }, true],
+]) {
+  test(`${what}, stopped by ECS as a Spot interruption, is ${reported ? '' : 'not '}reported as a reclaim`, async () => {
+    const { handler, gh, logs } = setup({ inst: null, tasks: [{ ...task(TASK_TAGS), ...shown }], gh: fakeGitHub({ jobs: [TASK_JOB] }) });
+    await handler(TASK_EVENT);
+    assert.equal(gh.keys().includes('POST /repos/zeroae/app/check-runs'), reported);
+    if (!reported) assert.deepEqual(logs, ['ignored 0f1e2d3c4b5a69788796a5b4c3d2e1f0: AWS had no Spot capacity for it, so its runner never started']);
   });
 }
 
