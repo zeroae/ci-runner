@@ -451,7 +451,10 @@ function failureOf(c, { checked, services }) {
   }[kind] || other;
   return { name: c.name, kind, say, blamed, ran: !['image', 'start'].includes(kind) && hasRun(c) };
 }
-const hasRun = (c) => Number.isInteger(c.exitCode) || c.lastStatus === 'RUNNING';
+// Whether a container is known to have run, and so has a log. ECS may show its health
+// before it shows it as RUNNING. A health check runs inside the container, so either
+// result of one proves it; UNKNOWN is also what one that never started has.
+const hasRun = (c) => Number.isInteger(c.exitCode) || c.lastStatus === 'RUNNING' || ['HEALTHY', 'UNHEALTHY'].includes(c.healthStatus);
 // Those of a task's services, the ones that are blamed first.
 function failuresIn(task, about) {
   const all = ((task && task.containers) || []).filter((c) => about.services.some(({ id }) => id === c.name))

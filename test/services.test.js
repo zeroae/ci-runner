@@ -1578,6 +1578,9 @@ const stopped = [{ cluster: 'ci-runner', task: TASK, reason: 'ci-runner launcher
 for (const [what, task, why] of [
   ['becomes unhealthy', inTurn(waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), waitingFor({ db: 'UNHEALTHY', cache: 'HEALTHY' })),
     `A service failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}`],
+  // Seen live on 2026-12-27: ECS shows its health before it shows that it runs.
+  ['becomes unhealthy while ECS still shows it as pending', inTurn(waitingFor({ db: { lastStatus: 'PENDING', healthStatus: 'UNHEALTHY' }, cache: { lastStatus: 'PENDING', healthStatus: 'UNKNOWN' } })),
+    `A service failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}`],
   ['becomes unhealthy, as another does', inTurn(waitingFor({ db: 'UNHEALTHY', cache: 'UNHEALTHY' })),
     `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache is unhealthy: its --health-cmd kept failing. Its log: ${logOf('cache')}`],
   ['becomes unhealthy once the runner has started', inTurn(waitingFor({ db: 'HEALTHY', cache: 'HEALTHY' }), shownAs({ lastStatus: 'RUNNING' }, { lastStatus: 'RUNNING' }, { db: 'UNHEALTHY', cache: 'HEALTHY' })),
@@ -1640,6 +1643,7 @@ test('the link to a service\'s log opens the stream that its container writes to
 // The four of them: no health check, or one.
 const four = { report: { services: [...checked('db', 'cache').report.services, { ...redis, id: 'web', ports: [], command: 's3cret' }, { ...redis, id: 'plain', ports: [] }] } };
 const other = 'CannotPullContainerError: pull image manifest has been retried 1 time(s): failed to resolve ref docker.io/library/nope:1: pull access denied';
+const timedOut = (state) => `ContainerRuntimeTimeoutError: Could not transition to ${state}; timed out after waiting 1m`;
 for (const [what, task, why] of [
   ['two wrong images', { ...failedToStart({ web: { reason: PULL }, plain: { reason: other } }), stoppedReason: PULL },
     `The job's task ended before its first step: ${unpulled('web')}; ${unpulled('plain', other)}`],
@@ -1651,6 +1655,9 @@ for (const [what, task, why] of [
   // ECS may have stopped db for it: only an error of its own is worth a look.
   ['a wrong image, beside services that ended with it', { ...failedToStart({ web: { reason: PULL }, db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 143, healthStatus: 'UNKNOWN' }, plain: { exitCode: 1 } }), stoppedReason: PULL },
     `The job's task ended before its first step: ${unpulled('web')}\ndb exited with code 1, maybe only because the task ended. Its log: ${logOf('db')}`],
+  // Only one that was healthy is known to have run: ECS gives neither an exit code.
+  ['services that ECS could not start or stop in time', failedToStart({ db: { lastStatus: 'STOPPED', healthStatus: 'HEALTHY', reason: timedOut('stopped') }, cache: { lastStatus: 'STOPPED', healthStatus: 'UNKNOWN', reason: timedOut('running') } }),
+    `The job's task ended before its first step: Task failed to start; cache: ${timedOut('running')}\ndb: ${timedOut('stopped')}. Its log: ${logOf('db')}`],
   ['an unhealthy service, beside others that failed and one that may prepare files', waitingFor({ plain: { exitCode: 1, lastStatus: 'STOPPED' }, db: 'UNHEALTHY', cache: { exitCode: 0, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }, web: { lastStatus: 'STOPPED', reason: cannotStart('exec: "s3cret": permission denied') } }),
     `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache exited with code 0. Its log: ${logOf('cache')}\nthe service web could not be started (permission denied): check its command`],
 ]) {
