@@ -5,9 +5,9 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { createUpdate } = require('../update.js');
+const { temp } = require('../../test/temp.js');
 
 const OURS = 'aaaaaaaaaaaa';
 const LIVE = `2.339.1-${OURS}`;
@@ -29,7 +29,7 @@ function fakeBuild(w) {
     if (command === 'release') return done(`${JSON.stringify(about)}\n`);
     if (command === 'version') return done(`${version}\n`);
     if (command !== 'build') return done();
-    const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'built-')), version);
+    const dir = path.join(temp('built-'), version);
     fs.mkdirSync(dir);
     for (const f of ['release.json', 'task.tar.gz', 'task-arm64.tar.gz', 'launcher.tar.gz']) fs.writeFileSync(path.join(dir, f), JSON.stringify(about));
     return done(`${dir}\n`);

@@ -7,8 +7,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { temp } = require('./temp.js');
 
 const makefile = fs.readFileSync(path.join(__dirname, '..', 'Makefile'), 'utf8');
 const targets = [...makefile.matchAll(/^(runner-[a-z-]+):/gm)].map((m) => m[1]);
@@ -16,7 +16,7 @@ const targets = [...makefile.matchAll(/^(runner-[a-z-]+):/gm)].map((m) => m[1]);
 // `make` with these arguments, on this Makefile: how it ended, and which stand-ins
 // it called with what.
 function make(text, ...args) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'makefile-'));
+  const dir = temp('makefile-');
   const log = path.join(dir, 'called');
   const standIn = (file) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });

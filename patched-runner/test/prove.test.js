@@ -6,9 +6,9 @@ const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { createProof } = require('../prove.js');
+const { temp } = require('../../test/temp.js');
 
 const T0 = Date.parse('2026-12-24T12:00:00Z');
 const VERSION = '2.340.0-ba9876543210';
@@ -149,7 +149,7 @@ test('a job that hasn\'t finished after 20 minutes is cancelled, and fails the p
 });
 
 test('a job that never got a runner is said to have had none, in the log and to the update', async () => {
-  const output = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'output-')), 'out');
+  const output = () => path.join(temp('output-'), 'out');
   const t = setup({ takes: Infinity, waits: true, env: { ...ENV, GITHUB_OUTPUT: output() } });
   assert.equal(await t.prove(VERSION), 1);
   assert.deepEqual([t.out, t.err], [['proof failed'], ['the proof job never got a runner in 20 minutes, and was cancelled']]);
@@ -222,7 +222,7 @@ test('without a version, or a setting it needs, nothing is started', async () =>
 });
 
 // In a workflow: the run that starts the proof, and its folder for a job's files.
-const inRun = (more) => ({ ...ENV, GITHUB_RUN_ID: '77', GITHUB_RUN_ATTEMPT: '2', RUNNER_TEMP: fs.mkdtempSync(path.join(os.tmpdir(), 'runner-')), ...more });
+const inRun = (more) => ({ ...ENV, GITHUB_RUN_ID: '77', GITHUB_RUN_ATTEMPT: '2', RUNNER_TEMP: temp('runner-'), ...more });
 
 // A proof whose step ends early, and then the command that ends the job it left.
 async function left(options) {
@@ -382,7 +382,7 @@ test('which jobs ran is asked again while GitHub fails, and a proof that never h
 });
 
 test('each job checks its own architecture, by the runner and by the machine', () => {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'uname-'));
+  const bin = temp('uname-');
   const check = (ARCH, RUNNER_SAYS, machine) => {
     fs.writeFileSync(path.join(bin, 'uname'), `#!/bin/sh\necho ${machine}\n`, { mode: 0o755 });
     return spawnSync('bash', ['-ec', stepOf('The job runs on its own architecture')], { env: { PATH: `${bin}:${process.env.PATH}`, ARCH, RUNNER_SAYS } }).status;
@@ -394,7 +394,7 @@ test('each job checks its own architecture, by the runner and by the machine', (
 });
 
 test('when only one job never got a runner, the log names it, and the update hears of it unless the other job failed', async () => {
-  const output = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'output-')), 'out');
+  const output = () => path.join(temp('output-'), 'out');
   const waiting = { takes: Infinity, waits: true };
   for (const [x64, said, heard] of [
     [{}, 'the proof job on arm64 never got a runner in 20 minutes', true],

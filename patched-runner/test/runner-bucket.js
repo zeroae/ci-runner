@@ -4,16 +4,15 @@
 // run side by side: the AWS CLI takes most of a second to start.
 const { execFile } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { temp } = require('../../test/temp.js');
 
 const script = path.join(__dirname, '..', 'publish.sh');
-const temp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), name));
 let made = 0;
 
 async function runnerBucket(aws) {
   const name = `ci-runner-runners-${String(made += 1).padStart(12, '0')}`;
-  const env = { PATH: process.env.PATH, HOME: os.tmpdir(), ...aws.cliEnv, RUNNER_BUCKET: name, PROFILE: '', REGION: 'us-east-1' };
+  const env = { PATH: process.env.PATH, HOME: temp('home-'), ...aws.cliEnv, RUNNER_BUCKET: name, PROFILE: '', REGION: 'us-east-1' };
   const run = (file, args, more) => new Promise((resolve) => {
     execFile(file, args, { env: { ...env, ...more }, encoding: 'utf8' }, (e, stdout, stderr) => resolve({ status: e ? e.code : 0, stdout, stderr }));
   });

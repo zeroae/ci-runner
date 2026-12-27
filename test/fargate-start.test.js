@@ -7,9 +7,9 @@ const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { build } = require('../scripts/build-template.js');
+const { temp } = require('./temp.js');
 
 const root = path.join(__dirname, '..');
 const HOOK_SOURCE = path.join(root, 'fargate', 'hook.js');
@@ -23,15 +23,24 @@ const environment = Object.fromEntries([...definition.matchAll(/\n {12}- Name: (
   .map(([, key, value]) => [key, value.startsWith('"') ? JSON.parse(value) : value]));
 const HOOK_PATH = environment.ACTIONS_RUNNER_CONTAINER_HOOKS;
 
-// The process ECS starts, with this repo's wrapper for the image's, and the
-// hook's file in a folder of the test's.
+// This repo's wrapper, with its log in a folder of the test's rather than in /tmp,
+// where it leaves it: a runner's machine goes with its job.
+const wrapper = path.join(temp('wrapper-'), 'ci-runner-idle-exit');
+{
+  const text = fs.readFileSync(path.join(root, 'image', 'ci-runner-idle-exit'), 'utf8');
+  assert.ok(text.includes('mktemp /tmp/'));
+  fs.writeFileSync(wrapper, text.replace('mktemp /tmp/', `mktemp ${path.dirname(wrapper)}/`), { mode: 0o755 });
+}
+
+// The process ECS starts, with that wrapper for the image's, and the hook's file
+// in a folder of the test's.
 function task(command, { hookPath, env } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'start-'));
+  const dir = temp('start-');
   assert.ok(start.includes(IDLE_EXIT));
   return {
     dir,
     file: program,
-    args: [flag, start.replace(IDLE_EXIT, path.join(root, 'image', 'ci-runner-idle-exit')), name, ...command],
+    args: [flag, start.replace(IDLE_EXIT, wrapper), name, ...command],
     options: { encoding: 'utf8', timeout: 30000, cwd: dir, env: { PATH: process.env.PATH, HOME: dir, IDLE_SECONDS: '20', IDLE_GRACE_SECONDS: '1', ...environment, ACTIONS_RUNNER_CONTAINER_HOOKS: hookPath || path.join(dir, path.basename(HOOK_PATH)), ...env } },
   };
 }
@@ -56,7 +65,7 @@ test('a step\'s environment has only the hook\'s path on top of what it had, and
   const t = task(command);
   const before = { ...t.options.env };
   for (const key of Object.keys(environment)) delete before[key];
-  const direct = envOf(spawnSync(path.join(root, 'image', 'ci-runner-idle-exit'), command, { ...t.options, env: before }).stdout);
+  const direct = envOf(spawnSync(wrapper, command, { ...t.options, env: before }).stdout);
   for (const e of [now, direct]) for (const key of ['HOME', 'PWD', 'OLDPWD']) delete e[key];
   assert.deepEqual(now, direct);
   assert.ok(!('CI_RUNNER_HOOK' in now));

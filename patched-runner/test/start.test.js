@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { gzipSync } = require('node:zlib');
+const { temp } = require('../../test/temp.js');
 
 const b64 = (s) => Buffer.from(s).toString('base64');
 const secret = (o) => gzipSync(JSON.stringify(o)).toString('base64');
@@ -15,7 +16,7 @@ const whole = { job: '{"jobId":"é"}', ...Object.fromEntries(Object.entries(file
 
 // A published version's layout, whose runner reports what it was started with.
 function start(bootstrap) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'start-'));
+  const root = temp('start-');
   fs.mkdirSync(path.join(root, 'bin'));
   fs.mkdirSync(path.join(root, 'handoff'));
   fs.copyFileSync(path.join(__dirname, '..', 'start.py'), path.join(root, 'handoff', 'start.py'));
@@ -27,7 +28,6 @@ function start(bootstrap) {
   const read = (f) => fs.existsSync(path.join(root, f)) && { text: fs.readFileSync(path.join(root, f), 'utf8'), mode: fs.statSync(path.join(root, f)).mode & 0o777 };
   const left = Object.fromEntries([...Object.keys(files), '.assigned-job'].map((f) => [f, read(f)]));
   const realRoot = fs.realpathSync(root);
-  fs.rmSync(root, { recursive: true });
   return { ...r, left, root: realRoot, runner: r.stdout && JSON.parse(r.stdout) };
 }
 

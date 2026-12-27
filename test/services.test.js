@@ -7,7 +7,6 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { gunzipSync } = require('node:zlib');
 const { archive, jitConfig } = require('./patched-runner.js');
@@ -17,6 +16,7 @@ const machineCases = require('./machine-cases.js');
 const { createServices } = require('../functions/services.js');
 const sweeper = require('../functions/sweeper.js');
 const notifier = require('../functions/notifier.js');
+const { temp } = require('./temp.js');
 
 const T0 = Date.parse('2026-12-24T12:00:00Z');
 const PEM = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' });
@@ -83,7 +83,7 @@ const MSG = {
 // the subnets.
 function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0, canary = '', meanwhile = () => {}, zones = ENV.SUBNET_AZ_IDS } = {}) {
   const env = { ...ENV, CANARY_REPO: canary, SUBNET_AZ_IDS: zones };
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
+  const tmp = temp('services-');
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
   const saw = () => (fs.existsSync(seen) ? fs.readFileSync(seen, 'utf8').trim().split('\n') : []);

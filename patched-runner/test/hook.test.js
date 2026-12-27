@@ -5,8 +5,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { temp } = require('../../test/temp.js');
 
 const inTask = [
   { id: 'redis', image: 'redis:7', ports: ['6379:6379'], env: ['PASSWORD', 'EMPTY'], options: '--health-cmd "redis-cli ping"' },
@@ -20,7 +20,7 @@ const service = (image, portMappings, environmentVariables = {}, createOptions =
 const asDeclared = () => [service('redis:7', ['6379:6379'], { EMPTY: '', PASSWORD: 's3cret' }, '--health-cmd "redis-cli ping"'), service('nginx:stable', ['80', '443/tcp'])];
 
 function hook(command, args, layout = inTask) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-'));
+  const dir = temp('hook-');
   const responseFile = path.join(dir, 'response.json');
   // The worker creates the file empty, then reads it back.
   fs.writeFileSync(responseFile, '');
@@ -29,7 +29,6 @@ function hook(command, args, layout = inTask) {
     env: { ...process.env, SERVICE_LAYOUT: JSON.stringify(layout) }, encoding: 'utf8',
   });
   const text = fs.readFileSync(responseFile, 'utf8');
-  fs.rmSync(dir, { recursive: true });
   return { status, stderr, response: text && JSON.parse(text) };
 }
 
