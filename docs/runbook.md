@@ -932,7 +932,10 @@ before 2026-12-25 or from a branch that lacks it, a job whose
 services set `env:`, `options:`, `command:`, `entrypoint:` or `volumes:` fails before its
 first step, and so does the proof.
 
-A version from before there was an `arm64` archive serves `x64` service jobs as ever.
+A version from before there was an `arm64` archive serves `x64` service jobs as ever. On
+one, an `arm64` service job fails before its first step, with a message that names the
+version and says not to change the workflow. Those jobs can be re-run once a version with
+`arm64` is live.
 
 Going back marks the version you leave as **refused**: the weekly update never makes
 it live again. The mark is on that exact version, so a new GitHub release or a change

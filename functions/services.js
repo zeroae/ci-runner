@@ -325,14 +325,24 @@ function notOpened(task, services) {
   return `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? withoutValues(reason, services) : `${OPENER} ended with code ${exitCode}`}`;
 }
 
+// Said of a service's image where that may be why it failed, and nothing shows it.
+const MAY_LACK = 'may have no arm64 version';
+
 // What a service that ECS can't start is told with, in place of ECS's reason, which
-// quotes its settings; nothing for one that sets none, or that started.
+// quotes its settings; nothing for one that started, or that sets none, unless its image
+// may be why.
 const START_SETTINGS = ['entrypoint', 'command', 'volumes'];
 const START_ERRORS = /no such file or directory|permission denied|executable file not found in \$PATH|exec format error|not a directory|is a directory|read-only file system/g;
-function unstartable({ name, reason = '' }, services) {
-  const settings = START_SETTINGS.filter((s) => (services.find(({ id }) => id === name) || {})[s]?.length);
-  if (!settings.length || !reason.startsWith('CannotStartContainerError')) return undefined;
+function unstartable({ name, reason = '' }, { arch, services }) {
+  const service = services.find(({ id }) => id === name) || {};
+  const settings = START_SETTINGS.filter((s) => service[s]?.length);
+  if (!reason.startsWith('CannotStartContainerError')) return undefined;
   const error = (reason.match(START_ERRORS) || []).pop();
+  // On arm64 this is how a program built for x64 ends, before any setting is to blame.
+  if (arch === 'arm64' && error === 'exec format error') {
+    return `the service ${name} could not be started (${error}): its image, ${service.image}, ${MAY_LACK}${settings.length ? `. If it has one, check its ${settings.join(' and ')}` : ''}`;
+  }
+  if (!settings.length) return undefined;
   return `the service ${name} could not be started${error ? ` (${error})` : ''}: check its ${settings.join(' and ')}`;
 }
 
@@ -391,6 +401,8 @@ const quotingNone = (call, services) => call.catch((e) => { throw new Error(with
 // apart. Any other reason is `other`. AWS documents its words neither for a lack of
 // capacity nor for the account's limit: these are the ones known.
 const KINDS = [
+  // The image is there, but not for the task's architecture: measured in #95.
+  ['platform', /^CannotPullContainerError.*does not contain descriptor matching platform/s],
   ['image', /^CannotPullContainerError/],
   ['start', /^Cannot(?:Start|Create)ContainerError/],
   ['capacity', /^(?:\w+: )?Capacity is unavailable/i],
@@ -433,9 +445,20 @@ const UNSURE = ['ConflictException', 'RequestAbortedException', 'RequestTimeoutE
 const isThrottle = ({ name, $metadata }) => $metadata?.httpStatusCode === 429 || /Throttl|TooManyRequests|RequestLimitExceeded/.test(name);
 const isRefusal = ({ name, $metadata }) => $metadata?.httpStatusCode >= 400 && $metadata.httpStatusCode < 500 && !UNSURE.includes(name);
 
-// What is said of a service that exited, wherever it is said: the place for a word on
-// its image, where that may be why, as on another architecture.
-const exitOf = ({ name, exitCode }) => `${name} exited with code ${exitCode}`;
+// What is said of an image with no arm64 version, which is that of one of these services:
+// ECS may not say which. For an arm64 job only: on x64, AWS's own words stay.
+const INSTEAD = 'Use another image, or x64 instead of arm64 in runs-on.';
+const noVersionIn = (services, cut) => (services.length === 1
+  ? `the image of the service ${services[0].id}, ${cut(services[0].image)}, has no arm64 version. ${INSTEAD}`
+  : `the image of one of its services has no arm64 version, and AWS doesn't say which: ${services.map(({ id, image }) => `${id} (${cut(image)})`).join(', ')}. ${INSTEAD}`);
+const lacksArm64 = (reason, arch) => arch === 'arm64' && kindOf(reason) === 'platform';
+
+// What is said of a service that exited, wherever it is said. On arm64 its image may be
+// why: one built for x64 only is started all the same, and its program then ends at once.
+// The code doesn't tell: that one is 255, which any program may end with (#95). Nothing is
+// said of the image where ECS gives a reason, or has shown the service as healthy.
+const exitOf = ({ name, exitCode, reason, healthStatus }, arch) => `${name} exited with code ${exitCode}${
+  arch === 'arm64' && !reason && healthStatus !== 'HEALTHY' ? ` (its image ${MAY_LACK})` : ''}`;
 
 // How a service failed, as ECS shows its container, or nothing: { name, kind, say, ran,
 // blamed }. `kind` is the kind of ECS's reason, or without one `exit` or `unhealthy`.
@@ -443,7 +466,7 @@ const exitOf = ({ name, exitCode }) => `${name} exited with code ${exitCode}`;
 // is none of the service's. One that isn't `blamed` has no
 // health check and exited, which by itself never fails the job: it may be a one-off
 // that prepares files. So it is only told of if ECS gives a reason.
-function failureOf(c, { checked, services }) {
+function failureOf(c, { arch, checked, services }) {
   const exited = Number.isInteger(c.exitCode);
   const blamed = checked.includes(c.name) || !exited;
   const own = c.reason && !isOfTask(c.reason) ? c.reason : '';
@@ -451,14 +474,15 @@ function failureOf(c, { checked, services }) {
   if (!own && !(exited ? blamed : c.healthStatus === 'UNHEALTHY')) return undefined;
   const reason = withoutValues(own, services);
   // Any other kind, one that KINDS gets later too, is told in ECS's words.
-  const other = (cut) => (exited ? `${exitOf(c)} (${cut(reason)})${blamed ? '' : ', which by itself doesn\'t fail the job'}` : `${c.name}: ${cut(reason)}`);
+  const other = (cut) => (exited ? `${exitOf(c, arch)} (${cut(reason)})${blamed ? '' : ', which by itself doesn\'t fail the job'}` : `${c.name}: ${cut(reason)}`);
   const say = {
+    platform: (cut) => (lacksArm64(own, arch) ? noVersionIn(services.filter(({ id }) => id === c.name), cut) : say.image(cut)),
     image: (cut) => `the image of the service ${c.name} could not be pulled: ${cut(reason)}`,
-    start: (cut) => unstartable(c, services) || `${c.name}: ${cut(reason)}`,
-    exit: () => exitOf(c),
+    start: (cut) => unstartable(c, { arch, services }) || `${c.name}: ${cut(reason)}`,
+    exit: () => exitOf(c, arch),
     unhealthy: () => `${c.name} is unhealthy: its --health-cmd kept failing`,
-  }[kind] || other;
-  return { name: c.name, kind, say, blamed, ran: !['image', 'start'].includes(kind) && hasRun(c) };
+  };
+  return { name: c.name, kind, say: say[kind] || other, blamed, ran: !['platform', 'image', 'start'].includes(kind) && hasRun(c) };
 }
 const hasRun = (c) => Number.isInteger(c.exitCode) || c.lastStatus === 'RUNNING';
 // Those of a task's services, the ones that are blamed first.
@@ -505,7 +529,7 @@ function messageOf(what, failures, where) {
 // may still run the job. One told to stop may: its runner has not ended yet.
 function endOf(task, about) {
   if (!task || !(task.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(task.lastStatus))) return undefined;
-  const { services } = about;
+  const { arch, services } = about;
   const containers = task.containers || [];
   const failures = failuresIn(task, about);
   const reasons = failures.filter((f) => f.kind !== 'exit');
@@ -514,11 +538,18 @@ function endOf(task, about) {
   // service's is told with its name instead.
   const { stoppedReason } = task;
   const repeats = (c) => c.reason && stoppedReason && !others.includes(c)
-    && (c.reason.includes(stoppedReason) || (unstartable(c, services) && stoppedReason.includes(c.reason)));
+    && (c.reason.includes(stoppedReason) || (unstartable(c, about) && stoppedReason.includes(c.reason)));
   // One about the whole task is told once, wherever ECS gives it, and in full if one of
   // them is cut off.
   const [ofTask] = [stoppedReason, ...containers.map((c) => c.reason)].filter(isOfTask).sort((a, b) => b.length - a.length);
   const ownReason = isOfTask(stoppedReason) || containers.some(repeats) ? '' : stoppedReason || task.stopCode || 'no reason given';
+
+  // For an image with no arm64 version, unless it can only be the runner's.
+  const noVersion = services.length > 0 && lacksArm64(ownReason, arch) && !others.some((c) => lacksArm64(c.reason, arch));
+  const own = (cut) => {
+    if (!noVersion) return cut(withoutValues(ownReason, services));
+    return failures.some((f) => f.kind === 'platform') ? '' : noVersionIn(services, cut);
+  };
 
   // ECS ends a task that it can't start the runner in, for a service it waited for
   // stopped, and says neither that nor which: by then it has stopped them all. A
@@ -529,7 +560,7 @@ function endOf(task, about) {
   const shown = ({ name }) => containers.find((c) => c.name === name);
   const bySignal = (f) => BY_SIGNAL.includes(shown(f).exitCode);
   let stopped = '';
-  if (ofTask || others.length || reasons.some((f) => f.blamed)) {
+  if (ofTask || noVersion || others.length || reasons.some((f) => f.blamed)) {
     // Something else ended it. Only an error may be a failure of the service's own.
     exits = exits.filter((f) => shown(f).exitCode !== 0 && !bySignal(f))
       .map((f) => ({ ...f, say: (cut) => `${f.say(cut)}, maybe only because the task ended` }));
@@ -540,7 +571,7 @@ function endOf(task, about) {
   }
   const { exitCode } = shown({ name: RUNNER }) || {};
   const what = (cut) => [
-    cut(withoutValues(ownReason, services)),
+    own(cut),
     ofTask && explained(ofTask, cut(withoutValues(ofTask, services))),
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
@@ -822,10 +853,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // If ECS stops the task because it has no capacity for it, answers { lack }, its reason,
   // once the task has ended: no part of it can run any more. `lastly` is when no new task
   // would be started for the job; from then on this throws what `unplaced` makes.
-  async function takeover(held, task, services, { request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
+  async function takeover(held, task, services, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
-    const about = { checked, services, group: env.RUNNER_LOG_GROUP, task };
+    const about = { arch, checked, services, group: env.RUNNER_LOG_GROUP, task };
     let released = false;
     // The task as last shown, and why it ended, once it has.
     let seen;

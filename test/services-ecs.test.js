@@ -37,8 +37,8 @@ const tags = { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': 'ci-runner-20
 
 // Launches one job of two services; `steps` are its steps on GitHub, and
 // `running` is called with the task once it is started, and answers what GitHub
-// says of the job from then on, if that changes.
-async function launchJob(jobId, steps, running = async () => {}) {
+// says of the job from then on, if that changes. `arch` is the job's architecture.
+async function launchJob(jobId, steps, running = async () => {}, arch = 'x64') {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   const services = [
@@ -49,7 +49,7 @@ async function launchJob(jobId, steps, running = async () => {}) {
   let template;
   let job = { status: 'in_progress', runner_id: 77, steps };
   const launch = createServices({
-    s3: { get: async (key) => (key === 'live' ? Buffer.from('2.339.1-0123456789ab\n') : archive), link: async () => 'https://signed.example/' },
+    s3: { get: async (key) => (key === 'live' ? Buffer.from('2.339.1-0123456789ab\n') : archive), has: async () => true, link: async () => 'https://signed.example/' },
     cloudformation: {
       // The emulator, unlike CloudFormation, takes a container's DependsOn
       // Condition for one of the template's, so it gets those of these names.
@@ -79,7 +79,7 @@ async function launchJob(jobId, steps, running = async () => {}) {
     now: Date.now, sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, Math.min(ms, 100)); }), tmp,
   });
   const r = await launch({
-    name: `ci-runner-20261224120000-${jobId}`, runnerId: 77, arch: 'x64', remaining: () => 900e3,
+    name: `ci-runner-20261224120000-${jobId}`, runnerId: 77, arch, remaining: () => 900e3,
     jitConfig: jitConfig({ report: { services }, seen }),
     readJob: async () => job,
     request: {
@@ -120,6 +120,16 @@ test('AWS accepts a job stack and starts its task, with the services beside the 
   assert.match(runner, /^H4sI/);
   assert.deepEqual(values, { 'cache.a.dotted-name': 'x', 'cache.EMPTY': '' });
 });
+
+for (const [i, [arch, cpu]] of [['x64', 'X86_64'], ['arm64', 'ARM64']].entries()) {
+  test(`ECS runs the task of an ${arch} service job as ${cpu}`, { skip }, async () => {
+    const { r } = await launchJob(560 + i, [{ started_at: '2026-12-24T12:00:50Z' }], undefined, arch);
+    assert.equal(r.handoff, 'taken over', r.why || r.failure);
+    const [task] = (await aws.ecs('DescribeTasks', { cluster: 'ci-runner', tasks: [r.task] })).tasks;
+    const { taskDefinition } = await aws.ecs('DescribeTaskDefinition', { taskDefinition: task.taskDefinitionArn });
+    assert.deepEqual(taskDefinition.runtimePlatform, { cpuArchitecture: cpu, operatingSystemFamily: 'LINUX' });
+  });
+}
 
 test('a task that ECS ends before the job\'s first step fails the job with ECS\'s reason', { skip }, async () => {
   const { r, saw } = await launchJob(556, [], async (task) => { await aws.ecs('StopTask', { cluster: 'ci-runner', task, reason: 'no such image' }); });

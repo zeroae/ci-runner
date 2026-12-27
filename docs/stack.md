@@ -644,8 +644,8 @@ its own idle exit, is unchanged; only the task definitions use the wrapper.
 runbook's "Run a task by hand".
 
 **The hook.** `fargate/hook.js` tells a job that asks for a container what to
-change: add `ci-services` for `services:` on `x64`, and use `ci-spot` or
-`ci-ondemand` for `services:` on `arm64`, `container:` and Docker actions. It is a
+change: add `ci-services` for `services:`, and use `ci-spot` or
+`ci-ondemand` for `container:` and Docker actions. It is a
 GitHub container hook: with `ACTIONS_RUNNER_CONTAINER_HOOKS` set, the runner
 calls it in place of Docker, and only for a job that asks for a container. What
 the runner sends, read in its source at 2.339.1 (`ContainerHookManager.cs` and its
@@ -711,6 +711,7 @@ createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
   ordinary `RunTask` without a task definition and a command; `readJob(ms)` reads
   the job from GitHub within that time; `remaining` gives the milliseconds the launcher has left.
+- `arch` is the job's architecture, `x64` or `arm64` ("The job's architecture", below).
 - `capacity` is the job's capacity label, and `other` the other Fargate one, if the
   job's vCPUs fit that one's whole budget. `retrying` is told of each new attempt after
   a lack of capacity, for the log.
@@ -742,10 +743,11 @@ What it does, in order:
    launch, which is retried: on the live version its proof would prove nothing.
    Then it fetches the version's `launcher.tar.gz`, unless this copy of the
    launcher has it unpacked already, and removes the versions that the pointers,
-   as this copy last read them, no longer name.
+   as this copy last read them, no longer name. For an `arm64` job it also looks whether
+   the version has an `arm64` archive. One that can't be looked for fails the launch too.
 2. Starts the patched runner in a private folder under `/tmp`, removed when the
-   call ends, with an environment of `PATH`, `HOME`, `TMPDIR`, `CI_HANDOFF_DIR` and
-   one .NET setting: no AWS credentials.
+   call ends, with an environment of `PATH`, `HOME`, `TMPDIR`, `CI_HANDOFF_DIR`,
+   `CI_TASK_ARCH` and one .NET setting: no AWS credentials.
 3. Reads the job's services as GitHub evaluated them. `refusal()` is the one place
    that decides what isn't supported: it returns the message the job is failed
    with, which names the service and the setting, never a value. A setting it
@@ -760,7 +762,7 @@ What it does, in order:
    that holds a secret.
 4. Creates the **job stack** and waits for it, about 10 s.
 5. Writes the job's secret (below). The runner's entry holds the assignment, the
-   runner's configuration, and a link to `task.tar.gz`, signed for 15 minutes.
+   runner's configuration, and a link to the task's archive, signed for 15 minutes.
 6. Checks that GitHub still has the job in progress on this runner, then calls
    `RunTask`. A job cancelled by then gets no task. If ECS has no capacity, it does
    this step again for up to 5 minutes ("Waiting for capacity", below).
@@ -784,6 +786,30 @@ What it does, in order:
    first step: its services, or its wait for them, would go on. If it can't, the
    job's log line says why in `unstopped`, and the sweeper stops the task 2 hours
    after its start.
+
+**The job's architecture.** The launcher and its patched runner are `x64`, and the task has
+the job's own. `ARCHES` in `functions/services.js` holds what differs: ECS's name for it,
+and the task's archive, `task.tar.gz` or `task-arm64.tar.gz`. The patched runner is told
+it in `CI_TASK_ARCH`, for a service's `env:` that reads `runner.arch`. The images aren't
+chosen here: ECS takes from each the version for the task's architecture, and the
+launcher never asks a registry. All else is one path, so both architectures share a
+capacity's budget and waiting line, and the wait for capacity.
+
+- **A version with no `arm64` archive**, as after a rollback to one made before there was
+  any, still runs `x64` jobs. An `arm64` one is accepted and then failed, with a message
+  that says not to change the workflow. The launcher looks for the archive with a `HEAD`,
+  which its `s3:GetObject` and `s3:ListBucket` cover, before the job is accepted, so a
+  look that fails costs only a retry.
+- **An image with no `arm64` version**, as measured in
+  [#95](https://github.com/zeroae/ci-runner/issues/95#issuecomment-8057867665):
+
+  | The image | What ECS shows | The message |
+  |---|---|---|
+  | published for a list of architectures without `arm64` | `does not contain descriptor matching platform` as the task's reason, with neither the image nor the container: the kind `platform` in `KINDS` | names the image if the job has one service or a container shows the reason, else lists the services' images |
+  | built for `x64` only, with no list | the service ends with exit code 255, which any program may; its log says `exec format error`, and the launcher may not read that | gives the exit code, and says that the image may have no `arm64` version (`exitOf()`), unless ECS gives a reason or had shown the service as healthy |
+
+  The second fails the job only if the service has a health check. Else the job starts
+  without its service. On `x64` no message speaks of `arm64`, and AWS's words stay as they are.
 
 **Waiting for capacity.** Fargate, Spot above all, may have no capacity for a while.
 GitHub never queues an accepted job again, so the launcher waits it out.
@@ -978,7 +1004,7 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
 **The task** has the tags, size, network, disk and environment of an ordinary
 one, so the budgets, the sweeper and the reclaim report find it the same way.
 Its `runner` container's first process is a short script (`START`) that caps
-cargo's jobs through the image's wrapper, downloads and unpacks `task.tar.gz` over
+cargo's jobs through the image's wrapper, downloads and unpacks the task's archive over
 the image's own runner, and turns into `start.py`. The secret is only ever in that
 process's environment, and `start.py` drops it, so a step finds it in no process.
 That is why the wrapper doesn't stay around, and why the task has no init process,
@@ -1396,7 +1422,7 @@ differ from the task's: with `CI_TASK_ARCH=arm64` it is `ARM64`, with `x64` it i
 Without the variable, or with an empty one, it is the architecture of the listener
 itself. Any other value, `ARM64` too, is an `error` in `services` that names it, whether
 or not the job reads `runner.arch`. A version from before the variable ignores it. The
-launcher doesn't set it yet, since it takes `x64` service jobs only.
+launcher always sets it.
 
 `container` says whether the job declares `container:`. `ports` are as
 declared (`6379:6379` or `6379`). `env` is an object of strings, `volumes` a list,

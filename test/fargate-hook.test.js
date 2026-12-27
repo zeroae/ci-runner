@@ -40,16 +40,10 @@ function refused(r, message) {
   assert.equal(r.stderr, '');
 }
 
-test('services: on x64 are told to add the service label', () => {
-  const r = hook('prepare_job', { container: null, services: [redis] });
-  refused(r, /services:.* Add ci-services to runs-on\.$/m);
-  assert.doesNotMatch(r.stdout, /ci-spot/);
-});
-
-test('services: on arm64 are sent to EC2: the service label doesn\'t help there yet', () => {
-  const r = hook('prepare_job', { container: null, services: [redis] }, 'arm64');
-  refused(r, /services:.*arm64.* Use ci-spot or ci-ondemand instead\.$/m);
-  assert.doesNotMatch(r.stdout, /ci-services/);
+test('services: are told to add the service label, in the same words on both architectures', () => {
+  const [x64, arm64] = ['x64', 'arm64'].map((arch) => hook('prepare_job', { container: null, services: [redis] }, arch));
+  refused(x64, /^::error::services: need one more label on Fargate\. Add ci-services to runs-on\.$/m);
+  assert.deepEqual(arm64, x64);
 });
 
 test('container: is sent to EC2, with or without services:, on both architectures', () => {

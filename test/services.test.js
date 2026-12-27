@@ -390,6 +390,29 @@ test('no container of the task has an AWS role, and only the runner gets the sec
   }
 });
 
+test('every setting that a service has on x64 it has on arm64: the stack, the secret and the request differ in the architecture alone', async () => {
+  const services = [
+    { ...redis, env: { PASSWORD: 's3cret', CI: '' }, options: '--health-cmd "redis-cli ping" --health-interval 5s', command: 'redis-server --dir "/my data"', entrypoint: 'docker-entrypoint.sh', volumes: ['data:/data', 'conf:/etc/redis:ro'] },
+    { id: 'web', image: 'ghcr.io/x/y:1', ports: ['80:80'], settings: [], volumes: ['data:/www:ro'] },
+  ];
+  const [x64, arm64] = await Promise.all([{}, ARM].map(async (m) => {
+    const t = setup({ plan: { report: { services } } });
+    await t.deliver(m);
+    assert.equal(t.logs[0].handoff, 'taken over');
+    const { runner, ...values } = JSON.parse(t.of('putSecret')[0].SecretString);
+    const [{ tags, ...request }] = t.of('runTask');
+    return { template: t.template(), values, runner: runnerEntry(t.of('putSecret')[0]), request, tags };
+  }));
+  assert.equal(arm64.values['cache.PASSWORD'], 's3cret');
+  const properties = (r) => r.template.Resources.TaskDefinition.Properties;
+  assert.deepEqual([properties(x64).RuntimePlatform.CpuArchitecture, properties(arm64).RuntimePlatform.CpuArchitecture], ['X86_64', 'ARM64']);
+  properties(arm64).RuntimePlatform.CpuArchitecture = 'X86_64';
+  arm64.runner.archive = arm64.runner.archive.replace('task-arm64.tar.gz', 'task.tar.gz');
+  // The labels and the architecture, for the budgets and the reports.
+  arm64.tags = arm64.tags.map(({ key, value }) => ({ key, value: value.replace('arm64', 'x64') }));
+  assert.deepEqual(arm64, x64);
+});
+
 // Values that a shell, JSON or CloudFormation would change, or an empty one.
 const AWKWARD = {
   POSTGRES_PASSWORD: 'hunter2 & "more" \'quotes\'', MULTILINE: '-----BEGIN-----\nline two\r\n\ttabbed\n', DOLLARS: '$HOME ${HOME} $(id) `id` $$ \\n',
@@ -575,6 +598,16 @@ test('an arm64 job whose archive can\'t be looked for is retried, and never told
   assert.equal(await t.deliver(ARM), 1);
   assert.equal(t.logs.at(-1).error, 'Service Unavailable');
   assert.deepEqual([t.saw(), t.of('runTask')], [[], []]);
+});
+
+test('the look for the arm64 archive ends in time if S3 hangs, and the job is retried', async () => {
+  const hangs = { from: 0, aws: true };
+  const t = setup({ plan: withCache, timed: true, hangs });
+  // From then on.
+  Object.defineProperty(t.objects, `versions/${VERSION}/launcher.tar.gz`, { get: () => { hangs.from = LIMIT; return archive; } });
+  assert.equal(await t.deliver(ARM), 1);
+  assert.equal(t.of('s3.has').length, 1);
+  assert.ok(t.left() > LIMIT - 60e3, `${t.left()} ms left`);
 });
 
 test('an arm64 job that can\'t run with its services is told that first, whatever its version lacks', async () => {
@@ -965,14 +998,15 @@ const REFUSED = [
 ];
 // Together, since each mostly waits for its patched runner to start.
 test('a job that can\'t run with its services is failed on GitHub, gets no stack and no task, and is not retried', { concurrency: 8 }, (all) => Promise.all(
-  REFUSED.map(([what, plan, why, message = {}]) => all.test(what, async () => {
+  // In the same words on both architectures.
+  REFUSED.flatMap(([what, plan, why]) => ARCHES.map(([arch, m]) => all.test(`${what}, on ${arch}`, async () => {
     const t = setup({ plan });
-    assert.equal(await t.deliver(message), 0);
+    assert.equal(await t.deliver(m), 0);
     if (why instanceof RegExp) assert.match(t.failed(), why); else assert.equal(t.failed(), why);
     assert.deepEqual([t.of('createStack'), t.of('runTask'), t.sent], [[], [], []]);
     assert.deepEqual(t.logs, [{ repo: 'zeroae/app', job_id: 555, handoff: 'failed', why: t.failed(), version: VERSION }]);
     assert.deepEqual(t.runners(), []);
-  })),
+  }))),
 ));
 
 test('a job stack that can\'t be made, or a task that ECS refuses, fails the accepted job with the reason', async () => {
@@ -1771,6 +1805,100 @@ test('the link to a service\'s log opens the stream that its container writes to
     .map((part) => decodeURIComponent(decodeURIComponent(part.replaceAll('$', '%'))));
   assert.equal(group, options['awslogs-group']);
   assert.equal(stream, `${options['awslogs-stream-prefix']}/${id}/new1`);
+});
+
+// An image with no arm64 version, as ECS showed it on 2026-12-25 (#95): `NO_PLATFORM` for
+// one published for a list of architectures, on the task alone, and exit code 255 for one
+// built for x64 only, whose program can't run.
+const NO_PLATFORM = 'CannotPullContainerError: pull image manifest has been retried 7 time(s): image Manifest does not contain descriptor matching platform \'linux/arm64 v8\'';
+const IBM = 'public.ecr.aws/docker/library/ibmjava:8-jre';
+const INSTEAD = 'Use another image, or x64 instead of arm64 in runs-on.';
+const noVersion = (id, image) => `the image of the service ${id}, ${image}, has no arm64 version. ${INSTEAD}`;
+const [none, yes] = [{ lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }, { exitCode: 143, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }];
+const notPulled = (services, runner) => shownAs({ lastStatus: 'STOPPED', desiredStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: NO_PLATFORM }, { lastStatus: 'STOPPED', ...runner }, services);
+const java = { ...redis, id: 'java', image: IBM, ports: [] };
+const healthy = { ...java, options: '--health-cmd true' };
+for (const [what, services, task, why] of [
+  ['its one service\'s, without a health check', [java], notPulled({ java: none }), noVersion('java', IBM)],
+  ['its one service\'s, with a health check', [healthy], notPulled({ java: none }), noVersion('java', IBM)],
+  // ECS says neither which image nor which service.
+  ['that of one of two services', [redis, java], notPulled({ cache: none, java: none }), `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
+  ['that of one of two, while the other ran', [{ ...redis, options: '--health-cmd true' }, java], notPulled({ cache: yes, java: none }), `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
+  ['that of a service whose container says so', [redis, java], notPulled({ cache: none, java: { ...none, reason: NO_PLATFORM } }), noVersion('java', IBM)],
+  ['that of two services whose containers say so', [redis, java], { ...notPulled({ cache: { ...none, reason: NO_PLATFORM }, java: { ...none, reason: NO_PLATFORM } }), stoppedReason: 'Task failed to start' },
+    `Task failed to start; ${noVersion('cache', 'redis')}; ${noVersion('java', IBM)}`],
+  ['that of a service whose container says so, cut off', [redis, java], notPulled({ cache: none, java: { ...none, reason: NO_PLATFORM.slice(0, -10) } }), noVersion('java', IBM)],
+  // Not a service's: ECS says so of the runner.
+  ['the runner\'s own', [java], notPulled({ java: none }, { reason: NO_PLATFORM }), NO_PLATFORM],
+  ['the runner\'s own in a job without services', [], notPulled({}), NO_PLATFORM],
+]) {
+  test(`an arm64 job that an image has no arm64 version for, ${what}, fails with that, and is no lack of capacity`, async () => {
+    // Whether or not ECS has shown before that it has a machine for the task.
+    for (const before of [[], [{ desiredStatus: 'RUNNING', lastStatus: 'PENDING', containers: [] }]]) {
+      const t = setup({ plan: { report: { services } }, watch: Infinity, timed: true, task: inTurn(...before, task) });
+      assert.equal(await t.deliver(ARM), 0);
+      assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
+      assert.equal(t.of('runTask').length, 1);
+      assert.deepEqual(wait(t.logs), []);
+    }
+  });
+}
+
+// How a service exited, as each architecture's job is told: never on x64 that its image
+// may be why, which would be a wrong cause there.
+const MAY = ' (its image may have no arm64 version)';
+for (const [arch, m, , , may] of [[...ARCHES[0], ''], [...ARCHES[1], MAY]]) {
+  test(`a service that exits and so fails an ${arch} job is named with its exit code${may && ', and its image as a reason that there may be'}`, async () => {
+    const ended = 'The job\'s task ended before its first step: Task failed to start; ';
+    const waited = 'stopped while the job waited for its services to be healthy:';
+    // 255 is how an image built for x64 only ended on arm64 (#95), but any program may.
+    for (const [task, why] of [
+      ...[255, 1, 0].map((exitCode) => [failedToStart({ db: { exitCode, healthStatus: 'UNKNOWN' } }), `${ended}the service db ${waited}\ndb exited with code ${exitCode}${may}. Its log: ${logOf('db')}`]),
+      // ECS says why, or has shown that its program ran.
+      [failedToStart({ db: { exitCode: 137, reason: 'OutOfMemoryError: container killed', healthStatus: 'UNKNOWN' } }), `The job's task ended before its first step: Task failed to start\ndb exited with code 137 (OutOfMemoryError: container killed). Its log: ${logOf('db')}`],
+      [failedToStart({ db: { exitCode: 2, healthStatus: 'HEALTHY' } }), `${ended}the service db ${waited}\ndb exited with code 2. Its log: ${logOf('db')}`],
+    ]) {
+      const t = setup({ plan: checked('db'), watch: Infinity, task });
+      await t.deliver(m);
+      assert.equal(t.failed(), why);
+    }
+  });
+
+  test(`a service that exits beside an unhealthy one is told the same way on ${arch}`, async () => {
+    const t = setup({ plan: checked('db', 'cache'), watch: Infinity, task: waitingFor({ db: 'UNHEALTHY', cache: { exitCode: 255, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' } }) });
+    await t.deliver(m);
+    assert.equal(t.failed(), `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache exited with code 255${may}. Its log: ${logOf('cache')}`);
+  });
+}
+
+test('an arm64 service whose program can\'t be executed is told of its image first, and of its settings only for an image that has an arm64 version', async () => {
+  const reason = cannotStart('exec: "/entry.sh": exec format error');
+  const mayLack = 'the service cache could not be started (exec format error): its image, redis, may have no arm64 version';
+  for (const [m, settings, said] of [
+    [ARM, {}, mayLack],
+    [ARM, { entrypoint: '/entry.sh', command: 'x' }, `${mayLack}. If it has one, check its entrypoint and command`],
+    [{}, {}, `cache: ${reason}`],
+    [{}, { entrypoint: '/entry.sh' }, 'the service cache could not be started (exec format error): check its entrypoint'],
+  ]) {
+    const task = failedToStart({ cache: { reason } });
+    const t = setup({ plan: { report: { services: [{ ...redis, ...settings }] } }, watch: Infinity, task: { ...task, stoppedReason: reason } });
+    await t.deliver(m);
+    assert.equal(t.failed(), `The job's task ended before its first step: ${said}`);
+  }
+  // Any other error has nothing to do with the architecture.
+  const denied = cannotStart('exec: "/entry.sh": permission denied');
+  const t = setup({ plan: { report: { services: [{ ...redis, entrypoint: '/entry.sh' }] } }, watch: Infinity, task: failedToStart({ cache: { reason: denied } }) });
+  await t.deliver(ARM);
+  assert.equal(t.failed(), 'The job\'s task ended before its first step: Task failed to start; the service cache could not be started (permission denied): check its entrypoint');
+});
+
+test('on x64 an image with no version for it is told in AWS\'s words, as ever', async () => {
+  const reason = NO_PLATFORM.replace('arm64 v8', 'amd64');
+  for (const [container, why] of [[none, reason], [{ ...none, reason }, unpulled('java', reason)]]) {
+    const t = setup({ plan: { report: { services: [java] } }, watch: Infinity, task: { ...notPulled({ java: container }), stoppedReason: reason } });
+    await t.deliver();
+    assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
+  }
 });
 
 // The four of them: no health check, or one.
