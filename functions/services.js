@@ -409,6 +409,8 @@ const KINDS = [
   ['limit', /^(?:\w+: )?You.ve reached the limit on the number of /i],
 ];
 const kindOf = (reason) => (KINDS.find(([, words]) => words.test(reason)) || ['other'])[0];
+// The kinds of a failed pull.
+const isOfPull = (reason) => ['image', 'platform'].includes(kindOf(reason));
 // The kinds that are about the whole task, also where ECS gives one for a container.
 const isOfTask = (reason) => ['capacity', 'limit'].includes(kindOf(reason));
 // AWS's reason, with a word on what it means where it could be taken for a shortage.
@@ -487,7 +489,10 @@ function failureOf(c, { arch, checked, services }) {
   };
   return { name: c.name, kind, say: say[kind] || other, blamed, ran: !['platform', 'image', 'start'].includes(kind) && hasRun(c) };
 }
-const hasRun = (c) => Number.isInteger(c.exitCode) || c.lastStatus === 'RUNNING';
+// Whether a container is known to have run, and so has a log. ECS may show its health
+// before it shows it as RUNNING. A health check runs inside the container, so either
+// result of one proves it; UNKNOWN is also what one that never started has.
+const hasRun = (c) => Number.isInteger(c.exitCode) || c.lastStatus === 'RUNNING' || ['HEALTHY', 'UNHEALTHY'].includes(c.healthStatus);
 // Those of a task's services, the ones that are blamed first.
 function failuresIn(task, about) {
   const all = ((task && task.containers) || []).filter((c) => about.services.some(({ id }) => id === c.name))
@@ -542,11 +547,10 @@ function imageOf(image) {
 // image: Fargate gives it for the task alone. An error may name the image in full, or only
 // its repository (a rate limit), or not at all (an image for another platform). ECS shows a
 // digest of each image that was pulled. Where that leaves a doubt, the reason says "maybe",
-// and `suspects` names the services whose image it may be, if ECS shows the images at all.
+// as `maybe` tells, and `suspects` names the services whose image it may be, if ECS shows the images at all.
 function withPullReason(task, services) {
   const { stoppedReason: reason, containers = [] } = task;
-  const ofPull = (text) => ['image', 'platform'].includes(kindOf(text));
-  if (!ofPull(reason) || containers.some((c) => ofPull(c.reason))) return task;
+  if (!isOfPull(reason) || containers.some((c) => isOfPull(c.reason))) return task;
   const names = (text, ends) => new RegExp(`(?:(?<![\\w.-])|(?=/))${text.replace(/[^\w]/g, '\\$&')}(?![${ends}])`).test(reason);
   const unpulled = containers.filter((c) => c.image && !c.imageDigest).map((c) => ({ ...c, ...imageOf(c.image) }));
   // A name goes on after an @, with a digest; a repository's has ended there.
@@ -558,7 +562,20 @@ function withPullReason(task, services) {
   const maybe = (known.length ? known : unpulled).map((c) => c.name).filter((name) => services.some(({ id }) => id === name));
   const suspects = containers.some((c) => c.image) ? maybe : undefined;
   if (!maybe.length) return { ...task, suspects };
-  return { ...task, suspects, stoppedReason: `${reason} (maybe the image of ${maybe.length > 1 ? 'one of the services' : 'the service'} ${maybe.join(', ')})` };
+  return { ...task, suspects, maybe: true, stoppedReason: `${reason} (maybe the image of ${maybe.length > 1 ? 'one of the services' : 'the service'} ${maybe.join(', ')})` };
+}
+
+// Whether a service's image can't be pulled and another service's wasn't pulled either.
+// AWS tells of only one image, so the other may be wrong too, or ECS had not come to it.
+// A reason that no container has is either told with a "maybe", of one of those not pulled,
+// or not about a service's image. Two services may spell one image differently.
+function othersUnpulled({ containers = [], maybe = false }, services) {
+  const own = containers.filter((c) => services.some(({ id }) => id === c.name));
+  const told = containers.filter((c) => isOfPull(c.reason));
+  const unpulled = new Set(own.filter((c) => !c.imageDigest).map((c) => imageOf(c.image).whole));
+  if (!told.length) return maybe && unpulled.size > 1;
+  told.forEach((c) => unpulled.delete(imageOf(c.image).whole));
+  return own.some((c) => told.includes(c)) && unpulled.size > 0;
 }
 
 // Why a task that has ended did, as the message for its job, or nothing for one that
@@ -584,9 +601,11 @@ function endOf(ended, about) {
   // For an image with no arm64 version, unless it can only be the runner's.
   const suspects = task.suspects ? services.filter(({ id }) => task.suspects.includes(id)) : services;
   const noVersion = suspects.length > 0 && lacksArm64(ownReason, arch) && !others.some((c) => lacksArm64(c.reason, arch));
+  // Its message lists each service whose image it may be, unless a container has the reason.
+  const listed = noVersion && !failures.some((f) => f.kind === 'platform');
   const own = (cut) => {
     if (!noVersion) return cut(withoutValues(ownReason, services));
-    return failures.some((f) => f.kind === 'platform') ? '' : noVersionIn(suspects, cut);
+    return listed ? noVersionIn(suspects, cut) : '';
   };
 
   // ECS ends a task that it can't start the runner in, for a service it waited for
@@ -612,6 +631,7 @@ function endOf(ended, about) {
     own(cut),
     ofTask && explained(ofTask, cut(withoutValues(ofTask, services))),
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
+    !listed && othersUnpulled(task, services) && 'other images weren\'t pulled either and may be wrong too',
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
     Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
     stopped,

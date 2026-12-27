@@ -371,8 +371,13 @@ never started` means the task never had a machine, so nothing was reclaimed: the
 tries a service job again ("Read the logs", below). A task's stop code is in
 `describe-tasks` (below): `SpotInterruption` is a reclaim if the task ever had a machine
 (it has a `pullStartedAt`, or a container with an exit code or a
-`Cannot...ContainerError`), and otherwise means that
-there was no Spot capacity for it. A job that sits
+`Cannot...ContainerError`), and otherwise most likely means that there was no Spot
+capacity for it. The launcher and the notifier also count a network interface that is
+`ATTACHED`, which can be the only sign while images are pulled. You can't see that one
+afterwards: a stopped task shows its interface as `DELETED`. So trust the launcher's log
+over `describe-tasks`: it remembers the interface. The notifier looks anew at each event,
+so it may miss one that is gone by then, and log `had no Spot capacity` for a reclaim. If
+it also logged `reported` for the task, that line is the right one. A job that sits
 *Waiting for a runner* is not lost: see [traps.md](traps.md), then the launcher's
 log.
 
@@ -761,9 +766,16 @@ again. Find out which of these it is:
   - `AWS had no ci-fargate capacity for this job`: no fault of the version. Try again
     later: `make runner-update`.
   - `the patched runner stopped while it held the job`: most likely the patch: mend it.
-    GitHub may show such a job as running for some minutes more.
-  - a service that failed to start: read its log, which the message links to. The proof's
-    Postgres is the same for every version, so try once more first.
+    Nothing is left to tell GitHub, so only the launcher's line has this message
+    (`"unreported": true`), and GitHub fails the job about 10 minutes later.
+  - `the patched runner stopped before it held the job` or `the patched runner did not take
+    the job GitHub gave it`: most likely the patch too. If the line has
+    `"unreported": true`, the job's page doesn't have the message.
+  - `the runner exited with code ...`: the version's runner failed inside the task, so
+    suspect the patch. Read the task's log.
+  - a service that failed to start: read the reason, and its log if the message links to
+    one. The proof's Postgres is the same for every version, so try once more first.
+  - any other message says what went wrong, such as the AWS account's own vCPU limit.
 - **The job ran, and failed.** Read its log in the canary repo, and the launcher's
   (see "Read the logs"). If it says that the repo has no secret `POSTGRES_PASSWORD`,
   set it, as at the end of "Publish by hand". If the fault is in the patch, mend it.
