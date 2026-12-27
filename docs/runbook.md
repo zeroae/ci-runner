@@ -340,7 +340,7 @@ or a task run by hand, carries no job tags, so the notifier ignores it and logs
 never started` means the task never had a machine, so nothing was reclaimed: the launcher
 tries a service job again ("Read the logs", below). A task's stop code is in
 `describe-tasks` (below): `SpotInterruption` is a reclaim if the task ever had a machine
-(it has a `pullStartedAt`, or a container with an exit code or a
+(it has a `pullStartedAt`, a network interface that is `ATTACHED`, or a container with an exit code or a
 `Cannot...ContainerError`), and otherwise means that
 there was no Spot capacity for it. A job that sits
 *Waiting for a runner* is not lost: see [traps.md](traps.md), then the launcher's

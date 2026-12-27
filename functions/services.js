@@ -393,11 +393,12 @@ const isOfTask = (reason) => ['capacity', 'limit'].includes(kindOf(reason));
 const explained = (reason, text = reason) => (kindOf(reason) === 'limit' ? `${text} (this is the AWS account's own limit, not a lack of capacity: re-run the job later, or have the limit raised)` : text);
 
 // Whether ECS has had a machine for the task. ECS documents PENDING as waiting for one,
-// and pulls the images only after it, in ACTIVATING; but Fargate shows a task as
-// PENDING until all its containers have started, so the pull or a container tells too.
-// Of the reasons that ECS gives for a container, only these need a machine. The notifier
-// has a copy.
+// but Fargate shows a task as PENDING until all its containers have started, and shows
+// that it pulls their images only once the pull is over. Its network interface is attached
+// before that, to the machine. Of the reasons that ECS gives for a container, only these
+// need a machine. The notifier has a copy.
 const hadMachine = (task) => Boolean(task.pullStartedAt) || ['ACTIVATING', 'RUNNING'].includes(task.lastStatus)
+  || (task.attachments || []).some((a) => a.type === 'ElasticNetworkInterface' && a.status === 'ATTACHED')
   || (task.containers || []).some((c) => c.lastStatus === 'RUNNING' || Number.isInteger(c.exitCode) || /^Cannot(?:Pull|Create|Start)ContainerError/.test(c.reason));
 // The reason of a task that ECS stops because there is no capacity for it, or nothing.
 // It is one that never had a machine: AWS gives SpotInterruption for a reclaim too. The
@@ -491,11 +492,41 @@ function messageOf(what, failures, where) {
   return message;
 }
 
+// An image as the registry's errors name it: { repository, whole }, where Docker Hub's
+// short names are written out.
+function imageOf(image) {
+  const [, path, version = ':latest'] = /^(.*?)((?::[^:/@]+)?(?:@.+)?)$/.exec(image).map((part) => part || undefined);
+  const parts = path.split('/');
+  const registry = parts.length > 1 && /[.:]|^localhost$/.test(parts[0]) ? parts.shift() : 'docker.io';
+  const repository = [...(registry === 'docker.io' && parts.length === 1 ? ['library'] : []), ...parts].join('/');
+  return { repository, whole: `${registry}/${repository}${version}` };
+}
+
+// The task, with the reason that an image couldn't be pulled at each container with that
+// image: Fargate gives it for the task alone. An error may name the image in full, or
+// only its repository (a rate limit), or not at all (an image for another platform). Then it
+// is about an image that ECS shows no digest of; not the runner's, which every job uses.
+function withPullReason(task, services) {
+  const { stoppedReason: reason, containers = [] } = task;
+  if (kindOf(reason) !== 'image' || containers.some((c) => kindOf(c.reason) === 'image')) return task;
+  const named = (text) => new RegExp(`${text.replace(/[^\w]/g, '\\$&')}(?![\\w.-])`).test(reason);
+  const images = containers.filter((c) => c.image).map((c) => ({ ...c, ...imageOf(c.image) }));
+  let failed = images.filter((c) => named(c.whole));
+  if (!failed.length) failed = images.filter((c) => named(`/${c.repository}`));
+  if (!failed.length) {
+    failed = images.filter((c) => !c.imageDigest && services.some(({ id }) => id === c.name));
+    if (failed.length > 1) return { ...task, stoppedReason: `${reason} (the image of one of these services: ${failed.map((c) => c.name).join(', ')})` };
+  }
+  const names = failed.map((c) => c.name);
+  return { ...task, containers: containers.map((c) => (names.includes(c.name) && !c.reason ? { ...c, reason } : c)) };
+}
+
 // Why a task that has ended did, as the message for its job, or nothing for one that
 // may still run the job. One told to stop may: its runner has not ended yet.
-function endOf(task, about) {
-  if (!task || !(task.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(task.lastStatus))) return undefined;
+function endOf(ended, about) {
+  if (!ended || !(ended.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(ended.lastStatus))) return undefined;
   const { services } = about;
+  const task = withPullReason(ended, services);
   const containers = task.containers || [];
   const failures = failuresIn(task, about);
   const reasons = failures.filter((f) => f.kind !== 'exit');

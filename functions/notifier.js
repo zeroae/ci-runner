@@ -24,6 +24,7 @@ const tagsOf = (tags) => Object.fromEntries((tags || []).map((x) => [(x.Key ?? x
 
 // Whether the task ever had a machine to lose: a copy of the one in ./services.js.
 const hadMachine = (task) => Boolean(task.pullStartedAt) || ['ACTIVATING', 'RUNNING'].includes(task.lastStatus)
+  || (task.attachments || []).some((a) => a.type === 'ElasticNetworkInterface' && a.status === 'ATTACHED')
   || (task.containers || []).some((c) => c.lastStatus === 'RUNNING' || Number.isInteger(c.exitCode) || /^Cannot(?:Pull|Create|Start)ContainerError/.test(c.reason));
 
 const RECLAIMED_TITLE = 'Spot capacity reclaimed: re-run this job';
