@@ -75,7 +75,7 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
   async function needEachArch(end, run, token) {
     let jobs;
     while (!(jobs = await jobsOf(run, token)).length || jobs.some((j) => j.status !== 'completed')) {
-      if (now() >= end) throw new Failure('the proof job passed, but GitHub didn\'t say on which architectures it ran');
+      if (now() >= end) throw new Failure('the run passed, but GitHub didn\'t say in time how its job on each architecture ended');
       await sleep(POLL_MS);
     }
     const missing = ARCHES.filter((arch) => !jobs.some(isOn(arch)));

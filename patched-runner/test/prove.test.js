@@ -376,7 +376,7 @@ test('which jobs ran is asked again while GitHub fails, and a proof that never h
     assert.equal(await setup({ answer: answer(4) }).prove(VERSION), 0);
     const t = setup({ answer: answer(Infinity) });
     assert.equal(await t.prove(VERSION), 1);
-    assert.deepEqual([t.out, t.err], [['proof failed'], ['the proof job passed, but GitHub didn\'t say on which architectures it ran']]);
+    assert.deepEqual([t.out, t.err], [['proof failed'], ['the run passed, but GitHub didn\'t say in time how its job on each architecture ended']]);
     assert.ok(t.minutes() < 21, `${t.minutes()} minutes`);
   }
 });

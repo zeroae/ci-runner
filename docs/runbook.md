@@ -787,11 +787,12 @@ this order:
 
 Build, test and publish a version, in about 7 minutes. Nobody uses it yet. The tests
 cover only your machine's architecture, and no update tests the other one later: an update
-tests only a version that isn't published yet, and just proves one that is. So before you
-make the version live, the tests must have passed on both architectures, for the same files
-and the same GitHub release: by `make runner-test RELEASE=<release>` on a machine of the
-other one, or by the checks of the pull request, which run them on both. Or publish nothing
-by hand, and let `make runner-update` do it all:
+tests only a version that isn't published yet. One that is, it only proves, and then puts
+live, maybe before you do. So **before you publish**, the tests must have passed on the
+other architecture too, for the same files and the same GitHub release: by
+`make runner-test RELEASE=<release>` on a machine of that one, or by the checks of the pull
+request, which run them on both. Or publish nothing by hand, and let `make runner-update`
+do it all:
 
 ```bash
 make runner-publish                    # GitHub's newest release; ends with "published: <version>"
