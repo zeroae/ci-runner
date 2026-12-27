@@ -873,8 +873,9 @@ Nothing holds the job stack to its 30 s: the launcher waits for it until 90 s be
 own end, and then fails the job. What it takes beyond them comes off the 85 s to spare,
 then off the services' time, and at worst off the wait for capacity.
 
-The other 85 s are for GitHub to hand the job over, which takes seconds, and for an
-uncertain answer to the last attempt, 60 s at most. A hand-over at its worst takes 210 s (180 s until the launcher
+The other 85 s are for reading which version the job gets, and fetching it if this copy
+of the launcher doesn't have it, 30 s at most for each read; for GitHub to hand the job
+over, which takes seconds; and for an uncertain answer to the last attempt, 60 s at most. A hand-over at its worst takes 210 s (180 s until the launcher
 stops waiting, and 30 s more if GitHub then shows the job as given). After that and the longest wait for capacity, the
 services have about 4 minutes. Each wait ends in time to leave the last 65 s, in
 which every call is cut off after 5 s, and those for the waiting line, the launcher's last,
