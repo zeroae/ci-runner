@@ -1302,7 +1302,7 @@ const OOM = (id) => `${id} exited with code 137 (OutOfMemoryError: container kil
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
 const unpulled = (id, why = PULL) => `the image of the service ${id} could not be pulled: ${why}`;
 for (const [what, task, why] of [
-  ['can\'t start, for a wrong image name', { desiredStatus: 'STOPPED', lastStatus: 'PENDING', stopCode: 'TaskFailedToStart', stoppedReason: PULL, containers: [{ name: 'cache', reason: PULL }, { name: 'runner' }] },
+  ['can\'t start, for a wrong image name', { desiredStatus: 'STOPPED', lastStatus: 'PENDING', stopCode: 'TaskFailedToStart', stoppedReason: PULL, containers: [{ name: 'cache', image: 'rediss', reason: PULL }, { name: 'runner', image: 'ci-runner' }] },
     `The job's task ended before its first step: ${unpulled('cache')}`],
   ['stops with its runner', { desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name: 'cache', exitCode: 137, reason: 'OutOfMemoryError: container killed' }, { name: 'runner', exitCode: 22 }] },
     `The job's task ended before its first step: Essential container in task exited; the runner exited with code 22\n${OOM('cache')}`],
@@ -1324,44 +1324,57 @@ test('an image that Fargate could not pull is told with its service, though it g
   const RATE = `${E}pull image manifest has been retried 5 time(s): httpReadSeeker: failed open: unexpected status code https://registry-1.docker.io/v2/library/redis/manifests/sha256:0a: 429 Too Many Requests`;
   const PLATFORM = `${E}pull image manifest has been retried 1 time(s): image Manifest does not contain descriptor matching platform 'linux/amd64'`;
   const TIMEOUT = `${E}failed to copy: Get "https://prod-us-east-1-starport-layer-bucket.s3.us-east-1.amazonaws.com/1": i/o timeout`;
+  const OURS = `${E}failed to copy: httpReadSeeker: failed open: unexpected status code https://1.dkr.ecr.us-east-1.amazonaws.com/v2/ci-runner/manifests/sha256:0a: 403 Forbidden`;
+  const NO_NETWORK = 'ResourceInitializationError: unable to pull secrets or registry auth: i/o timeout';
   const missing = (image) => `${E}failed to resolve ref ${image}: not found`;
   const maybe = (reason, ids) => `${reason} (maybe the image of ${ids.includes(',') ? 'one of the services' : 'the service'} ${ids})`;
   const ecr = 'public.ecr.aws/docker/library/redis';
+  // Said where another service's image has no digest either: ECS may not have come to it.
+  const MORE = '; other images weren\'t pulled either and may be wrong too';
   // The image of each, with its digest if it was pulled.
-  for (const [reason, { cache, db, web = ['o/web', 'sha256:3'] }, why] of [
+  for (const [reason, { cache, db, web = ['o/web', 'sha256:3'], ours = ['runner'] }, why] of [
     [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', NO_TAG)],
     [NO_TAG, { cache: [`${ecr}:no-such-tag`], db: [`${ecr}:no-such-tag`] }, `${unpulled('cache', NO_TAG)}; ${unpulled('db', NO_TAG)}`],
     // Neither was pulled, and one name holds the other.
-    [missing(`${ecr}:7-nope`), { cache: [`${ecr}:7-nope`], db: [`${ecr}:7`] }, unpulled('cache', missing(`${ecr}:7-nope`))],
-    [missing('us.gcr.io/p/a:1'), { cache: ['us.gcr.io/p/a:1'], db: ['gcr.io/p/a:1'] }, unpulled('cache', missing('us.gcr.io/p/a:1'))],
-    [missing('ghcr.io/o/a.b:1'), { cache: ['ghcr.io/o/a.b:1'], db: ['ghcr.io/o/a-b:1'] }, unpulled('cache', missing('ghcr.io/o/a.b:1'))],
-    [missing('ghcr.io/o/a-b:1'), { cache: ['ghcr.io/o/a-b:1'], db: ['ghcr.io/o/a.b:1'] }, unpulled('cache', missing('ghcr.io/o/a-b:1'))],
-    [missing('docker.io/library/redis:6'), { cache: ['redis:6'], db: ['docker.io/redis:7'] }, unpulled('cache', missing('docker.io/library/redis:6'))],
-    [missing('docker.io/library/rediss:latest'), { cache: ['rediss'], db: ['redis'] }, unpulled('cache')],
-    [missing('ghcr.io/o/a:latest@sha256:0b'), { cache: ['ghcr.io/o/a:latest@sha256:0b'], db: ['o/a'] }, unpulled('cache', missing('ghcr.io/o/a:latest@sha256:0b'))],
-    [missing('docker.io/library/redis:7@sha256:0b'), { cache: ['redis:7@sha256:0b'], db: ['redis:7'] }, unpulled('cache', missing('docker.io/library/redis:7@sha256:0b'))],
+    [missing(`${ecr}:7-nope`), { cache: [`${ecr}:7-nope`], db: [`${ecr}:7`] }, unpulled('cache', missing(`${ecr}:7-nope`)) + MORE],
+    [missing('us.gcr.io/p/a:1'), { cache: ['us.gcr.io/p/a:1'], db: ['gcr.io/p/a:1'] }, unpulled('cache', missing('us.gcr.io/p/a:1')) + MORE],
+    [missing('ghcr.io/o/a.b:1'), { cache: ['ghcr.io/o/a.b:1'], db: ['ghcr.io/o/a-b:1'] }, unpulled('cache', missing('ghcr.io/o/a.b:1')) + MORE],
+    [missing('ghcr.io/o/a-b:1'), { cache: ['ghcr.io/o/a-b:1'], db: ['ghcr.io/o/a.b:1'] }, unpulled('cache', missing('ghcr.io/o/a-b:1')) + MORE],
+    [missing('docker.io/library/redis:6'), { cache: ['redis:6'], db: ['docker.io/redis:7'] }, unpulled('cache', missing('docker.io/library/redis:6')) + MORE],
+    [missing('docker.io/library/rediss:latest'), { cache: ['rediss'], db: ['redis'] }, unpulled('cache') + MORE],
+    [missing('ghcr.io/o/a:latest@sha256:0b'), { cache: ['ghcr.io/o/a:latest@sha256:0b'], db: ['o/a'] }, unpulled('cache', missing('ghcr.io/o/a:latest@sha256:0b')) + MORE],
+    [missing('docker.io/library/redis:7@sha256:0b'), { cache: ['redis:7@sha256:0b'], db: ['redis:7'] }, unpulled('cache', missing('docker.io/library/redis:7@sha256:0b')) + MORE],
     // Only its repository is named, which others have too.
-    [missing('docker.io/library/redis@sha256:0b'), { cache: ['redis:6'], db: ['postgres'] }, unpulled('cache', missing('docker.io/library/redis@sha256:0b'))],
-    [RATE, { cache: ['redis:6'], db: ['postgres:18'] }, unpulled('cache', RATE)],
+    [missing('docker.io/library/redis@sha256:0b'), { cache: ['redis:6'], db: ['postgres'] }, unpulled('cache', missing('docker.io/library/redis@sha256:0b')) + MORE],
+    [RATE, { cache: ['redis:6'], db: ['postgres:18'] }, unpulled('cache', RATE) + MORE],
     [RATE, { cache: ['redis:6'], db: ['redis:7', 'sha256:1'] }, unpulled('cache', RATE)],
     [RATE, { cache: ['redis:6'], db: ['r.example/redis:7', 'sha256:1'] }, unpulled('cache', RATE)],
-    [RATE, { cache: ['redis:6'], db: ['redis:7'], web: ['o/web'] }, maybe(RATE, 'cache, db')],
+    [RATE, { cache: ['redis:6'], db: ['redis:7'], web: ['o/web'] }, maybe(RATE, 'cache, db') + MORE],
     // The tag is cut off, so it looks like that of the other, which was pulled.
     [`${E}failed to resolve ref ${ecr}:7`, { cache: [`${ecr}:7.2`], db: [`${ecr}:7`, 'sha256:1'] }, unpulled('cache', `${E}failed to resolve ref ${ecr}:7`)],
     // One that was pulled isn't blamed, whatever the reason says.
     [RATE, { cache: ['o/other'], db: ['redis:7', 'sha256:1'] }, maybe(RATE, 'cache')],
     // None is named, and it may be the runner's.
     [PLATFORM, { cache: ['o/arm'], db: ['redis', 'sha256:1'] }, maybe(PLATFORM, 'cache')],
-    [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db')],
+    [PLATFORM, { cache: ['o/arm'], db: ['redis'] }, maybe(PLATFORM, 'cache, db') + MORE],
+    [PLATFORM, { cache: ['o/arm'], db: ['o/arm'] }, maybe(PLATFORM, 'cache, db')],
     [TIMEOUT, { cache: ['redis', 'sha256:2'], db: ['postgres', 'sha256:1'] }, TIMEOUT],
     [missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest'), { cache: ['redis'], db: ['postgres'] }, missing('1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest')],
+    [OURS, { cache: ['redis'], db: ['postgres'], ours: ['runner', '0-volumes'] }, OURS],
+    // One image, spelled in two ways.
+    [PLATFORM, { cache: ['redis'], db: ['docker.io/library/redis:latest'] }, maybe(PLATFORM, 'cache, db')],
     // It is ECS that says whose it is, if it does.
-    [RATE, { cache: ['redis:6'], db: ['redis:7', undefined, RATE] }, unpulled('db', RATE)],
+    [RATE, { cache: ['redis:6'], db: ['redis:7', undefined, RATE] }, unpulled('db', RATE) + MORE],
+    [RATE, { cache: ['redis'], db: ['redis:latest', undefined, RATE] }, unpulled('db', RATE)],
+    [RATE, { cache: ['redis:6', undefined, RATE], db: ['redis:7', undefined, RATE] }, `${unpulled('cache', RATE)}; ${unpulled('db', RATE)}`],
+    // It isn't about an image.
+    [NO_NETWORK, { cache: ['redis'], db: ['postgres'] }, NO_NETWORK],
+    [NO_CAPACITY, { cache: ['redis'], db: ['postgres'] }, NO_CAPACITY],
   ]) {
     const container = (name, [image, imageDigest, said]) => ({ name, image, imageDigest, reason: said, lastStatus: 'STOPPED' });
     const t = setup({ plan: { report: { services: [redis, { ...redis, id: 'db', ports: [] }, { ...redis, id: 'web', ports: [] }] } }, watch: Infinity, task: {
-      desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'TaskFailedToStart', stoppedReason: reason,
-      containers: [container('runner', ['1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest']), container('cache', cache), container('db', db), container('web', web)],
+      desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING', stopCode: 'TaskFailedToStart', stoppedReason: reason, pullStartedAt: new Date(T0),
+      containers: [...ours.map((name) => container(name, ['1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest'])), container('cache', cache), container('db', db), container('web', web)],
     } });
     await t.deliver();
     assert.equal(t.failed(), `The job's task ended before its first step: ${why}`);
@@ -1578,6 +1591,9 @@ const stopped = [{ cluster: 'ci-runner', task: TASK, reason: 'ci-runner launcher
 for (const [what, task, why] of [
   ['becomes unhealthy', inTurn(waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), waitingFor({ db: 'UNHEALTHY', cache: 'HEALTHY' })),
     `A service failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}`],
+  // Seen live on 2026-12-27: ECS shows its health before it shows that it runs.
+  ['becomes unhealthy while ECS still shows it as pending', inTurn(waitingFor({ db: { lastStatus: 'PENDING', healthStatus: 'UNHEALTHY' }, cache: { lastStatus: 'PENDING', healthStatus: 'UNKNOWN' } })),
+    `A service failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}`],
   ['becomes unhealthy, as another does', inTurn(waitingFor({ db: 'UNHEALTHY', cache: 'UNHEALTHY' })),
     `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache is unhealthy: its --health-cmd kept failing. Its log: ${logOf('cache')}`],
   ['becomes unhealthy once the runner has started', inTurn(waitingFor({ db: 'HEALTHY', cache: 'HEALTHY' }), shownAs({ lastStatus: 'RUNNING' }, { lastStatus: 'RUNNING' }, { db: 'UNHEALTHY', cache: 'HEALTHY' })),
@@ -1640,6 +1656,7 @@ test('the link to a service\'s log opens the stream that its container writes to
 // The four of them: no health check, or one.
 const four = { report: { services: [...checked('db', 'cache').report.services, { ...redis, id: 'web', ports: [], command: 's3cret' }, { ...redis, id: 'plain', ports: [] }] } };
 const other = 'CannotPullContainerError: pull image manifest has been retried 1 time(s): failed to resolve ref docker.io/library/nope:1: pull access denied';
+const timedOut = (state) => `ContainerRuntimeTimeoutError: Could not transition to ${state}; timed out after waiting 1m`;
 for (const [what, task, why] of [
   ['two wrong images', { ...failedToStart({ web: { reason: PULL }, plain: { reason: other } }), stoppedReason: PULL },
     `The job's task ended before its first step: ${unpulled('web')}; ${unpulled('plain', other)}`],
@@ -1651,6 +1668,9 @@ for (const [what, task, why] of [
   // ECS may have stopped db for it: only an error of its own is worth a look.
   ['a wrong image, beside services that ended with it', { ...failedToStart({ web: { reason: PULL }, db: { exitCode: 1, healthStatus: 'UNKNOWN' }, cache: { exitCode: 143, healthStatus: 'UNKNOWN' }, plain: { exitCode: 1 } }), stoppedReason: PULL },
     `The job's task ended before its first step: ${unpulled('web')}\ndb exited with code 1, maybe only because the task ended. Its log: ${logOf('db')}`],
+  // Only one that was healthy is known to have run: ECS gives neither an exit code.
+  ['services that ECS could not start or stop in time', failedToStart({ db: { lastStatus: 'STOPPED', healthStatus: 'HEALTHY', reason: timedOut('stopped') }, cache: { lastStatus: 'STOPPED', healthStatus: 'UNKNOWN', reason: timedOut('running') } }),
+    `The job's task ended before its first step: Task failed to start; cache: ${timedOut('running')}\ndb: ${timedOut('stopped')}. Its log: ${logOf('db')}`],
   ['an unhealthy service, beside others that failed and one that may prepare files', waitingFor({ plain: { exitCode: 1, lastStatus: 'STOPPED' }, db: 'UNHEALTHY', cache: { exitCode: 0, lastStatus: 'STOPPED', healthStatus: 'UNKNOWN' }, web: { lastStatus: 'STOPPED', reason: cannotStart('exec: "s3cret": permission denied') } }),
     `Services failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}\ncache exited with code 0. Its log: ${logOf('cache')}\nthe service web could not be started (permission denied): check its command`],
 ]) {
