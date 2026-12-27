@@ -18,9 +18,15 @@ on:
 permissions: {}
 
 jobs:
+  # One job for each architecture. prove.js finds them by their labels, and fails a run
+  # that lacks one.
   proof:
+    strategy:
+      fail-fast: false # each architecture says how it went
+      matrix:
+        arch: [x64, arm64]
     # On-Demand, so that a Spot reclaim can't fail a good version.
-    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-proof-${{ strategy.job-index }}"]
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, "${{ matrix.arch }}", ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-proof-${{ strategy.job-index }}"]
     timeout-minutes: 10
     services:
       postgres:
@@ -43,6 +49,17 @@ jobs:
           test "${CI_RUNNER_VERSION:-}" = "$VERSION"
         env:
           VERSION: ${{ inputs.version }}
+      - name: The job runs on its own architecture
+        run: |
+          echo "asked for: $ARCH, the runner says $RUNNER_SAYS, the machine says $(uname -m)"
+          case $ARCH in
+            x64) test "$RUNNER_SAYS $(uname -m)" = 'X64 x86_64' ;;
+            arm64) test "$RUNNER_SAYS $(uname -m)" = 'ARM64 aarch64' ;;
+            *) exit 1 ;;
+          esac
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNNER_SAYS: ${{ runner.arch }}
       - name: The canary repo has the secret POSTGRES_PASSWORD
         run: |
           if [[ -z $PASSWORD ]]; then

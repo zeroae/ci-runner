@@ -578,8 +578,8 @@ to do a step yourself.
 ### Keep the patched runner up to date
 
 Every Monday the workflow `patched-runner.yml` takes GitHub's newest release,
-applies our patch, tests, publishes, proves it with the canary repo's service job,
-and puts it live. A change under `patched-runner/` that reaches `main` starts the
+applies our patch, tests, publishes, proves it with the canary repo's service job on
+`x64` and `arm64`, and puts it live. A change under `patched-runner/` that reaches `main` starts the
 same. If any step fails, the live version stays, the run is red, and an issue opens
 (see "When the update opens an issue"). If the newest version is already live,
 nothing happens. If it is refused, the update skips it, and the issue opens too.
@@ -640,9 +640,16 @@ make runner-update                     # what was missed meanwhile
 While it is disabled, nothing starts it: not the schedule, a change on `main` or
 `make runner-prove`. Pull requests that touch the patched runner aren't built.
 
-**A patch change that needs a newer launcher goes live only once that launcher is
-deployed.** Merging it starts an update, whose proof runs through the live launcher
-and fails. Deploy, then start an update: `make runner-update`.
+**Before you merge a change under `patched-runner/`**, do these two, because the merge
+starts an update, and its proof uses the live launcher and the canary repo's copy of the
+workflow:
+
+1. Deploy the launcher, if the change needs a newer one than the deployed one.
+2. Copy `patched-runner-proof.yml` to the canary repo, if it changed (see "The proof needs,
+   once").
+
+If you didn't, the proof most likely fails and the live version stays. Do them then, and
+start an update: `make runner-update`.
 
 **GitHub turns the schedule off after 60 days without activity in a public repo.**
 `gh workflow list --all` then shows `disabled_inactivity`. Turn it on again, and
@@ -675,7 +682,7 @@ The issue names the step. Its link leads to the run, whose log says why:
 | testing | the run shows which architecture failed, `test (x64, …)` or `test (arm64, …)`, and its log which test. `make runner-test RELEASE=<release>` runs them again, for your machine's architecture only. If a test of GitHub's that has nothing to do with our patch failed, it may be one that fails now and then under load, such as `CanceledBackgroundStepDoesNotAffectJobResult`: `make runner-update`. If GitHub changed what we patch, mend the patch (below) |
 | building | `make runner-build RELEASE=<release>` shows the same error. If the patch no longer compiles, mend it (below) |
 | publishing | an upload or the candidate pointer failed. `make runner-update` goes on from there, and replaces half an upload |
-| proving | the canary repo's service job failed, never got a runner, or didn't finish in 20 minutes: `make canary-runs` lists it. See "A failed proof" below. If the log says that the job could not be cancelled, it may still run: cancel it in the canary repo |
+| proving | the canary repo's service job failed on `x64` or on `arm64`, never got a runner, or didn't finish in 20 minutes: `make canary-runs` lists the run, which has a job for each. Or that repo's copy of the workflow is an old one, and the log says so. See "A failed proof" below. If the log says that the job could not be cancelled, it may still run: cancel it in the canary repo |
 | going live | `make runner-versions` shows which version is live. If the new one isn't, someone refused it meanwhile, or changed the live version, or GitHub didn't answer: `make runner-update`. If it is, the job was lost just after it: `make runner-live VERSION=<version>` adds its line to the record if that is missing, and `make runner-update` closes the issue |
 
 A step that was cancelled or ran out of time has nothing to mend:
@@ -719,14 +726,18 @@ again. Find out which of these it is:
   and update the stack"), then `make runner-update`.
 - **The proof itself couldn't run**: its log says `PROOF_APP_ID is not set`, or that
   GitHub answered 401, 403, 404 or 422 (the canary repo's copy of the proof workflow
-  is an old one). Check what the proof needs, at the end of "Publish by hand".
+  is an old one), or that `no job ran on arm64`, which is an old copy too: copy it
+  again. Check what the proof needs, at the end of "Publish by hand".
   Meanwhile, prove the version by hand as described there, and
   make it live.
-- **The job never got a runner**: the log and the issue both say so. That can be the
+- **A job never got a runner**: the log and the issue both say so, and the log names the
+  architecture if it was only one. If the log also says that the other job failed, start
+  with that one: "The job ran, and failed", below. A job without a runner can be the
   version's fault or not. The launcher's log says which (see "Read the logs"), in the
   lines of the canary repo's job at the time of the proof:
   - `deferred`: the job waited for `ci-fargate`'s vCPU budget, for example behind a larger
-    job. That is no fault of the version. Once the capacity is free: `make runner-update`.
+    job, or the proof's `arm64` job behind its `x64` one, if there was room for only one
+    of them. That is no fault of the version. Once the capacity is free: `make runner-update`.
   - `error`: with `the patched runner stopped before it held the job`, the version's
     runner crashed, which is most likely the patch: mend it. Any other message names what
     the launcher could not do.
@@ -808,7 +819,8 @@ commit than the one that made the version: check that one out.
 If the patch no longer applies, or a test fails, nothing is published and the
 live version stays. "Mend the patch" above says how to go on.
 
-**Prove it**, with a real service job in the canary repo, which queries a Postgres.
+**Prove it**, with a real service job in the canary repo on each architecture, which queries
+a Postgres.
 This uses the live stack, so agree who holds it first (see "Proving a change live").
 An update that starts between steps 1 and 2 takes the candidate over, and this proof
 then fails; do both again:
@@ -820,7 +832,7 @@ then fails; do both again:
    make runner-candidate VERSION=<version>
    ```
 
-2. Start the proof, which waits up to 20 minutes for the job:
+2. Start the proof, which waits up to 20 minutes for both jobs:
 
    ```bash
    make runner-prove VERSION=<version>
@@ -830,10 +842,10 @@ then fails; do both again:
 
    Its log ends with `proof passed`, or with the reason and `proof failed`. It
    doesn't link to the job, since this repo's logs are public: `make canary-runs`
-   lists the canary repo's runs. If you cancel the run here, it cancels the job in the
+   lists the canary repo's runs. If you cancel the run here, it cancels both jobs in the
    canary repo too. Without the GitHub App for the proof ("Create the proof's App",
-   below), it fails with `PROOF_APP_ID is not set`. Start the job by hand
-   instead, and look at how it ends:
+   below), it fails with `PROOF_APP_ID is not set`. Start the run by hand
+   instead, and look at how it ends. It must have passed on `x64` and on `arm64`:
 
    ```bash
    . ./.env
@@ -860,9 +872,10 @@ then fails; do both again:
   it the job runs on the live version, and fails for that.
 - the workflow [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml)
   in the canary repo, in `.github/workflows/` on `main`. Copy it again when it
-  changes here, before the next proof; the merge that changes it starts an update, which
-  can come to a proof. An old copy can pass and prove less than this one, and nothing says so. GitHub refuses only
-  a copy that lacks an input the proof sends.
+  changes here, before that change is merged, since the merge starts an update, which can
+  come to a proof. A copy from before there was an `arm64` job fails the proof, and GitHub
+  refuses one that lacks an input the proof sends. Any other old copy can pass and prove
+  less than this one, and nothing says so.
 - the canary repo's secret `POSTGRES_PASSWORD`, for the job's database. It is a throwaway:
   each job has a new database, which is gone with the job, and nothing else uses the
   password. Any one line will do, and it can be changed at any time. This sets a random one
@@ -942,7 +955,8 @@ first step, and so does the proof.
 
 A version from before there was an `arm64` archive serves `x64` service jobs as ever. On
 one, an `arm64` service job fails before its first step, with a message that names the
-version and says not to change the workflow. Those jobs can be re-run once a version with
+version and says not to change the workflow. So such a version fails its proof. Those
+jobs can be re-run once a version with
 `arm64` is live.
 
 Going back marks the version you leave as **refused**: the weekly update never makes

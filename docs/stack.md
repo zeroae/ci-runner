@@ -1256,16 +1256,30 @@ about 1.5 s (ten copies, 2026-12-24: 1.5 to 1.9 s) and 410 MB of memory.
 **Proving a version.** `patched-runner/prove.js <version>` starts the canary
 repo's proof job, waits for the run it started, and ends with status 0 and the
 line `proof passed`, or with status 1 and the line `proof failed`; the reason goes
-to the error output. It moves no pointer: make the version the candidate first. A job that
-hasn't finished 20 minutes after its start, its wait for a runner included, is
-cancelled and has failed. If GitHub still has it `queued` by then, the reason is that it
-never got a runner, and the workflow hands that on (`runner=none`), so that the update's
+to the error output. It moves no pointer: make the version the candidate first.
+
+That run has a job for each architecture, and both must pass. Both must finish within 20
+minutes of the start, their wait for a runner included; otherwise the run is cancelled,
+with both jobs, and the proof has failed. If GitHub still has one of them `queued` by
+then, the reason is that it never got a runner, and names its architecture if the other
+job did get one. The workflow hands that on (`runner=none`), so that the update's
 issue says that the version need not be at fault: the job may have waited for the
-capacity. A version whose runner can't take a job leaves it `queued` too.
+capacity. It isn't handed on if the other job failed, since that may be the version's
+fault. A version whose runner can't take a job leaves it `queued` too.
+
+**The two jobs share the budget** of `ci-fargate` (`FargateVcpuCap`, 8 vCPUs) and its one
+waiting line. Each takes 2 vCPUs, so they run at the same time if 4 are free. If only 2
+are, the second waits until the first one's task has stopped. A job has 10 minutes once it
+has a runner, and the one that waited has what is left of the 20.
+
+**An old copy of the workflow**, which knows only `x64`, would pass by itself. So after a
+run that passed, `prove.js` reads its jobs, and fails the proof unless one ran with the
+label `x64` and one with `arm64`. It says then to copy the workflow again. The App may read
+this already. Nothing tells an old copy that has both jobs and differs in something else.
 
 `prove.js cancel` is the second step of the workflow's `prove` job, and runs unless the
-proof passed. It cancels a job that the proof left: this run was cancelled, or GitHub's
-answer to the start got lost. GitHub signals only a step's own process, and gives it 10
+proof passed. It cancels the run that the proof left, with both jobs: this run was
+cancelled, or GitHub's answer to the start got lost. GitHub signals only a step's own process, and gives it 10
 seconds, so the proof can't do this itself. The proof saves its run's id under
 `RUNNER_TEMP`, and sends along this run's id and attempt, which the proof workflow shows
 in its run's name. `cancel` finds the run by either, waits 60 s for the ordinary
@@ -1275,12 +1289,13 @@ GitHub gives a cancelled job, and leaves the jobs of other runs alone.
 Since this repo's logs are public, `prove.js` prints no link, no
 name of the canary repo, and nothing that GitHub answers but the status.
 
-The proof job is the workflow
+The proof job, one for each architecture, is the workflow
 [`patched-runner-proof.yml`](../patched-runner/patched-runner-proof.yml), which the
 canary repo holds a copy of on its `main`. It is a service job on `ci-fargate`, so
 that a Spot reclaim can't fail it. It passes only if:
 
 - `CI_RUNNER_VERSION` is the version under test;
+- `runner.arch` and `uname -m` are both of the job's own architecture;
 - its service, a Postgres with a health check, takes a connection as soon as the steps
   start. Nothing tries again, so a job that didn't wait for its services can fail;
 - the password from the canary repo's secret `POSTGRES_PASSWORD`, which the service got
