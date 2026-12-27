@@ -805,7 +805,7 @@ capacity's budget and waiting line, and the wait for capacity.
 
   | The image | What ECS shows | The message |
   |---|---|---|
-  | published for a list of architectures without `arm64` | `does not contain descriptor matching platform` as the task's reason, with neither the image nor the container: the kind `platform` in `KINDS` | names the image if the job has one service or a container shows the reason, else lists the services' images |
+  | published for a list of architectures without `arm64` | `does not contain descriptor matching platform` as the task's reason, with neither the image nor the container: the kind `platform` in `KINDS` | names the image if the job has one service, a container shows the reason or only one image has no `imageDigest`, else lists those without one |
   | built for `x64` only, with no list | the service ends with exit code 255, which any program may; its log says `exec format error`, and the launcher may not read that | gives the exit code, and says that the image may have no `arm64` version (`exitOf()`), unless ECS gives a reason or had shown the service as healthy |
 
   The second fails the job only if the service has a health check. Else the job starts
@@ -851,9 +851,12 @@ GitHub never queues an accepted job again, so the launcher waits it out.
 - A read of the job that fails costs only time: there is no new attempt without a good one,
   but the launcher goes on reading until the 5 minutes end. Before the first attempt, 10
   failed reads fail the job.
-- `hadMachine()` tells when ECS has a machine: `pullStartedAt` is set, the task is
+- `hadMachine()` tells when ECS has a machine: the task's network interface is
+  `ATTACHED`, `pullStartedAt` is set, the task is
   `ACTIVATING` or `RUNNING`, or one of its containers has run, or could not be pulled,
-  created or started. Any other reason of a container doesn't say it, nor does `PENDING`
+  created or started. While Fargate pulls the images, only the interface tells: it shows
+  `pullStartedAt` and `connectivity` once the pull is over (seen live on 2026-12-27, for a
+  pull that took over a minute). Any other reason of a container doesn't say it, nor does `PENDING`
   alone. The notifier has a copy. Only then may the patched runner release its session, so until then GitHub
   can tell it of a cancellation, which ends the wait at once.
 - All attempts share one job stack and one version of the patched runner.
@@ -919,6 +922,10 @@ log stream, made of the region, the log group and the stream only.
 
 - A service whose image can't be pulled, or that can't be started, never ran, so it gets
   no link.
+- Fargate gives the reason of a failed pull for the task alone (seen live on 2026-12-27).
+  `withPullReason()` finds the service by the image that the reason names, or else by which
+  image has no `imageDigest`. If that leaves several, the message lists them. ECS tries the
+  pull again for over a minute before it stops the task for a wrong tag.
 - One without a health check that exits is left out, since it may be a one-off that
   prepares files. If ECS gives a reason, such as `OutOfMemoryError`, it is told of, with
   a word that this by itself doesn't fail the job.
