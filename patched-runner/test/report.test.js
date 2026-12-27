@@ -52,6 +52,15 @@ test('a suite that fails on one architecture alone is named as the step "testing
   }
 });
 
+test('a proof whose job never got a runner: the issue says so, and blames no version', async () => {
+  const issue = await theIssue({ proof: () => ({ ...failed('no'), runner: 'none' }) });
+  assert.match(issue.body, /failed at \*\*proving\*\*/);
+  assert.match(issue.body, /never got a runner.*says nothing against the version/);
+  for (const proof of [() => failed('no'), () => ({ ...failed('no'), runner: 'canary](https://x)' })]) {
+    assert.doesNotMatch((await theIssue({ proof })).body, /never got a runner|canary\]/);
+  }
+});
+
 test('a second proof that is cancelled is named, not the steps it skipped', async () => {
   const issue = await theIssue({ published: [LIVE, NEW] }, { cancelled: 'prove' });
   assert.match(issue.body, /stopped at \*\*proving\*\*/);

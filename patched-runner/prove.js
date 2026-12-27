@@ -20,8 +20,9 @@
 // Environment: PROOF_APP_ID and PROOF_APP_PRIVATE_KEY, the GitHub App that may
 // start the job, and PROOF_CANARY_REPO, the canary repo's name without the org.
 // Of what GitHub gives every job, and a proof can do without: RUNNER_TEMP, where
-// it saves the started run's id for `cancel`, and GITHUB_RUN_ID and
-// GITHUB_RUN_ATTEMPT, which name that run in case the id never came.
+// it saves the started run's id for `cancel`, GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT,
+// which name that run in case the id never came, and GITHUB_OUTPUT, where a proof whose
+// job never got a runner puts `runner=none`.
 const fs = require('node:fs');
 const path = require('node:path');
 const { ORG, VERSION, Failure, reason, createGitHub, fetchInTime, fetchWithin } = require('./github.js');
@@ -59,6 +60,12 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
     return false;
   }
 
+  // Whether the job still waits for a runner. If GitHub doesn't say, nothing is claimed.
+  async function neverStarted(run, token) {
+    const { jobs = [] } = await gh('reading whether the proof job started', 'GET', `${run}/jobs`, token).catch(() => ({}));
+    return jobs.length > 0 && jobs.every((j) => j.status === 'queued');
+  }
+
   const needApp = () => need('PROOF_APP_ID', 'PROOF_APP_PRIVATE_KEY', 'PROOF_CANARY_REPO');
   const repo = `/repos/${ORG}/${env.PROOF_CANARY_REPO}`;
   const canaryToken = () => appToken(repo, { repositories: [env.PROOF_CANARY_REPO], permissions: { actions: 'write' } }); // it outlasts a proof
@@ -80,8 +87,11 @@ function createProof({ fetch, env, now, sleep, print, explain }) {
     const conclusion = await conclusionBy(end, run, token);
     if (conclusion === 'success') return;
     if (conclusion) throw new Failure(`the proof job ended as ${conclusion}`);
+    const waited = await neverStarted(run, token);
+    // For the update's issue, which must not blame a version that nothing tried.
+    if (waited && env.GITHUB_OUTPUT) try { fs.appendFileSync(env.GITHUB_OUTPUT, 'runner=none\n'); } catch { /* the log still says it */ }
     // Left alone, it could still take a runner.
-    throw new Failure(`the proof job had not finished after 20 minutes, and ${await cancelRun(run, token) ? 'was' : 'could not be'} cancelled`);
+    throw new Failure(`the proof job ${waited ? 'never got a runner in' : 'had not finished after'} 20 minutes, and ${await cancelRun(run, token) ? 'was' : 'could not be'} cancelled`);
   }
 
   function savedId() {

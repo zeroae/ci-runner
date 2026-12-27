@@ -35,6 +35,7 @@ Symptoms seen on the stack, and their causes. A quoted section name is in
 | `make build` fails at or over 1,048,576 bytes | the largest template CloudFormation accepts from S3. Trim the inlined code |
 | The setup URL answers 410 `the GitHub App is already set up` | that's by design once the secret holds a key; see "Re-register the App" |
 | The setup page fails on GitHub: the App's name is taken | App names are global on GitHub; deploy with another `AppName` |
+| The setup page says `invalid or expired state` after the button was pressed | more than 15 minutes had passed, or it was another browser. GitHub has the App, and nobody has its key: delete it on GitHub, and open the setup URL again |
 | The webhook answers 503 | the secret holds no App yet (or was emptied): run the wizard |
 | After re-registering, every delivery gets 401, or the launcher still can't get a token | a warm webhook or launcher still holds the old App's secret or key; restart both (step 5 of "Re-register the App") |
 | After an update, the App's key is gone from the secret | the template's `GenerateSecretString` changed, so CloudFormation generated a new value. Never edit it; re-register the App |

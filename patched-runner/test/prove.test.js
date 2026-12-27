@@ -34,9 +34,9 @@ function isApp(authorization) {
 // ms after its start as `conclusion`, or as its check of the version says; an
 // ordinary cancellation does nothing if `stuck`. `answer` may stand in for GitHub's,
 // and `lost` starts the run without an answer. GitHub takes `slow` ms per answer, and
-// lists a run `listed` ms after its start. The proof is killed `kill` ms after its
+// lists a run `listed` ms after its start. The job never gets a runner if `waits`. The proof is killed `kill` ms after its
 // start, as GitHub kills a step: `dead` then resolves.
-function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, lost, slow = 0, listed = 0, kill = Infinity, answer = () => undefined, env = ENV } = {}) {
+function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, waits, lost, slow = 0, listed = 0, kill = Infinity, answer = () => undefined, env = ENV } = {}) {
   let clock = T0;
   let run;
   let die;
@@ -65,6 +65,7 @@ function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, lost, slo
       return body.return_run_details ? res(200, { workflow_run_id: 9001, html_url: LINK }) : res(204);
     }
     if (call === `GET ${REPO}/actions/runs/9001`) return clock >= run.ends ? res(200, { status: 'completed', conclusion: run.conclusion, html_url: LINK }) : res(200, { status: 'queued', conclusion: null });
+    if (call === `GET ${REPO}/actions/runs/9001/jobs`) return res(200, { jobs: [{ status: waits ? 'queued' : 'in_progress', html_url: LINK }] });
     if (call.startsWith(`GET ${REPO}/actions/workflows/patched-runner-proof.yml/runs?`)) {
       const theirs = { id: 8999, display_title: runName({ started_by: '76-1' }), status: 'in_progress' };
       return res(200, { workflow_runs: [...(run && clock >= run.listed ? [{ id: 9001, display_title: run.name, html_url: LINK }] : []), theirs] });
@@ -84,7 +85,7 @@ function setup({ candidate = VERSION, takes = 90e3, conclusion, stuck, lost, slo
     fetch, env, now: () => clock, sleep,
     print: (l) => out.push(l), explain: (l) => err.push(l),
   });
-  return { prove, cancel, dead, spare: () => { die = undefined; }, run: () => run, out, err, calls, of: (re) => calls.filter(([c]) => re.test(c)), minutes: () => (clock - T0) / 60e3 };
+  return { env, prove, cancel, dead, spare: () => { die = undefined; }, run: () => run, out, err, calls, of: (re) => calls.filter(([c]) => re.test(c)), minutes: () => (clock - T0) / 60e3 };
 }
 
 test('a version whose proof job succeeds has passed', async () => {
@@ -127,6 +128,21 @@ test('a job that hasn\'t finished after 20 minutes is cancelled, and fails the p
   assert.deepEqual([t.out, t.err], [['proof failed'], ['the proof job had not finished after 20 minutes, and was cancelled']]);
   assert.deepEqual(t.of(/cancel/).map(([c]) => c), [`POST ${REPO}/actions/runs/9001/cancel`]);
   assert.ok(t.minutes() >= 20 && t.minutes() < 21, `${t.minutes()} minutes`);
+});
+
+test('a job that never got a runner is said to have had none, in the log and to the update', async () => {
+  const output = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'output-')), 'out');
+  const t = setup({ takes: Infinity, waits: true, env: { ...ENV, GITHUB_OUTPUT: output() } });
+  assert.equal(await t.prove(VERSION), 1);
+  assert.deepEqual([t.out, t.err], [['proof failed'], ['the proof job never got a runner in 20 minutes, and was cancelled']]);
+  assert.equal(fs.readFileSync(t.env.GITHUB_OUTPUT, 'utf8'), 'runner=none\n');
+  // One that started, or that GitHub says nothing of, is not said to have waited.
+  for (const answer of [() => undefined, (call) => (/\/jobs$/.test(call) ? [502, {}] : undefined), (call) => (/\/jobs$/.test(call) ? [200, { jobs: [] }] : undefined)]) {
+    const s = setup({ takes: Infinity, answer, env: { ...ENV, GITHUB_OUTPUT: output() } });
+    assert.equal(await s.prove(VERSION), 1);
+    assert.match(s.err[0], /^the proof job had not finished after 20 minutes/);
+    assert.ok(!fs.existsSync(s.env.GITHUB_OUTPUT));
+  }
 });
 
 test('a job that ignores its cancellation is cancelled by force; one that can\'t be is said to be left', async () => {
