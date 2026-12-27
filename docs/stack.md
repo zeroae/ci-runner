@@ -557,8 +557,8 @@ Docker daemon** (ADR-0002-001). The template's Fargate resources:
   output (`Listening for Jobs`, `Running job`), one stream per task
   (`runner/runner/<task id>`). GitHub's image also sets
   `ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1`, so the output holds the runner's
-  diagnostic log with the whole job message: a service's plain `env:` values, its
-  matrix values, and the repo variables and earlier jobs' outputs that the job uses
+  diagnostic log with the whole job message: a service's plain `env:` values, the
+  job's matrix values, and the repo variables and earlier jobs' outputs that it uses
   can be read there. In this stream each secret is `***`. This is accepted (#94):
   only secrets must stay out of it. A service's own stream isn't masked (see "A
   service job").
