@@ -878,9 +878,11 @@ then off the services' time, and at worst off the wait for capacity.
 
 The other 85 s are for reading which version the job gets, and fetching it if this copy
 of the launcher doesn't have it, 30 s at most for each read; for GitHub to hand the job
-over, which takes seconds; and for an uncertain answer to the last attempt, 60 s at most. A hand-over at its worst takes 210 s (180 s until the launcher
-stops waiting, and 30 s more if GitHub then shows the job as given). After that and the longest wait for capacity, the
-services have about 4 minutes. Each wait ends in time to leave the last 65 s, in
+over, which takes seconds; and for an uncertain answer to the last attempt, 60 s at most.
+A hand-over at its worst takes 210 s (180 s until the launcher stops waiting, and 30 s
+more if GitHub then shows the job as given). After that and the longest wait for capacity,
+the services have about 4 minutes, or about 2½ if each of those reads is as slow as it may
+be. Each wait ends in time to leave the last 65 s, in
 which every call is cut off after 5 s, and those for the waiting line, the launcher's last,
 after 3 s. The tests hang each part in turn, and at least 5 s are left.
 
@@ -925,11 +927,11 @@ log stream, made of the region, the log group and the stream only.
 - Fargate gives the reason of a failed pull for the task alone (seen live on 2026-12-27).
   `withPullReason()` finds the service by the image that the reason names, in full or by its
   repository, among those without an `imageDigest`, which ECS shows of an image that was
-  pulled. If that leaves several, or the reason names none, so that it may be
-  about the runner's own, the message says "maybe" and lists the services. An image with no
-  `arm64` version is never the runner's, which is published for both architectures, so
-  there the message has no "maybe" ("The job's architecture", above). ECS tries the
-  pull again for over a minute before it stops the task for a wrong tag.
+  pulled. If only the repository is named and several have it, or the reason names none, so
+  that it may be about the runner's own, the message says "maybe" and lists the services.
+  An image with no `arm64` version is never the runner's, which is published for both
+  architectures, so there the message has no "maybe" ("The job's architecture", above).
+  ECS tries the pull again for over a minute before it stops the task for a wrong tag.
 - One without a health check that exits is left out, since it may be a one-off that
   prepares files. If ECS gives a reason, such as `OutOfMemoryError`, it is told of, with
   a word that this by itself doesn't fail the job.
