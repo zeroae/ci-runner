@@ -255,7 +255,9 @@ jobs:
   queued to the first step.
 - **It waits up to 5 minutes for capacity** if AWS has none, then fails with a message
   that says so. It isn't moved to another capacity by itself: re-run it later, or on the
-  other Fargate capacity if the message names that.
+  other Fargate capacity if the message names that. While it waits, its vCPUs count
+  towards the limit of its capacity, so on `ci-fargate`, which has 8, a waiting 8-vCPU job
+  holds up every other job there.
 
 A Postgres with its password in a secret, ready before the first step:
 

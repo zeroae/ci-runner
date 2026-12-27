@@ -77,7 +77,8 @@ const MSG = {
 // started by the job stack, if not that, and `late` the list from which on it shows it.
 // GitHub also answers 502 to every read of the job while `outage`, given the seconds that
 // went by since the first request for its task, says so; with 'missing', it answers 404.
-function setup({ outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0 } = {}) {
+// `line` is the waiting line's table, which two setups can share.
+function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN_PROGRESS', 'CREATE_COMPLETE'], stackError = 'too many containers', tasks = [], task = running, jobNow, jobLater, run, stopFails, jitFails, timed, arrives, unreadable = [], remaining, hangs = { from: 0 }, spent = 0, lost, listed, late = 0 } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'));
   const seen = path.join(tmp, 'seen');
   if (arrives) plan = { ...plan, unassigned: path.join(tmp, 'arrived') };
@@ -100,7 +101,7 @@ function setup({ outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN
   };
   const call = (op, input) => { calls.push([op, input]); };
   // The launcher gives each call for the waiting line 3 s.
-  const table = Object.fromEntries(Object.entries(fakeTable()).map(([op, f]) => [op, typeof f === 'function' ? async (i) => { hang(3e3, hangs.aws); return f(i); } : f]));
+  const table = Object.fromEntries(Object.entries(line).map(([op, f]) => [op, typeof f === 'function' ? async (i) => { hang(3e3, hangs.aws); return f(i); } : f]));
   const of = (op) => calls.filter(([o]) => o === op).map(([, i]) => i);
   const fetch = async (url, init = {}) => {
     const key = `${init.method || 'GET'} ${new URL(url).pathname}`;
@@ -136,6 +137,8 @@ function setup({ outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN
       }
       return res(200, { id: 555, ...job });
     }
+    // Other jobs, which only wait for a runner.
+    if (/^GET \/repos\/zeroae\/app\/actions\/jobs\/55[678]$/.test(key)) return res(200, { status: 'queued' });
     if (key === 'DELETE /orgs/zeroae/actions/runners/77') return res(204, null);
     throw new Error('unexpected ' + key);
   };
@@ -154,7 +157,7 @@ function setup({ outage = () => false, plan = {}, watch = 0, stack = ['CREATE_IN
         assert.deepEqual(i, known.request, 'ECS refuses a token with another request: ConflictException');
         return known.answer;
       }
-      const said = typeof run === 'function' ? run(of('runTask').length) : run;
+      const said = await (typeof run === 'function' ? run(of('runTask').length) : run);
       if (said instanceof Error) throw said;
       const answer = said && said.lost ? said.made : said;
       const made = answer === MADE || !said ? make() : answer;
@@ -1191,6 +1194,35 @@ test('a job that GitHub shows as ended before an attempt gets no task, though it
   assert.equal(t.of('runTask').length, 1);
   assert.equal(t.logs.at(-1).handoff, 'cancelled');
   assert.deepEqual(wait(t.logs), [], 'no attempt, no line');
+});
+
+test('other jobs launch beside a service job that waits for capacity, within the budget it leaves, all of which is free once its wait ends', async () => {
+  for (const [end, given] of [
+    ['failed', {}],
+    ['cancelled', { plan: { ...withCache, cancelled: 'cancel' }, watch: Infinity }],
+  ]) {
+    const line = fakeTable();
+    // Ordinary jobs, each with its own copy of the launcher, at the same moment as the
+    // service job: a place that only lapsed would still count.
+    const other = async (job_id, vcpus, label = MSG.label) => {
+      const o = setup({ line });
+      await o.deliver({ job_id, vcpus, label, services: undefined });
+      return o.logs[0].launched ? 'launched' : [o.logs[0].deferred, o.logs[0].kept_vcpus];
+    };
+    let beside;
+    const t = setup({ plan: withCache, ...given, line, timed: true, run: async (n) => {
+      if (n === 2) {
+        beside = [await other(556, 8), await other(557, 2), await other(558, 8, 'ci-fargate')];
+        if (end === 'cancelled') fs.writeFileSync(t.file('cancel'), '');
+      }
+      return refused();
+    } });
+    await t.deliver({ vcpus: 16 });
+    // 16 for the service job and 8 for the first of the others are the whole 24.
+    assert.deepEqual(beside, ['launched', ['0+2 of 24 fargate-spot vCPUs', 24], 'launched'], end);
+    assert.equal(t.logs.at(-1).handoff, end);
+    assert.equal(await other(557, 2), 'launched', end);
+  }
 });
 
 test('the patched runner keeps its session until ECS has a machine for the task', async () => {
