@@ -39,6 +39,13 @@ test('an inlined file\'s local require() is bundled in, so the result runs on it
   assert.equal(load(code).value, '42x');
 });
 
+test('a file is inlined under any key, such as the value of a container\'s environment variable', () => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'tpl-'));
+  fs.writeFileSync(path.join(dir, 'h.js'), "// a comment\nconsole.log(\"a\\n\");\n");
+  fs.writeFileSync(path.join(dir, 't.yaml'), 'A:\n  - Name: HOOK\n    Value: |\n      //@inline h.js\nB: 2\n');
+  assert.equal(build(path.join(dir, 't.yaml')), 'A:\n  - Name: HOOK\n    Value: "console.log(\\"a\\\\n\\");"\nB: 2\n');
+});
+
 test('whole-line // comments are dropped, but not inside a template literal', () => {
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'tpl-'));
   const src = "'use strict';\n// a comment, with a ` in it\n  // indented\nconst t = `a\n// kept: part of the string\nb`;\nexports.t = t; // trailing stays\n";
@@ -61,7 +68,7 @@ test('the real template embeds every function, each runnable alone, under the S3
   const out = build(path.join(root, 'template.yaml'));
   assert.doesNotMatch(out, /^ *\/\/@inline /m);
   const zips = zipFiles(out);
-  assert.equal(zips.length, (fs.readFileSync(path.join(root, 'template.yaml'), 'utf8').match(/^ *\/\/@inline /gm) || []).length);
+  assert.equal(zips.length, (fs.readFileSync(path.join(root, 'template.yaml'), 'utf8').match(/^ *\/\/@inline functions\//gm) || []).length);
   for (const fn of ['setup', 'webhook', 'launcher', 'sweeper']) {
     // The function's own resource: from its FunctionName to the next resource.
     const own = out.split(`FunctionName: !Sub "\${AWS::StackName}-${fn}"`)[1].split(/\n  \w+:\n    Type: /)[0];

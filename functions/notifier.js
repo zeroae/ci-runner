@@ -22,6 +22,10 @@ function appJwt(appId, pem, nowMs) {
 // keyed without the ci-runner: prefix.
 const tagsOf = (tags) => Object.fromEntries((tags || []).map((x) => [(x.Key ?? x.key).replace(/^ci-runner:/, ''), x.Value ?? x.value]));
 
+// Whether the task ever had a machine to lose: a copy of the one in ./services.js.
+const hadMachine = (task) => Boolean(task.pullStartedAt) || ['ACTIVATING', 'RUNNING'].includes(task.lastStatus)
+  || (task.containers || []).some((c) => c.lastStatus === 'RUNNING' || Number.isInteger(c.exitCode) || /^Cannot(?:Pull|Create|Start)ContainerError/.test(c.reason));
+
 const RECLAIMED_TITLE = 'Spot capacity reclaimed: re-run this job';
 const SURVIVED_TITLE = 'The job finished despite the Spot reclaim warning';
 
@@ -83,12 +87,12 @@ function createHandler({ secret, fetch, ec2, ecs, now, env, log = console.log })
   return async (event) => {
     if (event.jobSucceeded) return jobSucceeded(event.jobSucceeded);
     const d = event.detail || {};
-    let id, machine, t;
+    let id, machine, t, task;
     if (d.taskArn) {
       // The event carries no tags; a stopped task is still described for an hour.
       id = d.taskArn.split('/').pop();
       machine = `task (${id})`;
-      const task = (await ecs.describeTasks({ cluster: d.clusterArn, tasks: [d.taskArn], include: ['TAGS'] })).tasks?.[0];
+      task = (await ecs.describeTasks({ cluster: d.clusterArn, tasks: [d.taskArn], include: ['TAGS'] })).tasks?.[0];
       t = tagsOf(task?.tags);
     } else {
       id = d['instance-id'];
@@ -101,6 +105,10 @@ function createHandler({ secret, fetch, ec2, ecs, now, env, log = console.log })
     if (t.stack !== env.STACK_NAME || !t['head-sha'] || !jobId || repo.split('/')[0] !== env.GITHUB_ORG) {
       return log(`ignored: ${id} is no job ${d.taskArn ? 'task' : 'instance'} of this stack`);
     }
+
+    // ECS stops a task with the same code when it has no Spot capacity for it. For a
+    // service job the launcher then tries again, and says so if none comes.
+    if (task && !hadMachine(task)) return log(`ignored ${id}: AWS had no Spot capacity for it, so its runner never started`);
 
     const token = await tokenFor(repo);
     const jobPath = `/repos/${repo}/actions/jobs/${jobId}`;

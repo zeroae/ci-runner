@@ -79,7 +79,7 @@ async function launchJob(jobId, steps, running = async () => {}) {
     now: Date.now, sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, Math.min(ms, 100)); }), tmp,
   });
   const r = await launch({
-    name: `ci-runner-20261224120000-${jobId}`, runnerId: 77, arch: 'x64', remaining: () => 450e3,
+    name: `ci-runner-20261224120000-${jobId}`, runnerId: 77, arch: 'x64', remaining: () => 900e3,
     jitConfig: jitConfig({ report: { services }, seen }),
     readJob: async () => job,
     request: {

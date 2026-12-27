@@ -94,3 +94,9 @@ test('the launcher and the notifier read tags the same way', () => {
   assert.ok(launcher.code, 'the launcher has no tagsOf');
   for (const o of rest) assert.equal(o.code, launcher.code, `${o.f}'s tagsOf differs from the launcher's`);
 });
+
+test('the launcher and the notifier tell in the same way whether a task ever had a machine', () => {
+  const [launcher, notifier] = ['services', 'notifier'].map((f) => (read(`functions/${f}.js`).match(/^const hadMachine = [^]*?;$/m) || [])[0]);
+  assert.ok(launcher, 'the service module has no hadMachine');
+  assert.equal(notifier, launcher);
+});
