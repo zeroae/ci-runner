@@ -650,7 +650,7 @@ takes over the candidate, and its proof would run through that branch's launcher
 ```bash
 gh run list --workflow patched-runner.yml --branch main --limit 3     # none in progress or queued
 gh workflow disable patched-runner.yml
-# ... the proof ...
+# ... the proof, and the merge if you copied a new proof workflow (below) ...
 gh workflow enable patched-runner.yml
 make runner-update                     # what was missed meanwhile
 ```
@@ -669,7 +669,7 @@ workflow:
 If you didn't, the proof most likely fails and the live version stays. Do them then, and
 start an update: `make runner-update`.
 
-If the updates are held (above), keep them held from the copy until the merge. Until then
+If you copy the workflow, hold the updates (above) from the copy until the merge. Until then
 an update builds `main`'s files, which may not pass the new proof, and an issue opens for
 nothing. Turn the workflow on just before you merge, so that the merge starts the update.
 
