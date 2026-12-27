@@ -371,8 +371,11 @@ never started` means the task never had a machine, so nothing was reclaimed: the
 tries a service job again ("Read the logs", below). A task's stop code is in
 `describe-tasks` (below): `SpotInterruption` is a reclaim if the task ever had a machine
 (it has a `pullStartedAt`, or a container with an exit code or a
-`Cannot...ContainerError`), and otherwise means that
-there was no Spot capacity for it. A job that sits
+`Cannot...ContainerError`), and otherwise most likely means that there was no Spot
+capacity for it. The launcher and the notifier also count a network interface that is
+`ATTACHED`, which can be the only sign while images are pulled. You can't see that one
+afterwards: a stopped task shows its interface as `DELETED`. So trust their log lines
+over `describe-tasks`. A job that sits
 *Waiting for a runner* is not lost: see [traps.md](traps.md), then the launcher's
 log.
 
