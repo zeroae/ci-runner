@@ -555,7 +555,11 @@ Docker daemon** (ADR-0002-001). The template's Fargate resources:
   reading the service jobs' secrets (`${stack}-job-*`).
 - **`RunnerTaskLogGroup`**, `/ecs/${stack}-runner`, kept 7 days: the runner's
   output (`Listening for Jobs`, `Running job`), one stream per task
-  (`runner/runner/<task id>`).
+  (`runner/runner/<task id>`). GitHub's image also sets
+  `ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1`, so the output holds the runner's
+  diagnostic log with the whole job message: a service's plain `env:` values, the
+  repo's variables, the matrix and earlier jobs' outputs can be read there. Each
+  secret is `***`. This is accepted (#94): only secrets must stay out.
 
 The outputs `ClusterName`, `TaskDefinitionArn` and `Arm64TaskDefinitionArn`
 are what a hand-run task needs.
