@@ -148,7 +148,7 @@ async function report({ fetch, env, now, explain }) {
     body: [
       MARK,
       `${what} [This run](${runUrl}) has the log.`,
-      ...(end === 'failed' && output('prove', 'runner') === 'none' ? ['**The proof job never got a runner**, so none of its steps ran, and this alone says nothing against the version. The job may have waited behind larger ones, or its runner may not have started: "A failed proof" in the runbook says how to tell.'] : []),
+      ...(end === 'failed' && output('prove', 'runner') === 'none' ? ['**The proof job never got a runner**, so none of its steps ran. The version need not be at fault: the job may have waited behind larger ones. Or the runner of this version could not take it. "A failed proof" in the runbook says how to tell.'] : []),
       ...(end !== 'live' && (tidied === 'failure' || tidied === 'cancelled') ? ['The candidate was not cleared either, so the canary repo\'s service jobs may still use it: `make runner-candidate-clear`.'] : []),
       deadline(live, like(/^\d{4}-\d{2}-\d{2}$/, output('deadline', 'stops')), releases, now()),
       `**What to do:** "When the update opens an issue" in [the runbook](${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/blob/main/docs/runbook.md#when-the-update-opens-an-issue) has the steps.`,

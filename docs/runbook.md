@@ -705,13 +705,16 @@ again. Find out which of these it is:
   is an old one). Check what the proof needs, at the end of "Publish by hand".
   Meanwhile, prove the version by hand as described there, and
   make it live.
-- **The job never got a runner**: the log and the issue both say so. Nothing tried the
-  version, so first look at why. Search the launcher's log (see "Read the logs") for the
-  time of the proof:
+- **The job never got a runner**: the log and the issue both say so. That can be the
+  version's fault or not. The launcher's log says which (see "Read the logs"), in the
+  lines of the canary repo's job at the time of the proof:
   - `deferred`: the job waited for `ci-fargate`'s vCPU budget, for example behind a larger
     job. That is no fault of the version. Once the capacity is free: `make runner-update`.
-  - a launch, but no runner that took the job: the task didn't start, or its runner
-    didn't come up. That can be the version. Read the task's log, and the next entry.
+  - `error`: with `the patched runner stopped before it held the job`, the version's
+    runner crashed, which is most likely the patch: mend it. Any other message names what
+    the launcher could not do.
+  - `unassigned`: the runner came up, and GitHub gave it no job, or another one. Try once
+    more: `make runner-update`. If it happens again, suspect the version.
 - **The job ran, and failed.** Read its log in the canary repo, and the launcher's
   (see "Read the logs"). If it says that the repo has no secret `POSTGRES_PASSWORD`,
   set it, as at the end of "Publish by hand". If the fault is in the patch, mend it.
@@ -880,21 +883,26 @@ canary repo's name in `.env`. It never prints the App's key or that name.
    rights alone. It makes the environment, which admits only `main`, puts the App's id and
    key and the canary repo's name there, and deletes the stack with its secret.
 
-The link works until the App is stored, however long that takes, and then refuses every
-request. Until then the stack costs its secret, $0.40 a month. To give up, delete it:
+The link works until the App is stored, however long that takes, and then answers every
+request with `already set up`. Until then the stack costs its secret, $0.40 a month. To
+give up, delete the stack and its secret, and the App on GitHub if it was created:
 
 ```bash
-$AWS cloudformation delete-stack --stack-name ci-runner-proof-app
+make runner-proof-app-clear
 ```
 
-- **The page after the button doesn't say `Stored`**, for example because more than 15
-  minutes had passed: GitHub has the App, and nobody has its key. The owner deletes it,
-  under *Developer settings*, *GitHub Apps*, the App, *Advanced*, and opens the link again.
-- **The key is lost or leaked**: the owner deletes the App in the same place. Then delete
-  the environment, and create both again:
+- **The page says `already set up`**: the App is stored, for example when the page was
+  loaded again. Go on with step 2, or with step 3 if the App is installed.
+- **The page after the button says anything else than `Stored` or `already set up`**, for
+  example because more than 15 minutes had passed: GitHub has the App, and nobody has its
+  key. The owner deletes it, under *Developer settings*, *GitHub Apps*, the App,
+  *Advanced*, and opens the link again.
+- **The key is lost or leaked, or the App was deleted**: the owner deletes the App in the
+  same place, if it is still there. Then remove what is left, and create both again:
 
   ```bash
-  gh api -X DELETE repos/zeroae/ci-runner/environments/runner-proof
+  make runner-proof-app-clear
+  gh api -X DELETE repos/zeroae/ci-runner/environments/runner-proof    # 404: there is none
   make runner-proof-app
   ```
 

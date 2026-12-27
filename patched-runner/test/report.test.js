@@ -45,17 +45,10 @@ for (const [step, broken, words] of [
   });
 }
 
-test('a suite that fails on one architecture alone is named as the step "testing"', async () => {
-  for (const arch of ['x64', 'arm64']) {
-    const { body } = await theIssue({ broken: `test on ${arch}` });
-    assert.ok(body.includes('2.340.0 failed at **testing**.'), body);
-  }
-});
-
-test('a proof whose job never got a runner: the issue says so, and blames no version', async () => {
+test('a proof whose job never got a runner: the issue says so, and that the version need not be at fault', async () => {
   const issue = await theIssue({ proof: () => ({ ...failed('no'), runner: 'none' }) });
   assert.match(issue.body, /failed at \*\*proving\*\*/);
-  assert.match(issue.body, /never got a runner.*says nothing against the version/);
+  assert.match(issue.body, /never got a runner.*version need not be at fault/);
   for (const proof of [() => failed('no'), () => ({ ...failed('no'), runner: 'canary](https://x)' })]) {
     assert.doesNotMatch((await theIssue({ proof })).body, /never got a runner|canary\]/);
   }
@@ -452,4 +445,11 @@ test('an issue that can\'t be written fails the report, with GitHub\'s status al
   assert.equal(r.results.report, 'failure');
   assert.match(r.say, /opening the issue: GitHub answered 403/);
   assert.doesNotMatch(r.say, /secret words/);
+});
+
+test('a suite that fails on one architecture alone is named as the step "testing"', async () => {
+  for (const arch of ['x64', 'arm64']) {
+    const { body } = await theIssue({ broken: `test on ${arch}` });
+    assert.ok(body.includes('2.340.0 failed at **testing**.'), body);
+  }
 });

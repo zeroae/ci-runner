@@ -28,12 +28,17 @@ function world() {
       return '';
     },
     'cloudformation delete-stack': () => { w.stack = undefined; return ''; },
-    'cloudformation wait': () => '',
+    'cloudformation wait': (args) => { if (args[2] === 'stack-create-complete') w.stack.StackStatus = 'CREATE_COMPLETE'; return ''; },
     'secretsmanager get-secret-value': () => JSON.stringify({ SecretString: JSON.stringify(w.secret) }),
     'secretsmanager delete-secret': (args) => { assert.ok(args.includes('--force-delete-without-recovery')); w.secret = undefined; return ''; },
   };
   const gh = (args, input) => {
     const e = w.environment;
+    if (args[1] === 'delete') {
+      assert.deepEqual(args, ['variable', 'delete', 'PROOF_APP_ID', '--repo', 'zeroae/ci-runner', '--env', 'runner-proof']);
+      delete e.variables.PROOF_APP_ID;
+      return '';
+    }
     if (args[0] !== 'api') {
       const [kind, verb, name, ...rest] = args;
       assert.deepEqual([verb, ...rest], ['set', '--repo', 'zeroae/ci-runner', '--env', 'runner-proof']);
@@ -76,12 +81,12 @@ function world() {
   };
   w.install = (more) => { w.installations = [{ id: 7, account: { login: 'zeroae' }, repository_selection: 'selected', permissions: RIGHTS, events: [], suspended_at: null, ...more }]; };
   // One run: its status and what it said. Nothing it says or passes on a command line is secret.
-  w.go = async () => {
+  w.go = async (command = 'advance') => {
     for (const list of [w.calls, w.out, w.err]) list.length = 0;
     const status = await createProofApp({
       run, fetch, env: { CI_RUNNER_CANARY_REPO: w.canary }, now: Date.now, template: () => 'built.yaml',
       print: (l) => w.out.push(l), explain: (l) => w.err.push(l),
-    })();
+    })[command]();
     const said = [...w.out, ...w.err].join('\n');
     for (const text of [said, ...w.calls]) assert.doesNotMatch(text, /PRIVATE KEY|the-canary/);
     return { status, said };
@@ -176,6 +181,55 @@ test('a run that stops halfway keeps the key until it is moved, and the next one
   }
 });
 
+test('the id goes in last, so that a stopped run never leaves an old one beside the new key', async () => {
+  for (const [variables, secrets] of [[{ PROOF_APP_ID: '9' }, {}], [{}, { PROOF_APP_PRIVATE_KEY: 'old', PROOF_CANARY_REPO: CANARY }]]) {
+    for (const fails of [undefined, /secret set PROOF_CANARY_REPO/, /variable set/]) {
+      const w = world();
+      w.environment = { admits: [{ type: 'branch', name: 'main' }], variables: { ...variables }, secrets: { ...secrets } };
+      await w.go();
+      w.secret = APP;
+      w.install();
+      w.fails = fails;
+      assert.equal((await w.go()).status, fails ? 1 : 0);
+      if (fails) assert.deepEqual([w.secret, w.environment.variables], [APP, {}]);
+      w.fails = undefined;
+      assert.match((await w.go()).said, /^done/);
+      assert.deepEqual([w.environment.variables, w.environment.secrets], [{ PROOF_APP_ID: '42' }, { PROOF_APP_PRIVATE_KEY: PEM, PROOF_CANARY_REPO: CANARY }]);
+    }
+  }
+});
+
+test('the canary repo\'s name may be spelled in another case, and goes in as GitHub writes it', async () => {
+  const w = world();
+  w.canary = 'The-Canary';
+  await w.go();
+  w.secret = APP;
+  w.install();
+  assert.match((await w.go()).said, /^done/);
+  assert.equal(w.environment.secrets.PROOF_CANARY_REPO, CANARY);
+});
+
+test('an App that was deleted on GitHub is said to be gone, and clear removes the stack and its secret', async () => {
+  const w = world();
+  await w.go();
+  w.secret = { ...APP, private_key: crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' }) };
+  const r = await w.go();
+  assert.equal(r.status, 1);
+  assert.match(r.said, /answered 401.*make runner-proof-app-clear/);
+  for (let i = 0; i < 2; i += 1) {
+    assert.equal((await w.go('clear')).status, 0);
+    assert.deepEqual([w.stack, w.secret], [undefined, undefined]);
+  }
+  assert.ok((await w.go()).said.includes(URL_), 'and it starts again');
+});
+
+test('a run after one that was stopped while the stack was made waits for it', async () => {
+  const w = world();
+  await w.go();
+  w.stack.StackStatus = 'CREATE_IN_PROGRESS';
+  assert.ok((await w.go()).said.includes(URL_));
+});
+
 test('without the canary repo\'s name, or with a stack that is not whole, nothing is made', async () => {
   const none = world();
   none.canary = '';
@@ -184,5 +238,5 @@ test('without the canary repo\'s name, or with a stack that is not whole, nothin
   w.stack = { StackStatus: 'ROLLBACK_COMPLETE' };
   const r = await w.go();
   assert.equal(r.status, 1);
-  assert.match(r.said, /ROLLBACK_COMPLETE/);
+  assert.match(r.said, /ROLLBACK_COMPLETE.*make runner-proof-app-clear/);
 });

@@ -1084,7 +1084,8 @@ to the error output. It moves no pointer: make the version the candidate first. 
 hasn't finished 20 minutes after its start, its wait for a runner included, is
 cancelled and has failed. If GitHub still has it `queued` by then, the reason is that it
 never got a runner, and the workflow hands that on (`runner=none`), so that the update's
-issue doesn't blame the version.
+issue says that the version need not be at fault: the job may have waited for the
+capacity. A version whose runner can't take a job leaves it `queued` too.
 
 `prove.js cancel` is the second step of the workflow's `prove` job, and runs unless the
 proof passed. It cancels a job that the proof left: this run was cancelled, or GitHub's
