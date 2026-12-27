@@ -1,36 +1,38 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
+const { setTimeout: sleep } = require('node:timers/promises');
 const { temp } = require('./temp.js');
 
-// A process that makes a folder with a file in it in `dir`, and then does `then`.
-const script = (then) => `
-  const dir = require(${JSON.stringify(path.join(__dirname, 'temp.js'))}).temp('left-');
-  require('node:fs').writeFileSync(dir + '/file', '');
-  console.log(dir);
-  ${then}`;
+// Runs a process that makes two folders, with a file in one, and then does `then`;
+// stops it with `signal`, if given. Answers how it ended, once `dir`, its place for
+// temporary folders, is empty again, or after 20 s.
+async function run(then, signal) {
+  const dir = temp('temp-');
+  const child = spawn(process.execPath, ['-e', `
+    const { temp } = require(${JSON.stringify(path.join(__dirname, 'temp.js'))});
+    require('node:fs').writeFileSync(temp('a-') + '/file', '');
+    require('node:fs').writeSync(1, temp('b-'));
+    ${then}`], { env: { ...process.env, TMPDIR: dir }, stdio: ['ignore', 'pipe', 'ignore'] });
+  const closed = once(child, 'close');
+  const [made] = await once(child.stdout, 'data');
+  assert.ok(String(made).startsWith(path.join(dir, 'ci-runner-test-')), 'it was there');
+  if (signal) child.kill(signal);
+  const ended = await closed;
+  for (let i = 0; i < 200 && fs.readdirSync(dir).length; i++) await sleep(100);
+  return { ended, left: fs.readdirSync(dir) };
+}
 
-test('a temporary folder is gone after its process, also after one that failed', () => {
-  for (const [then, status] of [['', 0], ['throw new Error("failed")', 1]]) {
-    const dir = temp('temp-');
-    const r = spawnSync(process.execPath, ['-e', script(then)], { env: { ...process.env, TMPDIR: dir }, encoding: 'utf8' });
-    assert.equal(r.status, status, r.stderr);
-    assert.ok(r.stdout.startsWith(path.join(dir, 'left-')), 'it was there');
-    assert.deepEqual(fs.readdirSync(dir), []);
-  }
+test('temporary folders go with their process, also with one that failed', async () => {
+  assert.deepEqual(await run(''), { ended: [0, null], left: [] });
+  assert.deepEqual(await run('throw new Error("failed")'), { ended: [1, null], left: [] });
 });
 
-test('and after one that was stopped', async () => {
-  const dir = temp('temp-');
-  const child = spawn(process.execPath, ['-e', script('setInterval(() => {}, 1000)')], { env: { ...process.env, TMPDIR: dir }, stdio: ['ignore', 'pipe', 'inherit'] });
-  const closed = once(child, 'close');
-  await once(child.stdout, 'data');
-  assert.equal(fs.readdirSync(dir).length, 1);
-  child.kill('SIGTERM');
-  assert.deepEqual(await closed, [143, null]);
-  assert.deepEqual(fs.readdirSync(dir), []);
+test('and with one that is stopped, at once, in the middle of its work', async () => {
+  const busy = 'require("node:child_process").spawnSync("sleep", ["5"])';
+  for (const signal of ['SIGTERM', 'SIGKILL']) assert.deepEqual(await run(busy, signal), { ended: [null, signal], left: [] });
 });
