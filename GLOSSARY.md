@@ -44,11 +44,11 @@ A container a job declares under `services:`, such as a database. It runs beside
 _Avoid_: container job (that is `container:`, where the steps themselves run inside an image), companion task
 
 **Persistent volume**:
-A named set of directories that a job can leave for later jobs. Each job gets its own copy of the directories together.
+A named cache of directories that a job can leave for later jobs. Each job gets a private copy and must be able to build from empty directories.
 _Avoid_: workspace (the checkout can be one of the directories), artifact (belongs to one run)
 
 **Volume marker**:
-An entry under `services:` that requests a **persistent volume** for the job. A marker starts no **service container**.
+An entry under `services:` that requests a **persistent volume** on a **Fargate capacity**. A marker starts no **service container**.
 
 **Service job**:
 A job on a **Fargate capacity** that declares **service containers**, a **volume marker** or both. On an EC2 capacity, a job with services is an ordinary job.
