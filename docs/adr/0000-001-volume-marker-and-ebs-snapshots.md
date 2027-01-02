@@ -15,8 +15,10 @@ A persistent volume is a cache. A job must work from empty directories on its fi
 
 ## Consequences
 
-The marker applies to `ci-fargate` and `ci-fargate-spot` on both `x64` and `arm64`. EC2 jobs pass service images to Docker, so workflows must omit the marker on EC2. A job that needs the newest snapshot must wait if it is still being created.
+The marker applies to `ci-fargate` and `ci-fargate-spot` on both `x64` and `arm64`. EC2 jobs pass service images to Docker, so workflows must omit the marker on EC2. The marker's `env.SIZE` defaults to 50 GiB for all its directories together.
 
-Only the exact image name `zeroae/volume:v1` is reserved on Fargate. Other services still [run as sidecars](0002-001-services-run-as-sidecars-on-fargate.md) and their ordinary named volumes still last one job.
+Only the exact image name `zeroae/volume:v1` is reserved on Fargate. The runner alone gets the persistent volume. [ECS mount points](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_MountPoint.html) select a whole volume, so giving a service access to one directory this way would expose the others too. There is no service sharing option in v1.
 
-See also [which jobs can inherit a volume](0000-002-persistent-volume-inheritance.md).
+Other services still [run as sidecars](0002-001-services-run-as-sidecars-on-fargate.md). If the marker maps a directory named `data` and two services name a volume `data`, the services share an ordinary volume that lasts one job. The steps see that ordinary volume at `/mnt/services/data` and the persistent directory at the path given on the marker.
+
+See [which jobs can inherit a volume](0000-002-persistent-volume-inheritance.md) and [how jobs publish a generation](0000-003-publishing-volume-generations.md).

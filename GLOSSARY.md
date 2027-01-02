@@ -50,6 +50,12 @@ _Avoid_: workspace (the checkout can be one of the directories), artifact (belon
 **Volume marker**:
 An entry under `services:` that requests a **persistent volume** on a **Fargate capacity**. A marker starts no **service container**.
 
+**Volume key**:
+The name by which jobs in a repository ask for the same **persistent volume**. Jobs can choose a common key across workflows, but each key still follows the repository's branch, pull request and architecture rules.
+
+**Volume generation**:
+One saved version of all the directories in a **persistent volume**. A job publishes a generation when it makes that version available to later jobs.
+
 **Service job**:
 A job on a **Fargate capacity** that declares **service containers**, a **volume marker** or both. On an EC2 capacity, a job with services is an ordinary job.
 
