@@ -1154,7 +1154,8 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       const report = held.services();
       const refused = refusal(report, held.token());
       if (refused) throw new Error(refused);
-      const { services } = report;
+      // PROTOTYPE ONLY. Resolve the evaluated marker while the listener holds the job.
+      const services = launch.volumeProbe ? await launch.volumeProbe(report.services) : report.services;
       if (!runner.archive) throw new Error(noArchive(arch, version));
       // Before the stack is made: it may be too large.
       const secret = secretOf(held.bootstrap(await s3.link(runner.archive, LINK_SECONDS)), services);

@@ -13,8 +13,8 @@ const SKEW_SECONDS = 60;
 const MAX_SIZE = 5 * 1024 ** 3;
 const NAME = /^(?!\.)[A-Za-z0-9._-]{1,128}$/;
 
-function createHandler({ fetch, s3, now, env, log }) {
-  const audience = `${env.STACK_NAME}-artifacts`;
+function createHandler({ fetch, s3, now, env, log, volumeProbe = false }) {
+  const audience = volumeProbe ? 'ci-runner-volumes' : `${env.STACK_NAME}-artifacts`;
 
   // GitHub's signing keys by kid, fetched once. A kid not among them fetches
   // them again, once for that token, since GitHub rotates its keys.
@@ -64,7 +64,7 @@ function createHandler({ fetch, s3, now, env, log }) {
     if (![claims.repository_id, claims.run_id, claims.run_attempt].every((id) => /^\d+$/.test(id))) {
       return refused(job, 'bad_token', 'the token lacks the repo, run and attempt ids');
     }
-    return { job };
+    return { job, claims };
   }
 
   // Logged so the owner can see which job was turned away; the caller gets only the code and why.
@@ -72,6 +72,8 @@ function createHandler({ fetch, s3, now, env, log }) {
     log(JSON.stringify({ refused: error, ...job, ...extra, why: message }));
     return { error, message };
   }
+  // PROTOTYPE ONLY. Reuse exactly the artifact broker's GitHub signature and org checks.
+  if (volumeProbe) return verify;
 
   // The bucket's layout: <repo id>/<run id>/<attempt>/<name>.
   const runPrefix = (job) => `${job.repository_id}/${job.run_id}/`;

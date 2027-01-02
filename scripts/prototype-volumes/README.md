@@ -1,10 +1,132 @@
 # PROTOTYPE · One snapshot for a Fargate build
 
-Throwaway experiments on `prototype/fargate-persistent-volumes`. No changes
-to the launcher, runner patch, shared stack, artifact role or live runner.
+Throwaway experiments on `prototype/fargate-persistent-volumes`. The changes
+to the service launcher and broker verifier live only on this branch.
 Use the [interactive model](volume.html) to try two writers, duplicate
 requests, a failed job, a snapshot error and a wait timeout. The model
 simulates publication. The measurements below come from separate runs.
+
+## Can a GitHub job save an EBS disk before its group is released?
+
+**Yes.** On both architectures, a private GitHub job flushed its disk,
+called the broker and received a durable receipt while GitHub still
+reported the writer in progress and its sibling pending. A second job
+read the first job's files before and after checkout v6 on a fresh disk.
+Across [18 jobs in ten completed cases](e2e.csv) on 2027-01-02 UTC, seven
+restores passed. All 16 saves acknowledged a repeated request and
+created one snapshot each. Flush to first receipt took 3.67–5.91 s
+(median 5.03 s). Thirteen snapshots published. The failed writer,
+cancelled writer and second finisher in the publication race each
+left the head unchanged.
+
+### What ran
+
+1. A private canary push schedules jobs on a unique label. The controller
+   runs the [service launcher](../../functions/services.js) locally with
+   the published version's patched listener. It accepts the assignment,
+   checks the evaluated marker and prepares the usual job stack and
+   secret. The worker checks the same service layout. ECS starts no
+   container for the marker. The runner alone mounts the encrypted
+   50 GiB gp3 disk.
+2. The worker resumes the actual job in Fargate. Setup establishes fixed
+   mappings. The fixture checks ownership, links, working directory and
+   contents before and after checkout, checks the requested commit and
+   writes a file containing the run ID and commit in each directory.
+3. The completion hook runs `sync -f`, requests two GitHub OIDC tokens
+   and [invokes Lambda](request-save.js) through the AWS CLI web identity
+   provider. The temporary invocation role trusts only this branch and
+   grants only invocation of this function. ECS receives the execution and disk roles. The job has no task role.
+4. The [broker](volume-broker.js) reuses the [artifact verifier](../../functions/broker.js)
+   for the `ci-runner-volumes` audience. Signed repository, run, attempt
+   and check-run IDs identify the launch record. The broker checks the
+   commit, branch, save permission, running task and attached disk. A
+   conditional write claims the request. It asks EC2 for the snapshot,
+   records its ID in DynamoDB and returns a receipt. A duplicate request
+   must return the original receipt. The hook pauses four seconds **after**
+   the first receipt to let the observer check GitHub, then retries.
+5. The controller reads GitHub's final result independently. It matches
+   the same runner and attempt, waits for EBS completion and advances
+   the head only if the destination generation is unchanged. A waiter
+   does this while the patched listener renews the next assignment.
+   Only then does ECS create the new disk from that snapshot.
+
+The two full-workspace runs and the arm64 selective run used the
+predecessor's job key to look up its durable record. Later trials found
+the pending record by scanning the dedicated table for the current
+generation. The table represents one destination. A production launcher
+will need lookup by destination and a publisher independent of any
+waiting job.
+
+### Reading the job records
+
+Four earlier attempts were excluded while fixing runner assignment
+visibility, the task entrypoint, launch token reuse and the Redis health
+check interval. The CSV combines the controller's observations and the worker's `PROBE`
+lines from the private GitHub job logs. It includes each complete test
+case once, including the intentional failures. The `job` column gives
+the launch order within a case. `base` and `published` give the generation
+read and written. Blanks mean the event did not happen or was unmeasured.
+
+- `files` lists the results of checking the previous run marker in
+  declaration order. The checks before and after checkout agreed.
+- `flush_to_ack_ms` measures the hook from the end of the flush to receipt.
+  `claim_to_snapshot_ms` covers the broker's conditional claim and EC2
+  call. The broker writes the snapshot ID before returning the receipt.
+- `writer` and `sibling` give GitHub's states when the controller read
+  the saved ID. `duplicate` records the broker's acknowledgement of the
+  repeat request. Concurrent duplicate requests during creation and crash
+  recovery remain untested.
+- `discovered` gives EBS state when a waiting launcher first checked.
+  `wait_ms` runs from the GitHub result check to publication, including
+  polling and the conditional write. `ebs_ms` is the published snapshot's
+  lifetime from start to completion, using EC2 timestamps.
+
+### Repeat the integrated run
+
+These commands spend money and write to the configured private canary.
+Use a Linux host with Node, npm, AWS CLI, Docker, `gh` and a current
+login for the stack's profile. Use the same runner build as the published
+`live` version. The local launcher and the task may have different architectures. From
+the repository root, with `REPO` set to the configured private canary,
+run the following commands.
+
+```bash
+patched-runner/build.sh build 2.339.1
+scripts/prototype-volumes/e2e.sh --live arm64 full
+scripts/prototype-volumes/e2e.sh --live x64 full
+```
+
+The wrapper installs the controller's AWS SDK packages under `build/`.
+The controller checks available On-Demand capacity and uses the cluster,
+network, image, execution role, runner archives and log group already in
+us-east-1. It bypasses the shared webhook and queue. Run one invocation
+at a time on a busy cluster. The capacity check takes no reservation.
+
+| Variant | What to check |
+|---|---|
+| `full` | Two serialized writers, workspace plus registry. Check for two generations. |
+| `sibling` | Checkout in `src` with cleaning on. Check `target` and registry. |
+| `read` | A dependent job restores the writer's files with saving off and no OIDC permission. |
+| `missing` | A writer without OIDC fails setup. |
+| `failure`, `cancel` | GitHub fails or cancels the job. A receipt must never advance the head. |
+| `race` | Two successful writers use the same generation. One conditional update wins. |
+| `layout` | Start with the marker alone, add the registry, then move it, add a new name and check an ordinary service volume with the same name. |
+
+The controller removes its branch and registrations, stops its tasks,
+deletes snapshots and removes the job stacks and [temporary broker stack](proof-stack.js).
+If interrupted, reconcile the printed `vproof-…` name against the GitHub
+branch, runner names, CloudFormation stacks, ECS task families, and the
+`volume-proof` tag on disks and snapshots. Keep the broker stack until ECS
+has stopped all the tasks and requested deletion of their detached disks.
+GitHub run history and the existing log group's retention still apply.
+
+### Limits
+
+This fixture trusts its own workflow and paths. It has no recovery for a
+crash between claiming a save, creating the snapshot and recording its ID.
+The invocation role is temporary and separate from the artifact role.
+The shared launcher, webhook, queue, release pointers, and artifact IAM
+configuration remain unchanged. Do not deploy this branch.
 
 ## Can a private checkout survive?
 
@@ -58,7 +180,7 @@ The listener and worker run as separate processes inside one disposable
 container. The controller copies the mounted tree into memory while
 the hook waits. It starts another container only after the job has ended.
 There is no STS exchange, deployed broker, durable pending record or
-real EBS disk in this experiment. Only the model exercises races.
+real EBS disk in this experiment. The integrated run above also tests concurrent publication.
 
 ### Repeat the GitHub experiment
 

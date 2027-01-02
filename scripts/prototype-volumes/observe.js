@@ -8,6 +8,8 @@ const root = env.GITHUB_WORKSPACE;
 const mount = env.PROOF_MOUNT || '/volume';
 const marker = JSON.parse(fs.readFileSync('/tmp/held/services')).services[0];
 const save = marker.env?.SAVE !== 'false';
+const proof = !!env.PROOF_BROKER;
+const content = proof ? env.GITHUB_RUN_ID + '-' + env.GITHUB_SHA : 'scratch';
 const issuer = 'https://token.actions.githubusercontent.com';
 function record(data) {
   fs.writeFileSync('/tmp/' + op + '.tmp', JSON.stringify({ ...data, at: Date.now() }));
@@ -32,7 +34,7 @@ async function token(audience, keys) {
   return ['repository_id', 'run_id', 'run_attempt', 'check_run_id'].map(k => String(claims[k]));
 }
 async function main() {
-  const links = (marker.volumes || ['workspace:' + root]).map(v => v.split(':'));
+  const links = (marker.volumes?.length ? marker.volumes : ['workspace:' + root]).map(v => v.split(':'));
   const directories = links.map(([,dir]) => dir);
   if (op === 'setup') {
     const oidc = !!(env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
@@ -52,7 +54,13 @@ async function main() {
     }
   } else if (op === 'before' || op === 'after') {
     const present = directories.map(d => fs.existsSync(d + '/.proof/previous') &&
-      fs.readFileSync(d + '/.proof/previous','utf8') === 'scratch');
+      fs.readFileSync(d + '/.proof/previous','utf8') === content);
+    if (proof) {
+      const expected = {1:[false],2:[true,false],3:[true,true,false]}[env.PROOF_LAYOUT] ||
+        directories.map(() => env.PROOF_RESTORED === 'yes');
+      console.log('PROBE ' + op + ' ' + present.join(',') + ' ' + Date.now());
+      if (JSON.stringify(present) !== JSON.stringify(expected) || process.cwd() !== root) process.exit(1);
+    }
     if (directories.length === 3 && (!fs.existsSync('/mnt/services/registry/sidecar') ||
         fs.existsSync(directories[1]+'/sidecar'))) process.exit(1);
     const linked = directories.map(d => fs.lstatSync(d).isSymbolicLink());
@@ -63,7 +71,7 @@ async function main() {
     }).toString().trim() === env.GITHUB_SHA;
     if (op === 'after') for (const dir of directories) {
       fs.mkdirSync(dir + '/.proof', {recursive:true});
-      fs.writeFileSync(dir + '/.proof/previous', 'scratch');
+      fs.writeFileSync(dir + '/.proof/previous', content);
     }
     record({ present, linked, writable, matches, moved:directories.includes('/home/runner/.cache/build') });
     if (!layout || !writable || (op === 'after' && !matches)) process.exit(1);
@@ -71,6 +79,10 @@ async function main() {
     const setup = JSON.parse(fs.readFileSync('/tmp/setup.json'));
     if (!save || !setup.valid || !setup.oidc) return record({ skipped:true });
     execFileSync('sync', ['-f', mount]);
+    if (proof) {
+      console.log('PROBE flushed ' + Date.now());
+      return require('./request-save.js')();
+    }
     const {keys} = await (await fetch(issuer + '/.well-known/jwks', {signal:AbortSignal.timeout(7000)})).json();
     const sts = await token('sts.amazonaws.com', keys);
     const volume = await token('ci-runner-volumes', keys);
