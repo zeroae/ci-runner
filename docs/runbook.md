@@ -491,7 +491,7 @@ $AWS ecs describe-tasks --cluster ci-runner --tasks <arn> --include TAGS \
   --query 'tasks[].[lastStatus,capacityProviderName,stopCode,stoppedReason]'
 ```
 
-**The sweeper** runs every 10 minutes and logs only what it did:
+**The sweeper** runs every 10 minutes. Its usual log lines include
 `sweeper: terminated i-...` (an instance launched over 2 hours ago),
 `sweeper: stopped arn:aws:ecs:...:task/ci-runner/<id>` (a task launched over
 2 hours ago; its `stoppedReason` says `ci-runner sweeper`),
@@ -504,11 +504,13 @@ GitHub App is not set up yet`, or `no runner group named ci-runner yet`. If the
 last deletion of a job stack failed, its line goes on `again, its last deletion
 failed: <reason>` (see "Delete a job stack that won't go"). A failure on GitHub
 or CloudFormation logs `sweeper: <error>`, and the run fails once the other steps
-are done; one on EC2 or ECS mostly ends the run at once, with Lambda's error line.
+are done. For disk deletions and deferrals, see
+[Check a Fargate workspace disk](#check-a-fargate-workspace-disk). An instance
+or task lookup failure ends the run with Lambda's error line.
 
 ```bash
 make runners     # the stack's instances that are not terminated
-make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": [...], "removed": [...], "deleted": [...]}
+make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": [...], "removed": [...], "deleted": [...], "reclaimed": [...]}
 ```
 
 ## Find an artifact
@@ -1122,6 +1124,63 @@ version older than 90 days live, or the candidate, while a clean-up runs.
 If an upload stops halfway, the next `make runner-publish` refuses and prints
 the command that removes the half; the update removes it itself. The bucket has `DeletionPolicy: Retain`, so
 deleting the stack leaves it; empty and delete it as under "Find an artifact".
+
+## Check a Fargate workspace disk
+
+ECS normally deletes the disk when the task stops. Keep the ECS volume
+infrastructure role in place through deprovisioning. A disk can stay
+[`deleting` for several minutes](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DeleteVolume.html).
+The [sweeper](stack.md#the-sweeper) checks for abandoned disks every 10 minutes,
+even after the job stack is gone.
+
+1. List this stack's workspace disks. EC2 runner root disks also carry the stack
+   tag. Check for exactly one of each ownership tag, including the runner name.
+
+   ```bash
+   $AWS ec2 describe-volumes --filters Name=tag:ci-runner:stack,Values=ci-runner \
+     Name=tag:ci-runner:purpose,Values=workspace --output json \
+     --query "Volumes[].{Id:VolumeId,State:State,Created:CreateTime,Attachments:length(Attachments),Owner:Tags[?Key=='ci-runner:stack'||Key=='ci-runner:purpose'||Key=='ci-runner:runner']}"
+   ```
+
+2. For `ci-runner-<UTC stamp>-<job id>`, check all attempts in the job's task
+   family, including those already told to stop. Set `RUNNER` to the runner
+   tag from step 1 and compare it with both the task tag and `startedBy`.
+
+   ```bash
+   FAMILY="ci-runner-job-${RUNNER#ci-runner-}"
+   for status in RUNNING STOPPED; do
+     $AWS ecs list-tasks --cluster ci-runner --family "$FAMILY" --desired-status "$status" \
+       --query taskArns --output json | jq -r '.[]' | while read -r arn; do
+       $AWS ecs describe-tasks --cluster ci-runner --tasks "$arn" --include TAGS \
+         --query "{Missing:failures[].arn,Tasks:tasks[].{Launch:startedBy,Runner:tags[?key=='ci-runner:runner'].value,Desired:desiredStatus,Last:lastStatus}}"
+     done
+   done
+   $AWS logs tail /aws/lambda/ci-runner-sweeper --since 1h --format short
+   ```
+
+3. Look for the disk ID in the log. `deferred` gives the reason. Wait until
+   the disk is over 20 minutes old, `available` with zero attachments, and
+   every matching task has reached `lastStatus=STOPPED` or no attempt is
+   listed. A stop request alone leaves a task running or deprovisioning.
+   Any live task in the cluster with a missing or ambiguous runner tag defers
+   all disk deletions. For uncertain ownership or an incomplete task lookup,
+   leave the disk alone and check the launch tags and ECS lookup errors.
+   Never retag a disk to make it eligible.
+4. `deleting workspace disk` and `reclaimed` mean EC2 accepted the request.
+   `already gone` means another deletion won the race. For `not deleted`
+   or `DescribeVolumes failed`, use the error code, time and disk ID where
+   available to check CloudTrail. For an authorization error, check the deployed
+   `SweeperRole` and the three tag conditions on `ec2:DeleteVolume`. Each
+   sweep checks ownership and task state again before retrying.
+
+**Live proof.** Follow [Proving a change live](#proving-a-change-live) within
+the agreed scope. Verify the canary disk's tags against its task and confirm
+normal removal by ECS. For an authorized disposable orphan, check deferral
+during the launch window and while a matching task is live or stopping,
+then verify the sweeper's deletion in CloudTrail and the disk's disappearance.
+Confirm the role excludes same-stack root disks and other stacks' volumes.
+Record which checks ran live. Keep raw task responses, job contents and
+private names out of the evidence.
 
 ## Delete a job stack that won't go
 

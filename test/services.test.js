@@ -2673,7 +2673,7 @@ test('the sweeper stops a service job\'s task after 2 hours', async () => {
   const task = await serviceTask();
   const stopped = [];
   const sweep = (minutes) => sweeper.createHandler({
-    ec2: { describe: async () => [], terminate: assert.fail },
+    ec2: { describe: async () => [], describeVolumes: async () => ({ Volumes: [] }), terminate: assert.fail },
     ecs: { listTasks: async () => ({ taskArns: [TASK] }), describeTasks: async () => ({ tasks: [task] }), stopTask: async (i) => { stopped.push(i.task); } },
     cloudformation: { describeStacks: async () => ({ Stacks: [] }) },
     secret: { get: async () => ({}) }, fetch: assert.fail, now: () => T0 + minutes * 60e3, env: ENV, log: () => {},

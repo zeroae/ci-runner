@@ -188,27 +188,49 @@ terminated.
    has stopped, but no sooner than 20 to 30 minutes after they were made. So those of
    a short job last up to about 10 minutes longer than when the launcher's limit was
    450 s and this one 10 minutes.
+6. Reclaims abandoned **workspace disks**. ECS normally deletes each disk
+   when its task ends. The sweeper lists all pages of volumes tagged
+   `ci-runner:stack=<stack>` and `ci-runner:purpose=workspace` before looking up
+   tasks. It checks both tags again and requires a unique `ci-runner:runner`
+   of the form `<stack>-<UTC YYYYmmddHHMMSS>-<job id>` minted by the time
+   EC2 created the disk. The disk must be over **20 minutes** old,
+   `available` and have no attachments. This also covers a failed launch
+   whose job stack is already gone.
+
+The two task lists in steps 3 and 5 protect both job stacks and disks. Each capacity
+attempt has the same runner name and `startedBy` (the job stack name). Any
+attempt still starting, running or stopping protects every disk of that
+launch. A live task with a missing or ambiguous runner tag defers disk cleanup.
+An incomplete task list or description fails the sweep before either deletion.
 
 CloudFormation deletes a stack after the run has ended. If that fails, the stack
 is `DELETE_FAILED`: the next run deletes it again, and its log line names the
 stack and the reason. A stack that was never finished is deleted as any other.
 
-A failure on GitHub (steps 1 and 4) or CloudFormation (step 5) is logged and
-doesn't stop the other steps, but fails the run. A failure in step 2 or 3, on EC2
-or ECS, ends the run there, before any registration or stack is removed.
+A failure on GitHub (steps 1 and 4), CloudFormation (step 5) or EC2 volume
+discovery or deletion (step 6) is logged and fails the run after the other
+steps. The next run repeats the checks before retrying a deletion. A disk
+already gone is a success. A failure in step 2 or 3, on EC2 or ECS, ends the
+run there, before any registration, stack or disk is removed.
 
-A slow GitHub mustn't take all of the run's 60 s from step 5. So a call to GitHub
+A slow GitHub mustn't take all of the run's 60 s from steps 5 and 6. So a call to GitHub
 is given up after 10 s, and step 4 starts no removal later than 35 s into the run:
 it logs how many registrations it leaves for the next one.
 
-Runners and job stacks are listed before tasks are (and runners before
+Runners, job stacks and disks are listed before tasks are (and runners before
 instances), so one whose machine launches in between is still seen with it. The
-run returns `{terminated, stopped, removed, deleted}`.
+run returns `{terminated, stopped, removed, deleted, reclaimed}`. The last
+two list job stack names and disk IDs whose deletion was requested.
 
 Its role allows `GetSecretValue` on the secret, `ec2:DescribeInstances`, and
 `ec2:TerminateInstances` only on instances whose `aws:ResourceTag/ci-runner:stack`
 is the stack's name. A `TerminateInstances` naming an untagged instance, or
-another stack's, is denied. On ECS it allows `ecs:ListTasks` with the
+another stack's, is denied. It allows `ec2:DescribeVolumes` and scopes
+[`ec2:DeleteVolume`](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ec2.html)
+to volumes in this account and region with this stack's tag, the workspace
+purpose and a matching runner name pattern. See
+[Check a Fargate workspace disk](runbook.md#check-a-fargate-workspace-disk).
+On ECS it allows `ecs:ListTasks` with the
 condition `ecs:cluster` = the cluster, and `ecs:DescribeTasks`/`ecs:StopTask`
 only on the cluster's tasks (`task/<cluster>/*`).
 

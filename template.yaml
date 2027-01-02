@@ -513,7 +513,7 @@ Resources:
       BatchSize: 1
       FunctionResponseTypes: [ReportBatchItemFailures]
 
-  # --- sweeper: ends strays, removes orphan registrations and job stacks ----
+  # --- sweeper: ends strays and removes orphan registrations, stacks and disks
   SweeperLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -542,10 +542,21 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !Ref AppSecret
-              # DescribeInstances supports no resource-level permissions.
+              # Neither describe action supports resource-level permissions.
               - Effect: Allow
-                Action: ec2:DescribeInstances
+                Action: [ec2:DescribeInstances, ec2:DescribeVolumes]
                 Resource: "*"
+              # EC2 runner root disks carry the stack tag too. Require both
+              # workspace purpose and a launch of this stack at deletion time.
+              - Effect: Allow
+                Action: ec2:DeleteVolume
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName
+                    aws:ResourceTag/ci-runner:purpose: workspace
+                  StringLike:
+                    aws:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"
               # Only this stack's instances: a call naming any other instance,
               # or an untagged one, is denied as a whole.
               - Effect: Allow
@@ -596,7 +607,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-sweeper"
-      Description: Terminates CI runner instances and stops tasks over 2 hours old; removes offline runner registrations with neither, and the stacks of finished service jobs.
+      Description: Ends CI runner instances and tasks over 2 hours old and removes orphan registrations, job stacks and workspace disks.
       Runtime: nodejs22.x
       Handler: index.handler
       Role: !GetAtt SweeperRole.Arn

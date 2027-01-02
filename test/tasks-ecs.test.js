@@ -133,7 +133,7 @@ test('the sweeper keeps a live task\'s registration, stops the task after 2 hour
   const later = Date.now() + 3 * 3600e3;
   const sweep = (now, runners) => {
     const gh = fakeGitHub(runners);
-    const h = sweeper.createHandler({ ec2: { describe: async () => [], terminate: assert.fail }, ecs, cloudformation: { describeStacks: async () => ({ Stacks: [] }) }, secret, fetch: gh.fetch, now: () => now, env, log: () => {} });
+    const h = sweeper.createHandler({ ec2: { describe: async () => [], describeVolumes: async () => ({ Volumes: [] }), terminate: assert.fail }, ecs, cloudformation: { describeStacks: async () => ({ Stacks: [] }) }, secret, fetch: gh.fetch, now: () => now, env, log: () => {} });
     return h({}).then((out) => ({ out, deleted: gh.calls.filter((c) => c.key.startsWith('DELETE ')).map((c) => c.key) }));
   };
   const runners = [{ id: 77, name: runner, status: 'offline', busy: false }];
@@ -167,7 +167,7 @@ test('the sweeper deletes a job stack once its task has stopped, and no stack of
   const { arn, runner: launched } = await launch(() => at);
   assert.equal(launched, runner);
   const sweep = async () => (await sweeper.createHandler({
-    ec2: { describe: async () => [], terminate: assert.fail }, ecs, secret: { get: async () => ({}) }, fetch: assert.fail,
+    ec2: { describe: async () => [], describeVolumes: async () => ({ Volumes: [] }), terminate: assert.fail }, ecs, secret: { get: async () => ({}) }, fetch: assert.fail,
     cloudformation: {
       describeStacks: async () => stacks,
       deleteStack: async (i) => aws.cloudformation('DeleteStack', i),
