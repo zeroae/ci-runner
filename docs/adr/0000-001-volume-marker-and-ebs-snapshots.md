@@ -8,6 +8,27 @@ A build can reuse a whole checkout and its build outputs even though each CI run
 
 A persistent volume is a cache. A job must work from empty directories on its first run, after expiry or if a snapshot is lost. `WAIT_FOR_SNAPSHOT` governs freshness. A job that needs a particular output from an earlier job in the same run should use the [artifact store](0005-artifacts-go-through-a-role-a-job-can-reach.md).
 
+## Which directories persist
+
+With only `image: zeroae/volume:v1`, a marker requests the whole checkout. This is equivalent to a single mapping, `workspace:${{ github.workspace }}`. An explicit `volumes:` list replaces that default. For example, this job keeps the checkout and the Cargo registry together.
+
+```yaml
+services:
+  persistent:
+    image: zeroae/volume:v1
+    volumes:
+      - workspace:${{ github.workspace }}
+      - registry:/home/runner/.cargo/registry
+```
+
+The name on the left identifies a directory in the volume. The path on the right is where the runner makes it available. Moving `registry` to another destination preserves its contents. Adding a new name starts an empty directory. Dropping a mapping leaves the directory in the snapshot, so omitting a mapping cannot hide files from a job allowed to restore the volume. A fresh volume key starts a separate history.
+
+Mappings must be writable and their destinations must be disjoint. Allow the workspace, directories beneath it and designated cache directories under the runner's home. Reject runner internals, system directories and `/mnt/services`. The runner's home itself holds its credentials and must stay private to one job.
+
+## Size
+
+The marker's `env.SIZE` applies to all directories together. Omit it to keep the restored volume's size, or get 50 GiB on a cold start. The stack sets a maximum, initially 200 GiB. [ECS can grow a volume on restore](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_TaskManagedEBSVolumeConfiguration.html). If the job requests a smaller size than the snapshot requires, fail setup and suggest a fresh key.
+
 ## Considered options
 
 - A shared filesystem would let one job see another's writes. Two builds checking out different commits would need separate directories or exclusive access.
@@ -15,10 +36,10 @@ A persistent volume is a cache. A job must work from empty directories on its fi
 
 ## Consequences
 
-The marker applies to `ci-fargate` and `ci-fargate-spot` on both `x64` and `arm64`. EC2 jobs pass service images to Docker, so workflows must omit the marker on EC2. The marker's `env.SIZE` defaults to 50 GiB for all its directories together.
+The marker applies to `ci-fargate` and `ci-fargate-spot` on both `x64` and `arm64`. EC2 jobs pass service images to Docker, so workflows must omit the marker on EC2.
 
 Only the exact image name `zeroae/volume:v1` is reserved on Fargate. The runner alone gets the persistent volume. [ECS mount points](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_MountPoint.html) select a whole volume, so giving a service access to one directory this way would expose the others too. There is no service sharing option in v1.
 
 Other services still [run as sidecars](0002-001-services-run-as-sidecars-on-fargate.md). If the marker maps a directory named `data` and two services name a volume `data`, the services share an ordinary volume that lasts one job. The steps see that ordinary volume at `/mnt/services/data` and the persistent directory at the path given on the marker.
 
-See [which jobs can inherit a volume](0000-002-persistent-volume-inheritance.md) and [how jobs publish a generation](0000-003-publishing-volume-generations.md).
+See [which jobs can inherit a volume](0000-002-persistent-volume-inheritance.md), [how jobs publish a generation](0000-003-publishing-volume-generations.md) and [when a job needs OIDC permission](0000-004-shared-broker-invoker-role.md).

@@ -12,15 +12,18 @@ The repository ID and the rules below apply to every key. The two architectures 
 
 ## Which generation a job can inherit
 
-| Job | Restore in order of preference | May publish to |
+| Trigger | Restore in order of preference | May publish to |
 |---|---|---|
-| Default branch | Default branch | Default branch |
-| Other branch in the repository | That branch, then the default branch | That branch |
-| Pull request from the same repository | That pull request, then the default branch | That pull request |
-| Pull request from a fork | Start empty | Nowhere |
+| Push to the default branch or scheduled run | Default branch | Default branch |
+| Push to another branch in the repository | That branch, then the default branch | That branch |
+| Manual dispatch on a branch | Selected branch, then the default branch | Selected branch |
+| `pull_request` from the same repository | That pull request, then the default branch | That pull request |
+| Push of a tag | Default branch | Nowhere |
+| `pull_request` from a fork, or any `pull_request_target` | Start empty | Nowhere |
+| Other or unverifiable trigger | Start empty | Nowhere |
 
-The first matching snapshot supplies all directories together. If there is no match, the job starts empty. A push to a branch and a pull request from that branch have separate histories, even for the same commit.
+The first matching snapshot supplies all directories together. If there is no match, the job starts empty. A push to a branch and a pull request from that branch have separate histories, even for the same commit. Check the event as well as the ref because [`pull_request_target` runs in the base repository's context](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target).
 
 ## Consequences
 
-Jobs on branches and pull requests from the same repository can read everything saved in the default branch's volume. Workflow authors must keep credentials and other secrets out of persistent directories. A fork pull request gets no access even when GitHub runs the workflow in the base repository.
+Any job allowed to inherit the default branch's volume can read everything saved in it. Workflow authors must keep credentials and other secrets out of persistent directories. A fork pull request gets no access even when GitHub runs the workflow in the base repository. The [volume broker](0000-004-shared-broker-invoker-role.md) checks the right to publish independently of the launcher's restore decision.
