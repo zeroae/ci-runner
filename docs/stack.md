@@ -1753,6 +1753,24 @@ for a token. The token proves identity and cannot establish completion.
    from the claim, then the publisher abandons it. A repeated delivery
    or lost transaction reply cannot advance the generation twice.
 
+### Pausing new saves
+
+`VolumeSaves` defaults to `enabled`. It sets only the volume broker's
+`VOLUME_SAVES`. After token and launch eligibility checks, only that exact
+value lets an `active` attempt request a new claim. With `paused` or a
+missing setting the broker logs `skipped` with reason `paused` and returns
+`{error: "paused"}` without reserving quota, changing the binding or
+creating a snapshot. The existing completion hook warns and the job
+keeps its result. There is no backlog of skipped saves to replay.
+
+The [in-place recovery](runbook.md#pause-and-resume-workspace-saves)
+applies across the stack. Requests already running can finish. A signed
+retry for `claiming` can still recover a uniquely owned snapshot, and
+`pending` returns the same receipt. Publication, reader protection,
+seven-day expiry and cleanup continue normally. The parameter changes
+neither writer setup nor the restore path, runner selection or artifact
+permissions.
+
 ### Workspace permissions
 
 The [two job roles](#the-artifact-store) have invocation rights only.
