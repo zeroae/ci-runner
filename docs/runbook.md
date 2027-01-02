@@ -744,9 +744,11 @@ done | sort -n
 Increase the one-day window to cover delayed cleanup. Allow for log
 delivery and retention. Missing logs alone prove nothing. For a launcher
 failure check the setup message privately. For an opted-out reader expect
-no broker invocation. An unverified default branch history, missing
-cleanup, or a failed flush can also skip the call. Check the job's
-workspace warning. A refusal before token and ID verification has no
+no broker invocation. An uncertain source or exhausted selection can
+leave an eligible job with `save: false`. Missing cleanup, a failed
+[path check](persistent-volumes.md#checkout-and-secrets) or a failed
+flush also skips the call. Check the job's workspace warning.
+A refusal before token and ID verification has no
 attempt key and cannot be attributed from these logs.
 
 | Outcome | Meaning and next check |
@@ -1390,7 +1392,9 @@ with the build, and verify the live permissions and parameters.
 | Launcher does not support the marker | Check the selected build and deployed launcher. Spec #123 sets `CI_WORKSPACE_VERSION=1` only for `2.339.1-9ef516219aa2`, and `2` for every other build. The workflow cannot choose it. |
 | Patched runner needs explicit `SAVE: 'false'` | The job selected the #121 build. Use that setting for an empty workspace or wait for v2 to use a history. |
 | Patched runner did not report the expected workspace | Check the version the launcher selected and the repository path. An older listener omits the path. With both components old, the launcher can try to pull the marker image. |
-| Workspace setup failed before takeover | On a marked job, runner exit 78 tells the launcher to suggest checking the mount, ownership and versions. Check the task definition, EBS attachment and runner startup error. Fresh mounts must be empty. For restores also check filesystem size and unsafe links or Git metadata. Keep the guard in place. |
+| Repository name reserved under `_work` | The runner can clear its housekeeping directories before job steps. [Remove the marker or rename the repository](persistent-volumes.md#if-setup-fails). |
+| Workspace setup failed before takeover | On a marked job, check runner exit 78 against the task definition, EBS attachment and runner startup error. Check the mount, ownership and versions. Fresh mounts must be empty. For restores check filesystem size. For unsafe or unreadable paths, correct the writer and change the marker service ID to start a fresh history. `SAVE: 'false'` still restores. |
+| Runner with a restored workspace did not start in time | Check ECS placement, disk provisioning and runner startup. The launcher reports a separate service timeout if services are still waiting for health checks. |
 | Missing `id-token: write` or incompatible save support | Grant eligible writers the permission or use `SAVE: 'false'`. Check the v2 listener reports OIDC availability and both task archives include `save.js`. |
 | `SIZE` cannot shrink a saved workspace | Omit it to inherit size, request growth up to the ceiling or change the marker ID to start cold. |
 | Marker or workspace differs from the task | Check the worker's archive version, service order and injected environment variable names. The hook checks evaluated settings and the physical path before steps. Keep values private. |
@@ -1444,8 +1448,12 @@ cannot establish reuse through this deployment.
    for the stack, update hold, publication and candidate, existing runner
    proof, canary paths and pushes, checks, cleanup, recovery on interruption
    and rollback. Agree who can pause and resume saves across **all** repos
-   and who will verify delayed cleanup. No consumer edits, action releases,
-   promotion, role retirement or new proof infrastructure.
+   and who will verify delayed cleanup. Require scope to prove 50 GiB to
+   51 GiB growth on both architectures and read the actual disk requests.
+   Stop before deployment if that scope is missing or the deployed
+   `WorkspaceMaxGiB` is below 51. Do not raise the ceiling for this proof.
+   No consumer edits, action releases, promotion, role retirement or new
+   proof infrastructure.
 3. In a restricted record capture account, region, stack ID, status,
    deployed revision and actual template, parameters, outputs, role
    identities, policies, boundaries, schedule targets and permissions.
@@ -1505,8 +1513,8 @@ with `--no-execute-changeset` in [Before deploying](#before-deploying).
 Do not run `make deploy` for this inspection. Compare the reviewed
 **built** template with the captured one. Inspect every page of the
 same change set by ARN, both ordinary and `--include-property-values`
-views, privately. Relative to `565089e` with #121 and #122, expect
-these changes.
+views, privately. Relative to the built template at `565089e` with #121
+and #122, expect nine resources added, eight modified and none removed.
 
 | Action | Logical resources and properties |
 |---|---|
@@ -1514,7 +1522,8 @@ these changes.
 | Add catalog | `VolumeTable` with `pk` and keys-only `by-state` index |
 | Add private broker | `VolumeBrokerFunction`, `VolumeBrokerRole`, `VolumeBrokerLogGroup` |
 | Add publisher | `VolumePublisherFunction`, `VolumePublisherRole`, `VolumePublisherLogGroup`, `VolumePublisherSchedule` and `VolumePublisherPermission` |
-| Update code in place | `WebhookFunction` and `ArtifactBrokerFunction` (shared token verification) |
+| Update code in place | `WebhookFunction` adds volume evidence to queue messages. `ArtifactBrokerFunction` uses shared token verification, canonical download keys and exact string operations. |
+| Update code comment only | `NotifierFunction` loses a 42-byte clock drift comment during bundling. Require [the exact difference](persistent-volume-proof.md#first-review-checks) and unchanged executable code, environment, IAM, rules and invoke permissions. |
 | Update code and environment in place | `LauncherFunction` and `SweeperFunction`, also the sweeper description |
 | Update inline policies in place | `LauncherRole`, `SweeperRole`, `BrokerInvokerRole` |
 | Update output description only | `BrokerInvokerRoleArn` retains its value. No other output changes. |
@@ -1525,7 +1534,7 @@ the [previous schedule case](persistent-volume-proof.md#deployment-checks).
 Stop on any unexplained change, replacement, removal, expanded trust or
 unrelated update. Execute only the reviewed change set by ARN. Wait for
 `UPDATE_COMPLETE`. Reconcile a failed update or automatic rollback before
-continuing. Compare all six functions' deployed `index.js` bytes with
+continuing. Compare all seven functions' deployed `index.js` bytes with
 their decoded `ZipFile` values as in [Proving a change live](#proving-a-change-live).
 Check environment values and actual identities, including the unchanged
 artifact broker role, against the build. Verify the table and index are
@@ -1582,7 +1591,20 @@ run a check. Stop for unresolved permissions.
    and disabled diagnostic stdout. Match each attached `workspace` ID
    to an encrypted gp3 disk, size, three ownership tags and deletion on
    termination. Capture evidence during launch, before disks disappear.
-4. **Push one.** Both marker-only jobs must start cold, without a source
+   For each task record three independent measurements privately.
+   - Check `managedEBSVolume.sizeInGiB` in the matching `RunTask` request,
+     for example in an approved CloudTrail record. Keep raw overrides private.
+   - Read the attached volume's `Size` with EC2 `DescribeVolumes`.
+   - In the job use Python's `s = os.statvfs(os.environ["GITHUB_WORKSPACE"])`.
+     Record mounted capacity (`s.f_blocks * s.f_frsize`) separately from
+     available space (`s.f_bavail * s.f_frsize`). Require a writable mount
+     with available space and capacity at least the requested bytes minus
+     the larger of 128 MiB and 1/256 of the request.
+
+   Stop on missing evidence, disagreement or insufficient capacity. Do
+   not infer filesystem growth from the request or the device size.
+4. **Push one.** Omit `SIZE` and require a 50 GiB request and disk for
+   each writer. Both marker-only jobs must start cold, without a source
    snapshot or prior publication. Verify private checkout v6 fetched
    the writer SHA and the ignored product's exact bytes. Follow each
    [attempt](#diagnose-a-missing-volume-save) independently. Prepare
@@ -1604,9 +1626,12 @@ run a check. Stop for unresolved permissions.
    snapshots. Stop on a warning, missing evidence or conflicting writer.
 6. **Push two.** Use the same caller file, YAML job ID and marker ID.
    Pin `WRITER_SHA` to the recorded commit if intervening pushes changed
-   the preceding tip. Verify `SAVE: 'false'`, no OIDC permission or save
-   hook, and a new disk per task seeded from its own architecture's
-   publication. Compare the writer's bytes and commit before checkout,
+   the preceding tip. Set `SIZE: '51'` alongside `SAVE: 'false'` on both
+   readers. Verify no OIDC permission or save hook, a 51 GiB request
+   and a new 51 GiB disk seeded from its own architecture's publication.
+   Require strictly greater mounted capacity than the corresponding
+   writer on **each** architecture. Stop if either filesystem did not
+   grow. Compare the writer's bytes and commit before checkout,
    then the same bytes, updated tracked input and new SHA after private
    checkout v6. Change the private product. Confirm no new claim or
    snapshot, no pending entry and unchanged published snapshot and
@@ -1614,8 +1639,15 @@ run a check. Stop for unresolved permissions.
 
 ### Pause and resume workspace saves
 
-Use this **in-place rollback** if the combined rollout must stop, including
-an interruption after push one. Stay within the agreed recovery turn.
+**`VolumeSaves=paused` stops new claims only.** It cannot roll back an
+unsafe restore path. In that case stop proof traffic and keep updates
+held. Once proof jobs drain, prevent further use of a faulty candidate
+through the [authorized candidate cleanup](#clean-up-and-roll-back-workspace-reuse).
+Escalate to the coordinator for separately reviewed in-place recovery
+that preserves resources, counters and permissions.
+
+Pause new claims if the rollout must stop, including an interruption
+after push one. Stay within the agreed recovery turn.
 Stop new proof pushes and reruns, keep updates held and leave `live`
 alone. Reconcile any interrupted stack operation by ID against the
 recorded deployment before proceeding. Never deploy `565089e` over
@@ -1767,7 +1799,8 @@ unchanged. Remove only owned temporary review branches.
 Once proof jobs drain, check the candidate is still yours, clear it with
 `make runner-candidate-clear` and verify the prior candidate state and
 unchanged `live`. Never overwrite someone else's candidate. Published
-versions stay immutable. Restore the previous update workflow state and
+versions stay immutable. Keep updates held while an unsafe restore path
+is unresolved. Once safe, restore the previous update workflow state and
 any temporary settings with the coordinator. Do not start an update or
 promote by hand. Normal promotion requires a compatible deployed stack,
 review and the standard proof process.

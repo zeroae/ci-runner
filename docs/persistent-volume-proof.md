@@ -2,19 +2,47 @@
 
 ## Workspace reuse on default branch pushes
 
-**Spec #123, local checks only, 2027-01-02.** The implementation at
-`d1499ed` and the [two-push example](persistent-volumes.md#try-two-builds)
-await combined council review and a separate, scoped coordinator handoff.
+**Spec #123, local checks only, 2027-01-02.** The first review fixes
+await combined re-review, checks on the exact reviewed revision and a
+separate, scoped coordinator handoff.
 No deployment, candidate change or private canary run is recorded for
 this proof. The earlier empty-disk and prototype results below cover
 different paths.
 
-### Automated evidence
+### First review checks
+
+At `48e7d2a` on Linux arm64 with Node 22.24.0, AWS emulator 1.0.1632
+and `REQUIRE_AWS_EMULATOR=1`, the following checks passed without skips.
+
+| Check | Local result |
+|---|---|
+| `make test` | 1,372 tests, including #121 and #123 handoffs, cold builds without save authority, transaction conflicts, recovery of a confirmed restore before reader cleanup and agreement between completion and startup on unsafe paths. |
+| `make build` | 340,236 bytes. Against a clean build of `565089e`, nine resources added, eight modified, none removed, one parameter added and one output description changed. See [expected changes](runbook.md#inspect-and-deploy-the-combined-change). |
+| `node --test test/notifier.test.js` | 63 tests passed. |
+| `node --test test/webhook.test.js` | 41 tests passed. |
+| `node --test patched-runner/test/*.test.js` | 178 script tests. With simulated upstream inputs, both task archives contained the checked scripts and the version hash covered them. The local inputs predict `2.339.1-f8cc301d2627` for that release. Native builds and tests for this revision remain pending. |
+| `node --test test/volume-checkout.js` | Passed with checkout v6.1.0 and a local Git remote. The test controlled the mounted capacity seen by startup. A reader inherited 50 GiB. A 51 GiB request passed with 51 GiB and failed with exit 78 at 50 GiB. Actual EBS and filesystem growth remain unverified. |
+
+The built `NotifierFunction` matched `565089e` byte for byte after
+removing exactly ` // GitHub allows for clock drift this way` (including
+the leading space) from the baseline. Moving that comment onto its own
+line in all five copies of `appJwt` lets the bundler strip it. Executable
+code and environment were unchanged. The notifier role, log group, both
+event rules and both invoke permissions were identical. The webhook's
+role, configuration and notification path also matched. Its only code
+change added volume evidence to the queue message.
+
+| Decoded notifier `ZipFile` | Bytes | SHA-256 |
+|---|---:|---|
+| `565089e` | 7,407 | `81daceba5636d5ab1c996052821545bf8ce36b554b69322c83d022e666166da1` |
+| `48e7d2a` | 7,365 | `99d3ed6de95775a5f4f42676d2114f83657423c6d8f043f519bbb51c4978b300` |
+
+### Earlier automated evidence at `d1499ed`
 
 | Check on Linux arm64 | Result |
 |---|---|
 | `REQUIRE_AWS_EMULATOR=1 make test` | 1,351 passed, none skipped. Includes ordinary jobs, artifact broker, waiting line, notifier and built-template IAM checks. |
-| `make build` | 321,230 bytes. Compared with the built template at `565089e`, nine resources added, seven modified, none removed and one output description changed. See [expected changes](runbook.md#inspect-and-deploy-the-combined-change). |
+| `make build` | 321,230 bytes. Compared with the built template at `565089e`, nine resources added, seven modified, none removed and one output description changed. |
 | `make runner-test RELEASE=2.339.1` with the emulator required | 178 script tests and 1,204 native arm64 tests passed, none skipped. |
 | `make runner-build RELEASE=2.339.1` | Built `2.339.1-aef1ae95ac8f` locally. Both task archives contain the listener, worker, `start.py`, `hook.js` and `save.js`. Building x64 here does not establish native x64 test results. |
 | `node --test test/volume-checkout.js` | Passed with checkout v6.1.0 and a local Git remote. Use the [CI pin and directory](../.github/workflows/test.yml) to repeat. |
@@ -25,8 +53,9 @@ GitHub and storage. It runs the packaged startup and hooks, broker,
 publisher and sweeper against shared fakes. It observes the receipt
 while the job is in progress, then requires success and snapshot
 completion. Two readers after a repository rename recover ignored
-bytes, fetch the new commit, grow their disks and change their private
-copies without changing the published generation.
+bytes, fetch the new commit and change their private copies without
+changing the published generation. At this revision the test requested
+larger disks but measured the host's temporary filesystem.
 
 | Other automated cases | Tests |
 |---|---|
@@ -58,13 +87,13 @@ copies without changing the published generation.
   published, reader and missing rows. Live log delivery and filtering
   remain to be checked.
 
-### Local recovery check
+### Earlier local recovery check
 
-The [in-place rollback](runbook.md#pause-and-resume-workspace-saves)
+The [pause for new claims](runbook.md#pause-and-resume-workspace-saves)
 was tested locally on Linux arm64 on 2027-01-02. Compared with the
 build at `296a21e`, the only changes were the `VolumeSaves` parameter
 and the volume broker's code and environment. Against `565089e` the
-resource and output changes above still apply, plus that one parameter.
+resource and output changes at `d1499ed` still apply, plus that one parameter.
 The recovery build was 321,569 bytes. With the emulator required,
 `make test` passed 1,354 tests and `make runner-test RELEASE=2.339.1`
 passed 178 script and 1,204 native arm64 tests without skips. The local
@@ -101,6 +130,7 @@ observations only.
 | Existing patched runner proof and cold marker-only writer on candidate | Pending | Pending |
 | Durable pending receipt while the same job is still in progress | Pending | Pending |
 | Final GitHub success, completed encrypted snapshot and publication before push two | Pending | Pending |
+| 50 GiB writer to 51 GiB reader, verified requests, attached device sizes and measured growth in mounted capacity | Pending | Pending |
 | Fresh disk from that snapshot, restored bytes before and after private checkout v6, new commit, no OIDC or save, unchanged publication | Pending | Pending |
 
 Both artifact role routes and checksums, scoped canary reversion, resource
