@@ -87,9 +87,10 @@ stable name. Change the path on the right to move the directory without
 losing the files. A new name starts empty. Removing a mapping leaves its
 data in the snapshot. Use a fresh `KEY` to start over.
 
-The prototype still needs to verify that `${{ github.workspace }}` resolves
-to the task's workspace inside a service declaration. The implicit workspace
-mapping in the first example avoids that expression.
+In the [private GitHub prototype](persistent-volume-proof.md#private-github-checkout-results),
+the patched listener and worker agreed on the value of
+`${{ github.workspace }}` inside this declaration. The Fargate check is
+still outstanding.
 
 Use one marker per job. Destinations must be writable and cannot overlap.
 Choose the workspace, `/home/runner/.cache`, `/home/runner/.npm`,
