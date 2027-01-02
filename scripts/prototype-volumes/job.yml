@@ -1,0 +1,36 @@
+# PROTOTYPE. Only installed on a disposable branch in a private scratch repository.
+name: Volume probe
+on:
+  push:
+    branches: [PROBE_LABEL]
+jobs:
+  build:
+    runs-on: [self-hosted, PROBE_LABEL]
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [one, two]
+    concurrency:
+      group: PROBE_LABEL
+    permissions:
+      contents: read
+      id-token: write
+    services:
+      persistent:
+        image: zeroae/volume:v1
+        env:
+          SAVE: 'true'
+        volumes:
+          - workspace:${{ github.workspace }}
+          - registry:/home/runner/.cargo/registry
+    steps:
+      - name: Check previous build
+        run: node /probe/observe.js before
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          clean: false
+          persist-credentials: false
+          path: .
+      - name: Leave a file for the next job
+        run: node /probe/observe.js after

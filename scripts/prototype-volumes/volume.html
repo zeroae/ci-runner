@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Volume publication · prototype</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#172733,#edf2f8));--line:var(--border,light-dark(#d4dddd,#39404d));--tone:var(--chart-1,light-dark(#086c67,#58cfbb))}
+body{margin:0;color:var(--ink);font:14px/1.45 var(--font-sans,system-ui)}
+main{max-width:730px;margin:auto}h1,h2,p{margin:0 0 9px}h1{font-size:22px;letter-spacing:-.5px}h2{font-size:16px}
+small,.meta{font-size:12px;color:var(--muted-foreground,light-dark(#4b5f69,#a7b6c5))}
+.meta{letter-spacing:1px;font-weight:650;text-transform:uppercase}
+nav,.actions,header{display:flex;flex-wrap:wrap;gap:5px;align-items:center}header{justify-content:space-between;margin-bottom:10px}
+button{font:inherit;font-size:12px;border:1px solid var(--line);background:none;color:inherit;border-radius:6px;padding:6px 8px;cursor:pointer}
+button:hover:not(:disabled),button[aria-pressed=true]{color:var(--tone);border-color:var(--tone)}
+button:disabled{opacity:.48;cursor:default}
+#next{font-weight:650;border-color:var(--tone);color:var(--tone)}
+#state{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+article,section{border:1px solid var(--line);border-radius:var(--radius,10px);padding:14px;min-width:0}
+section{margin:12px 0}article h2{display:flex;justify-content:space-between}
+dl{margin:0 0 12px;display:grid;grid-template-columns:auto 1fr;gap:5px}
+dd{margin:0;text-align:right;font-weight:550}dt{opacity:.75}
+#message{border-left:3px solid var(--tone);padding-left:10px;margin:12px 0;min-height:40px}
+strong,.num{color:var(--tone);font-variant-numeric:tabular-nums}
+#hint{margin:10px 0}#plot{display:grid;grid-template-columns:auto 1fr auto;gap:6px 12px;align-items:center;font-size:13px;margin:12px 0}
+.track{background:color-mix(in srgb,var(--ink) 6%,transparent);border-radius:2px}.bar{height:10px;background:var(--tone);border-radius:2px}
+@media(max-width:490px){#state{grid-template-columns:1fr}section,article{padding:10px}}
+</style>
+<main>
+<div class="meta">Prototype · simulated publication</div>
+<h1>Which build saves the next generation?</h1>
+<p>Two jobs can start from one snapshot. Try changing the order of GitHub success and EBS completion, then see which files the next build gets.</p>
+<section>
+<nav id="scenarios" aria-label="Walkthroughs"></nav>
+<p id="hint"></p>
+<div class="actions"><button id="next"></button><button id="reset">Restart</button><small id="progress"></small></div>
+</section>
+<header><strong id="head"></strong><small id="held"></small></header>
+<div id="state"></div>
+<p id="message" aria-live="polite"></p>
+<small>Try any action on either job to explore another order. An early or repeated request cannot publish a second generation.</small>
+<section>
+<div class="meta">Measured locally · Linux arm64 · two CPUs</div>
+<h2>How much time could a restore save?</h2>
+<p>Median compile time for Zstandard 1.5.7 across three builds of each kind.</p>
+<div id="plot"></div>
+<small>The unchanged build saved 6.70 seconds of compilation against an empty volume. Disk copies, GitHub scheduling, Fargate startup and EBS waits are outside these measurements.</small>
+</section>
+</main>
+<script>
+// Pure model. A generation number only advances on an eligible publication.
+const job=()=>({phase:'Idle',base:null,git:'—',disk:'—'})
+function initial(){return {head:42,by:'previous build',A:job(),B:job(),message:'Generation 42 is available. Start a job or follow the walkthrough.'}}
+function change(previous,action){
+ const s=structuredClone(previous), [name,op]=action.split(' '), j=s[name]
+ const waiters=['A','B'].filter(k=>s[k].phase==='Waiting')
+ const start=t=>Object.assign(t,{phase:'Restoring',base:s.head,git:'Running'})
+ const say=text=>{s.message=text;return s}
+ if(op==='start'||op==='wait'){
+   if(j.phase!=='Idle')return say('Each job starts once. Restart the walkthrough for another pair.')
+   if(op==='wait' && [s.A,s.B].some(t=>t.phase==='Saving')){
+     j.phase='Waiting';return say(name+' is waiting for the pending save before launching its task.')
+   }
+   start(j);return say(name+' holds generation '+s.head+' while the private copy restores.')
+ }
+ if(op==='timeout'&&j.phase==='Waiting'){j.phase='Timed out';return say('The wait expired. Setup failed before the task launched.')}
+ if(op==='restore'&&j.phase==='Restoring'){j.phase='Building';return say(name+' has a private writable copy. The original snapshot can be released.')}
+ if(op==='save'){
+   if(j.disk!=='—')return say('Duplicate save ignored. Each job attempt gets one snapshot request.')
+   if(j.phase!=='Building')return say('Finish restoring before requesting a snapshot.')
+   j.phase='Saving';j.disk='Pending';return say(name+' registered a pending save. It still needs GitHub success and a completed snapshot.')
+ }
+ if(j.phase!=='Saving')return say('This job has no pending save. Its result cannot change the published generation.')
+ if(op==='success'||op==='failure'){
+   if(j.git!=='Running')return say('GitHub already reported the job result.')
+   j.git=op==='success'?'Success':'Failed'
+ }else if(op==='ready'||op==='error'){
+   if(j.disk!=='Pending')return say('EBS already reported a result.')
+   j.disk=op==='ready'?'Completed':'Error'
+ }else return say('That action does not apply at this stage.')
+ if(j.git==='Failed'||j.disk==='Error'){
+   j.phase='Discarded'
+   s.message=(j.git==='Failed'?'GitHub reported failure.':'EBS failed. Warn the workflow author.')+' Generation '+s.head+' stays available.'
+ }else if(j.git!=='Success'||j.disk!=='Completed'){
+   return say(j.git==='Success'?'GitHub released the group. A waiting job can now see the pending save.':'The snapshot is complete. Publication still needs GitHub success.')
+ }else if(j.base!==s.head){
+   j.phase='Discarded';s.message='Another job already published. Discard '+name+'’s stale copy and keep its successful job result.'
+ }else{
+   s.head++;s.by='job '+name;j.phase='Published';s.message=name+' published generation '+s.head+'. Readers already restoring the old snapshot can finish.'
+ }
+ for(const id of waiters){start(s[id]);s.message+=' '+id+' now restores generation '+s.head+'.'}
+ return s
+}
+</script>
+<script>
+const ops={start:'Start',wait:'Start with wait',restore:'Finish restore',save:'Request save',success:'GitHub success',failure:'GitHub failure',ready:'EBS complete',error:'EBS error',timeout:'Wait expires'}
+const first=['A start','A restore','A save','A success','B wait']
+const walks=[
+ ['Serialized','A finishes first. B waits for the snapshot after GitHub releases the group.',[...first,'A ready','B restore']],
+ ['Two writers','B holds the older snapshot while A publishes. Can B overwrite A?',['A start','A restore','B start','A save','A save','A ready','A success','B restore','B save','B success','B ready']],
+ ['Failed job','An OIDC token proves identity. See why the final job result matters.',['A start','A restore','A save','A ready','A failure','B start']],
+ ['EBS error','A successful build loses its save. B can still use the last good snapshot.',[...first,'A error','B restore']],
+ ['Timeout','A pending save outlasts the launch budget. B fails setup.',[...first,'B timeout','A ready']]
+]
+const $=id=>document.getElementById(id)
+const caption=a=>{const [id,op]=a.split(' ');return id+' · '+ops[op]}
+let s,index,step
+function reset(i){
+ index=i;step=0;s=initial()
+ $('scenarios').innerHTML=walks.map(([title],n)=>'<button aria-pressed="'+(i===n)+'" onclick="reset('+n+')">'+title+'</button>').join('')
+ $('hint').textContent=walks[i][1];render()
+}
+function play(action,guided){s=change(s,action);step=guided?step+1:-1;render()}
+function render(){
+ const actions=walks[index][2]
+ $('head').textContent='Generation '+s.head+' · '+s.by
+ const held=['A','B'].filter(k=>s[k].phase==='Restoring').map(k=>k+' holds '+s[k].base)
+ $('held').textContent=held.join(' · ')||'No restore in progress'
+ $('state').innerHTML=['A','B'].map(id=>{
+  const j=s[id]
+  return '<article><h2>Job '+id+' <strong>'+j.phase+'</strong></h2><dl><dt>Started from</dt><dd>'+(j.base??'—')+'</dd><dt>GitHub</dt><dd>'+j.git+'</dd><dt>Snapshot</dt><dd>'+j.disk+'</dd></dl><div class="actions">'+Object.entries(ops).map(([k,v])=>'<button data-job="'+id+' '+k+'">'+v+'</button>').join('')+'</div></article>'
+ }).join('')
+ $('message').textContent=s.message
+ $('next').textContent=actions[step]?caption(actions[step]):step<0?'Exploring freely':'Walkthrough complete'
+ $('next').disabled=!actions[step]
+ $('progress').textContent=step<0?'':step+' of '+actions.length
+}
+$('next').onclick=()=>play(walks[index][2][step],true)
+$('reset').onclick=()=>reset(index)
+$('state').onclick=e=>{if(e.target.dataset.job)play(e.target.dataset.job,false)}
+$('plot').innerHTML=[['No volume',7114],['Empty volume',6953],['Restored',249],['One edit',607]].map(([label,ms])=>'<span>'+label+'</span><div class="track"><div class="bar" style="width:'+ms/71.14+'%"></div></div><span class="num">'+(ms/1000).toFixed(3)+' s</span>').join('')
+reset(0)
+</script>
+</html>
