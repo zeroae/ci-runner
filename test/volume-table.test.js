@@ -281,6 +281,14 @@ test('a sweep retries a confirmed restore at takeover time after the launcher ex
     calls++;
     throw new Error('transient failure before commit');
   };
+  let interrupted = false;
+  catalog.transactWrite = async (i) => {
+    if (!interrupted && i.TransactItems[0].Update?.Key.pk === guard) {
+      interrupted = true;
+      throw new Error('first recovery write could not reach the catalog');
+    }
+    return transactWrite(i);
+  };
   await reader.launch();
   const outcome = reader.logs.find((l) => l.handoff);
   assert.equal(outcome.handoff, 'taken over');
@@ -289,6 +297,7 @@ test('a sweep retries a confirmed restore at takeover time after the launcher ex
   assert.equal((await read(destination)).expiresAt, expiresAt);
   assert.equal((await read(guard))?.readers?.size, 1);
   const expiry = Date.parse(reader.github.job.steps[0].started_at) + 7 * 86400e3;
+  assert.equal((await read(guard)).expiresAt, expiry);
   const broker = volumeBroker(reader);
   reader.ecs.tasks.clear();
   catalog.update = update;

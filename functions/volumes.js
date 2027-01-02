@@ -109,8 +109,8 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
   });
 
   // A busy reader set says nothing about whether a generation changed.
-  // Retry only confirmed contention on selection. Refresh and release
-  // are idempotent, so a transient failure there can also be retried.
+  // Retry only confirmed contention on selection. Refresh, recording
+  // takeover and release are idempotent, so a lost reply is safe there.
   async function retry(operation, selecting = false) {
     for (const delay of [50, 150, 0]) {
       try {
@@ -119,7 +119,7 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
         const reasons = error.CancellationReasons?.filter((r) => r.Code !== 'None');
         const conflict = error.name === 'TransactionConflictException' || (error.name === 'TransactionCanceledException'
           && reasons?.length && reasons.every((r) => r.Code === 'TransactionConflict'));
-        if (selecting && !conflict) throw error;
+        if ((selecting || error.name === 'TransactionCanceledException') && !conflict) throw error;
         if (!delay || !canRetry() || error.name === 'ConditionalCheckFailedException') throw error;
         await sleep(delay);
         if (!canRetry()) throw error;
@@ -225,7 +225,7 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
         ExpressionAttributeNames: { '#destination': 'destination', '#generation': 'generation' },
         ExpressionAttributeValues: { ':destination': destination, ':generation': generation, ':expiry': expiry, ':runner': name },
       };
-      await retry((ms) => catalog.transactWrite({ TransactItems: [{ Update: record }] }, ms), true);
+      await retry((ms) => catalog.transactWrite({ TransactItems: [{ Update: record }] }, ms));
       throw error;
     }
   }
