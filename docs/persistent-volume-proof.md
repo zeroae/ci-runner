@@ -7,8 +7,10 @@ and [workflow guide](persistent-volumes.md) describe the implementation
 on this branch. Follow the [rollout procedure](runbook.md#prove-a-private-workspace)
 before enabling it.
 
-**Local checks.** With the implementation at `9cf0b28`, the example
-workflows passed actionlint 1.7.12. Their labels and declarations went
+**Local checks.** At `0e70621`, the patched runner files for upstream
+`2.339.1` give candidate `2.339.1-9ef516219aa2`. Recheck the release and
+version before deployment. The example workflows passed actionlint
+1.7.12. Their labels and declarations went
 through the webhook and launcher handlers with a fake listener and
 GitHub and AWS adapters. The runner-only example requested 100 GiB and
 the mixed example requested the default 50 GiB.
@@ -18,12 +20,17 @@ and worker hook ran with synthetic worker input and a temporary filesystem
 mounted at the checkout. Checkout v6 (`d23441a`) fetched the requested
 commit from a local Git remote. The mixed example served a file from the
 ordinary `workspace` volume and returned HTTP 404 for the file in the
-checkout. This checks the scripts and file separation locally. The
-listener, worker and EBS mount still need to run together on Fargate.
+checkout. A stand-in listener saw the diagnostic stdout flag unset with
+a marker and preserved without one. Startup exited with code 78 for a
+missing or occupied mount or a layout mismatch. The actual listener, worker and
+EBS mount still need to run together on Fargate.
 
 The handler and process tests cover setup refusals, version mismatches,
 capacity retries, cancellation and deferred cleanup, including stopping
-tasks and incomplete lookups. Template tests check IAM scope.
+tasks and incomplete lookups. With a synthetic disk and fake clock, the
+sweeper deferred deletion at 20 minutes after creation and requested it
+at 21 minutes with no attachments or live attempts. Template tests check
+IAM scope.
 
 **Still to verify live.** Run both examples and cold repeats on each
 capacity and architecture through the shared webhook and queue. Record

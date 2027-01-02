@@ -1035,9 +1035,9 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
   another's values nor the runner's entry. That entry holds the assignment, so
   the job's secrets and its `env:` definitions too: whoever may read it reads them
   all. The launcher writes a value nowhere else but in the patched runner's
-  private folder. The task's runner prints the plain ones to its log, with secrets
-  as `***` (see `RunnerTaskLogGroup`); what a service itself prints goes to its own
-  log stream, unmasked.
+  private folder. Without a volume marker, the runner logs the assignment
+  with plain values visible and secrets masked as `***` (see `RunnerTaskLogGroup`).
+  What a service itself prints goes to its own log stream, unmasked.
   The whole secret holds at most 65,536 bytes; a job over that is failed with a
   message that says how much of it is `env:`. So is one whose template is over the
   51,200 bytes a call may carry, or whose task definition is over ECS's 65,536. The
@@ -1613,8 +1613,12 @@ permission for this disk.
    same request with the same client token.
 5. Before resuming the job, `start.py` verifies the real mount, gives
    the runner ownership, sets mode `0700` and checks for an empty, writable
-   directory. The runner configuration, assignment, temporary files and
-   siblings of the checkout stay on task storage. The hook compares the
+   directory. If the layout or mount check fails, `start.py` exits with
+   code 78. On success it unsets `ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT`
+   before starting the listener so the worker's assignment stays out of
+   the task log.
+   The runner configuration, assignment, temporary files and siblings of
+   the checkout stay on task storage. The hook compares the
    worker's marker and `GITHUB_WORKSPACE` with the private settings in
    `handoff/workspace.json`. A mismatch fails setup. The marker keeps an
    empty port slot so subsequent services get their own ports.

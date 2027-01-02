@@ -1270,9 +1270,10 @@ with the build, and verify the live permissions and parameters.
 3. Before checkout verify the working directory equals the physical
    `GITHUB_WORKSPACE`, a runner-owned, writable, empty mount distinct from
    its parent and `RUNNER_TEMP`. Verify `CI_RUNNER_VERSION`, `runner.arch`
-   and `uname -m`. Check checkout v6 fetched `GITHUB_SHA`. Leave a test
-   file on the workspace and check isolation in both directions with the
-   sidecar. On repeat require an empty directory and a different disk ID.
+   and `uname -m`. Check that `ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT` is unset
+   without printing the environment. Check checkout v6 fetched `GITHUB_SHA`.
+   Leave a test file on the workspace and check isolation in both directions
+   with the sidecar. On repeat require an empty directory and a different disk ID.
 4. Match each GitHub job ID with the webhook's `enqueued` and the queue
    launcher's `taken over` [log lines](#read-the-logs). Check the candidate
    version and task ARN. While it runs, compare the task's actual
@@ -1290,9 +1291,14 @@ with the build, and verify the live permissions and parameters.
 | Missing `ci-services`, duplicate marker, unsupported field, `SAVE` or `SIZE` refusal | Follow the [workflow guide](persistent-volumes.md#if-setup-fails). A marker refusal by the launcher precedes the job stack. Share the field name alone. |
 | Launcher does not support the marker | The new listener needs a launcher that sets `CI_WORKSPACE_VERSION=1`. Check the deployed code. |
 | Patched runner did not report the expected workspace | Check the version the launcher selected and the repository path. An older listener omits the path. With both components old, the launcher can try to pull the marker image. |
-| Layout mismatch, mount missing, directory occupied or unwritable | Check the task definition, EBS attachment and runner startup diagnostics. The checkout itself must be an empty mount. Keep the guard in place. |
+| Workspace setup failed before takeover | On a marked job, runner exit 78 tells the launcher to suggest checking the mount, ownership and versions. Check the task definition, EBS attachment and runner startup error. The checkout itself must be an empty, writable mount. Keep the guard in place. |
 | Marker or workspace differs from the task | Check the worker's archive version, service order and injected environment variable names. The hook checks evaluated settings and the physical path before steps. Keep values private. |
 | Volume creation or deletion denied | Check the role trust, boundary, pass-role conditions and the failing operation in CloudTrail. Keep the infrastructure role through deprovisioning. |
+
+Exit 78 from a sidecar or an unmarked runner has no special meaning here.
+For marked jobs the runner keeps the assignment out of the task log.
+Setup errors still reach that log. Keep local `_diag` files, any debug
+uploads and unmasked service logs private.
 
 ### Roll back and hand off
 
@@ -1327,17 +1333,25 @@ The [sweeper](stack.md#the-sweeper) checks for abandoned disks every 10 minutes,
 even after the job stack is gone.
 
 1. List this stack's workspace disks. EC2 runner root disks also carry the stack
-   tag. Check for exactly one of each ownership tag, including the runner name.
+   tag. Check for exactly one of each ownership tag, including the runner
+   name. A second spelling with different capitalization also disqualifies
+   the disk.
 
    ```bash
    $AWS ec2 describe-volumes --filters Name=tag:ci-runner:stack,Values=ci-runner \
-     Name=tag:ci-runner:purpose,Values=workspace --output json \
-     --query "Volumes[].{Id:VolumeId,State:State,Created:CreateTime,Attachments:length(Attachments),Owner:Tags[?Key=='ci-runner:stack'||Key=='ci-runner:purpose'||Key=='ci-runner:runner']}"
+     Name=tag:ci-runner:purpose,Values=workspace --output json |
+     jq '[.Volumes[] | {Id: .VolumeId, State, Created: .CreateTime,
+          Attachments: (.Attachments | if type == "array" then length else null end),
+          Owner: [.Tags[] | select(.Key | ascii_downcase |
+            IN("ci-runner:stack", "ci-runner:purpose", "ci-runner:runner"))]}]'
    ```
 
-2. For `ci-runner-<UTC stamp>-<job id>`, check all attempts in the job's task
-   family, including those already told to stop. Set `RUNNER` to the runner
-   tag from step 1 and compare it with both the task tag and `startedBy`.
+2. Check the runner tag `ci-runner-<UTC stamp>-<job id>`. The stamp must be
+   a valid UTC `YYYYmmddHHMMSS` no later than the disk's EC2 `CreateTime`.
+   The ID must be a positive safe integer (at most 9007199254740991)
+   with no leading zeros. Set `RUNNER` to that tag and check all attempts,
+   including those already told to stop. The task tag must match `RUNNER`
+   and `startedBy` must match `FAMILY`.
 
    ```bash
    FAMILY="ci-runner-job-${RUNNER#ci-runner-}"
@@ -1352,12 +1366,14 @@ even after the job stack is gone.
    ```
 
 3. Look for the disk ID in the log. `deferred` gives the reason. Wait until
-   the disk is over 20 minutes old, `available` with zero attachments, and
-   every matching task has reached `lastStatus=STOPPED` or no attempt is
-   listed. A stop request alone leaves a task running or deprovisioning.
-   Any live task in the cluster with a missing or ambiguous runner tag defers
-   all disk deletions. For uncertain ownership or an incomplete task lookup,
-   leave the disk alone and check the launch tags and ECS lookup errors.
+   more than 20 minutes have passed since `CreateTime`, the disk is
+   `available` with zero attachments, and every matching task has reached
+   `lastStatus=STOPPED` or no attempt is listed. A stop request alone
+   leaves a task running or deprovisioning.
+   Any live task in the cluster with a missing, invalid or ambiguous runner
+   tag or a conflicting `startedBy` defers all disk deletions. An incomplete
+   ECS task list or description fails the sweep before disk or job stack
+   deletion. Leave the disk alone and check launch tags and ECS lookup errors.
    Never retag a disk to make it eligible.
 4. `deleting workspace disk` and `reclaimed` mean EC2 accepted the request.
    `already gone` means another deletion won the race. For `not deleted`
@@ -1367,9 +1383,12 @@ even after the job stack is gone.
    sweep checks ownership and task state again before retrying.
 
 **Scheduled recovery proof.** Only within the [agreed scope](#prove-a-private-workspace),
-create one dedicated blank encrypted gp3 disk with the three ownership
-tags at creation and a unique test tag. Use a fresh synthetic runner
-name in the expected format with no matching task. Keep it detached.
+create one dedicated blank, encrypted 1 GiB gp3 disk with the three ownership
+tags at creation and a unique test tag. Use a synthetic UTC stamp from
+before any real launch and a fresh random ID meeting the rules above.
+Confirm there is no matching registration, job, stack, task or disk.
+Save one request with a unique client token and reuse it unchanged if
+the response is uncertain. Keep the disk detached.
 Track only that disk ID. Observe `deferred: launch window` on a normal
 scheduled sweep, then the deletion after 20 minutes. Confirm the sweeper
 role in CloudTrail and the disk's disappearance. Never trigger a manual
