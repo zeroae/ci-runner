@@ -12,7 +12,7 @@ function bootstrap(t) {
   return JSON.parse(gunzipSync(Buffer.from(JSON.parse(t.secrets.at(-1)).runner, 'base64')));
 }
 
-function resume(t, mount = () => {}) {
+function resume(t, mount = () => {}, capacityGiB = t.ecs.requests.at(-1).volumeConfigurations[0].managedEBSVolume.sizeInGiB) {
   const runner = JSON.parse(t.templates[0]).Resources.TaskDefinition.Properties.ContainerDefinitions[0];
   const layout = JSON.parse(runner.Environment.find((e) => e.Name === 'SERVICE_LAYOUT').Value);
   const data = bootstrap(t);
@@ -23,7 +23,7 @@ function resume(t, mount = () => {}) {
     mount(data.workspace, root);
     fs.writeFileSync(path.join(root, 'bin/mountpoint'), `#!/bin/sh\ntest "$3" = "${dir}"\n`, { mode: 0o755 });
     return gzipSync(JSON.stringify(data)).toString('base64');
-  }, layout, path.basename(t.marker.workspace));
+  }, layout, path.basename(t.marker.workspace), capacityGiB);
   task.prepare = (env = {}, marker = t.marker) => prepare(task, [
     { image: marker.image, environmentVariables: marker.env ?? {} },
   ], task.workspace, env);

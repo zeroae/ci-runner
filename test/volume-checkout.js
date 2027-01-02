@@ -90,11 +90,16 @@ test('checkout v6 fetches the new commit after a rename, keeping ignored product
   for (const job of [556, 557]) {
     const t = volumeJob({ catalog, repo, sha, job, check: job, runner: job, start: writer.now() + 86400e3 });
     t.ec2.snapshots.set(snapshot, broker.snapshots[0]);
-    t.marker.env.SIZE = '51';
+    if (job === 556) t.marker.env.SIZE = '51';
     await t.launch();
     const disk = t.ecs.requests[0].volumeConfigurations[0].managedEBSVolume;
     assert.equal(disk.snapshotId, snapshot);
-    assert.equal(disk.sizeInGiB, 51);
+    assert.equal(disk.sizeInGiB, job === 556 ? 51 : 50);
+    if (job === 556) {
+      const undersized = resume(t, undefined, 50);
+      assert.equal(undersized.status, 78);
+      assert.match(undersized.stderr, /filesystem is smaller/);
+    }
     const reader = resume(t, ({ path }) => fs.cpSync(copies.get(disk.snapshotId), path, { recursive: true }));
     assert.equal(reader.status, 3, reader.stderr);
     const hook = reader.prepare();
