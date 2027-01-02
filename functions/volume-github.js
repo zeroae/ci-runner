@@ -1,7 +1,7 @@
 'use strict';
 // The broker and publisher each need a fresh GitHub view of this attempt.
 const crypto = require('node:crypto');
-const { matchesJob } = require('./volumes.js');
+const { matchesJob, matchesWorkflow } = require('./volumes.js');
 const API = 'https://api.github.com';
 const b64u = (s) => Buffer.from(s).toString('base64url');
 
@@ -32,11 +32,7 @@ function createJobReader({ secret, fetch, now }) {
     const [repo, run, job] = await Promise.all([
       read(''), read(`/actions/runs/${row.run_id}/attempts/${row.run_attempt}`), read(`/actions/jobs/${row.job_id}`),
     ]);
-    if (repo.id !== Number(row.repository_id) || repo.full_name !== row.repo || repo.private !== true
-      || repo.visibility !== 'private' || repo.default_branch !== row.default_branch) return;
-    if (run.id !== Number(row.run_id) || run.run_attempt !== Number(row.run_attempt) || run.head_sha !== row.head_sha
-      || run.event !== 'push' || run.head_branch !== row.default_branch || run.repository?.id !== repo.id
-      || run.repository.full_name !== row.repo || run.repository.private !== true) return;
+    if (!matchesWorkflow(row, row.default_branch, repo, run)) return;
     if (matchesJob(row, job) && job.head_branch === row.default_branch) return job;
   };
 }

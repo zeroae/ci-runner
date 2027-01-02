@@ -8,6 +8,7 @@ const { RETENTION_MS, readVolume } = require('./volumes.js');
 // Count from the broker's claim, including time spent waiting for EC2 to
 // show the snapshot or an invocation to finish registering its identity.
 const RECOVERY_MS = 30 * 60e3;
+const ATTEMPT_KEY = /^attempt(\/[1-9]\d*){4}$/;
 
 function createHandler(deps) {
   const { env, catalog, ec2, now, log } = deps;
@@ -108,7 +109,7 @@ function createHandler(deps) {
         ExpressionAttributeNames: { '#state': 'state' }, ExpressionAttributeValues: { ':state': state },
       });
       await Promise.all(page.Items.map(async ({ pk }) => {
-        if (!/^attempt(\/[1-9]\d*){4}$/.test(pk)) return;
+        if (!ATTEMPT_KEY.test(pk)) return;
         try {
           await check(pk);
         } catch {

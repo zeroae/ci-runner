@@ -2,7 +2,7 @@
 const { ownedSnapshot, findClaim } = require('./volume-snapshots.js');
 const { releaseSlot } = require('./volume-quota.js');
 
-const attemptKey = /^attempt(\/[1-9]\d*){4}$/;
+const ATTEMPT_KEY = /^attempt(\/[1-9]\d*){4}$/;
 const historyKey = /^history\/[1-9]\d*\/[a-f0-9]{64}$/;
 const snapshotId = /^snap-[a-f0-9]+$/;
 
@@ -139,7 +139,7 @@ async function sweepCatalog({ catalog, ec2, env, now, log, launchTime, live, lau
   // A single EC2 failure must not strand all the later attempts.
   let failed = false;
   for (const row of rows.values()) {
-    if (attemptKey.test(row.pk)) {
+    if (ATTEMPT_KEY.test(row.pk)) {
       try {
         if (['launching', 'active', 'ended'].includes(row.state)) await forget(row);
         if (['published', 'abandoned'].includes(row.state)

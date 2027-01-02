@@ -218,7 +218,7 @@ test('interruption around recovery, publication or rejection leaves one durable 
   }
 });
 
-test('a lost job, Spot reclaim or unverifiable replacement times out with the last publication still readable', async () => {
+test('a cancellation or missing evidence after a Spot reclaim leaves the last publication readable', async () => {
   const first = await writer();
   await first.save();
   first.finish();
@@ -232,13 +232,14 @@ test('a lost job, Spot reclaim or unverifiable replacement times out with the la
   const replacements = [lost, reclaimed, unknown, unfinished];
   for (const t of replacements) assert.equal((await t.save()).state, 'pending');
   for (const snapshot of first.snapshots.slice(1, 4)) snapshot.State = 'completed';
-  Object.assign(reclaimed.task, { lastStatus: 'STOPPED', stopCode: 'SpotInterruption' });
+  // The publisher sees GitHub's cancellation or lack of final success.
+  // Neither a task stop code nor a notifier event decides publication.
   reclaimed.finish('cancelled');
-  lost.ecs.tasks.clear();
   unknown.github.fetch = async () => { throw new Error('ghs_private-response'); };
   unfinished.finish();
   await first.publish();
   assert.equal(reclaimed.attempt().state, 'abandoned');
+  assert.ok(first.logs.some((l) => l.attempt === reclaimed.attempt().pk && l.reason === 'job_unsuccessful'));
   assert.equal(unknown.attempt().state, 'pending');
   assert.equal(lost.attempt().state, 'pending');
   assert.equal(unfinished.attempt().state, 'pending');

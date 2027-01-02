@@ -24,6 +24,15 @@ function matchesJob(row, job) {
     && job.check_run_url === `https://api.github.com/repos/${row.repo}/check-runs/${row.check_run_id}`;
 }
 
+// The launcher, broker and publisher each fetch their own GitHub evidence.
+function matchesWorkflow(row, branch, repo, run) {
+  return repo?.id === Number(row.repository_id) && repo.full_name === row.repo && repo.default_branch === branch
+    && repo.private === true && repo.visibility === 'private'
+    && run?.id === Number(row.run_id) && run.run_attempt === Number(row.run_attempt) && run.head_sha === row.head_sha
+    && run.event === 'push' && run.head_branch === branch && run.repository?.id === repo.id
+    && run.repository.full_name === row.repo && run.repository.private === true;
+}
+
 function destinationOf(row, queued, assignment, marker, { repository, run }) {
   const branch = queued.default_branch;
   const ref = 'refs/heads/' + branch;
@@ -32,11 +41,7 @@ function destinationOf(row, queued, assignment, marker, { repository, run }) {
   if (!branch || typeof branch !== 'string' || branch !== assignment.default_branch || branch !== queued.head_branch
     || assignment.event_name !== 'push' || assignment.ref !== ref || assignment.event_ref !== ref
     || assignment.after !== row.head_sha) return null;
-  if (!repository || repository.id !== queued.repository_id || repository.full_name !== row.repo
-    || repository.default_branch !== branch || repository.private !== true || repository.visibility !== 'private') return null;
-  if (!run || run.id !== Number(row.run_id) || run.run_attempt !== queued.run_attempt || run.head_sha !== row.head_sha
-    || run.event !== 'push' || run.head_branch !== branch || run.repository?.id !== repository.id
-    || run.repository.full_name !== row.repo || run.repository.private !== true) return null;
+  if (!matchesWorkflow(row, branch, repository, run)) return null;
   if (typeof run.path !== 'string' || !/^\.github\/workflows\/[^/]+\.ya?ml$/.test(run.path)
     || assignment.workflow_ref !== `${row.repo}/${run.path}@${ref}`
     || typeof assignment.job !== 'string' || !/^[A-Za-z_][\w-]*$/.test(assignment.job)) return null;
@@ -247,4 +252,4 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
   };
 }
 
-module.exports = { RETENTION_MS, volumeLaunch, attemptKey, matchesJob, readVolume };
+module.exports = { RETENTION_MS, volumeLaunch, attemptKey, matchesJob, matchesWorkflow, readVolume };
