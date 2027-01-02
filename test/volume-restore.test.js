@@ -3,11 +3,41 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { gunzipSync } = require('node:zlib');
 const { volumeJob } = require('./volume-job.js');
+const { archive } = require('./patched-runner.js');
+const { bootstrap, resume } = require('./volume-worker.js');
 
 const attempt = 'attempt/123/444/2/988';
 const snapshot = 'snap-0123456789abcdef0';
 const disk = (request) => request.volumeConfigurations[0].managedEBSVolume;
 const workspace = (secret) => JSON.parse(gunzipSync(Buffer.from(JSON.parse(secret).runner, 'base64'))).workspace;
+
+const diskOnly = '2.339.1-9ef516219aa2';
+const current = '2.339.1-aef1ae95ac8f';
+
+function runnerBucket() {
+  const pointers = { live: diskOnly, candidate: current };
+  return {
+    pointers,
+    async get(key) {
+      if (key in pointers) return pointers[key];
+      if (key === 'candidate') throw Object.assign(new Error('missing'), { name: 'NoSuchKey' });
+      assert.ok([diskOnly, current].some((version) => key === `versions/${version}/launcher.tar.gz`));
+      return archive;
+    },
+    has: async () => true,
+    link: async (key) => `https://signed.example/${key}`,
+  };
+}
+
+test('a #121 report with v2 assignment evidence cannot select a history or start a task', async () => {
+  const t = volumeJob({ s3: runnerBucket() });
+  delete t.marker.workspaceVersion;
+  await t.launch();
+  assert.deepEqual(t.catalog.reads, []);
+  assert.equal(t.catalog.items.size, 0);
+  assert.match(t.logs.find((l) => l.handoff)?.why, /workspace/i);
+  assert.deepEqual([t.templates, t.secrets, t.ecs.requests], [[], [], []]);
+});
 
 // Seed the same public history a previous job selected, then launch a
 // different job from the renamed repository.
@@ -22,6 +52,59 @@ async function reader(options = {}) {
   t.ec2.snapshots.set(snapshot, { SnapshotId: snapshot, State: 'completed', VolumeSize: 73, Encrypted: true });
   return { ...t, head };
 }
+
+test('a live #121 disk stays private through a v2 canary restore, candidate cleanup and a capacity retry', async () => {
+  const s3 = runnerBucket();
+  const canary = 'renamed';
+  const candidate = await reader({ s3, canary, writer: true });
+  const live = volumeJob({ s3, canary, id: 321, job: 557, check: 989, arch: 'arm64', capacity: 'ci-fargate-spot' });
+  delete live.plan.report.assignment;
+  delete live.marker.workspaceVersion;
+  live.marker.env.SIZE = '117';
+  live.plan.report.services.push({ id: 'cache', image: 'redis', ports: [], settings: [], volumes: ['workspace:/data'] });
+  // Keep the live listener holding its job until the candidate has taken
+  // over. Lose the first reply, then replace the unplaced task after promotion.
+  const { runTask } = live.ecs;
+  live.ecs.runTask = async (input) => {
+    const reply = await runTask(input);
+    if (live.ecs.requests.length === 1) {
+      await candidate.launch();
+      delete s3.pointers.candidate;
+      s3.pointers.live = current;
+      Object.assign(live.ecs.tasks.get(reply.tasks[0].taskArn), {
+        lastStatus: 'STOPPED', desiredStatus: 'STOPPED', stopCode: 'SpotInterruption',
+      });
+      throw new Error('connection reset');
+    }
+    return reply;
+  };
+  await live.launch();
+
+  assert.equal(candidate.logs.find((l) => l.handoff)?.version, current);
+  assert.equal(candidate.logs.find((l) => l.handoff)?.handoff, 'taken over');
+  assert.equal(bootstrap(candidate).archive, `https://signed.example/versions/${current}/task.tar.gz`);
+  assert.equal(disk(candidate.ecs.requests[0]).snapshotId, snapshot);
+  assert.equal(bootstrap(candidate).workspace.save.attempt, attempt);
+  assert.equal(live.logs.find((l) => l.handoff)?.handoff, 'taken over');
+  assert.equal(live.logs.find((l) => l.handoff)?.version, diskOnly);
+  assert.deepEqual(live.catalog.reads, []);
+  assert.equal(live.catalog.items.size, 0);
+  assert.equal(live.secrets.length, 1);
+  assert.equal(bootstrap(live).archive, `https://signed.example/versions/${diskOnly}/task-arm64.tar.gz`);
+  assert.deepEqual(bootstrap(live).workspace, { path: live.marker.workspace, env: { SAVE: 'false', SIZE: '117' } });
+  const [first, repeated, replacement] = live.ecs.requests;
+  assert.deepEqual(repeated, first);
+  assert.notEqual(replacement.clientToken, first.clientToken);
+  assert.deepEqual(replacement, { ...first, clientToken: replacement.clientToken });
+  assert.equal(disk(first).sizeInGiB, 117);
+  assert.equal(disk(first).encrypted, true);
+  assert.equal(disk(first).snapshotId, undefined);
+  const { ContainerDefinitions: containers } = JSON.parse(live.templates[0]).Resources.TaskDefinition.Properties;
+  assert.deepEqual(containers.map((c) => c.Name), ['runner', '0-volumes', 'cache']);
+  assert.deepEqual(containers.filter((c) => c.MountPoints.some((m) => m.SourceVolume === 'workspace')).map((c) => c.Name), ['runner']);
+  // The v2 startup script must reject a v1 bootstrap if the task archives get crossed.
+  assert.equal(resume(live).status, 78);
+});
 
 test('both Fargate capacities and architectures restore the published disk to the current checkout while a save is pending', async () => {
   for (const capacity of ['ci-fargate', 'ci-fargate-spot']) for (const arch of ['x64', 'arm64']) {

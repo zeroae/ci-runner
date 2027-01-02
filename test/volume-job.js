@@ -190,6 +190,7 @@ function fakeCatalog() {
 }
 
 function volumeJob({ catalog = fakeCatalog(), writer = false, repo = 'zeroae/app', id = 123, branch = 'main', arch = 'x64',
+  s3, canary = '',
   capacity = 'ci-fargate', cpu = 2, workflow = 'build.yml', jobId = 'compile', markerId = 'disk',
   start = Date.parse('2027-01-01T12:00:00Z'), runId = 444, attempt = 2, job = 555, check = 987, runner = 77, sha = 'a'.repeat(40) } = {}) {
   const tmp = temp('volume-');
@@ -274,7 +275,7 @@ function volumeJob({ catalog = fakeCatalog(), writer = false, repo = 'zeroae/app
     },
   };
   const launchServiceJob = createServices({
-    catalog, ec2, ecs, env, tmp, now,
+    catalog, ec2, ecs, env: { ...env, CANARY_REPO: canary }, tmp, now,
     sleep: async (ms) => {
       const events = saw();
       if (!events || !fs.existsSync(file('ready')) || (fs.existsSync(file('failed')) && !events.includes('failed '))) {
@@ -283,7 +284,7 @@ function volumeJob({ catalog = fakeCatalog(), writer = false, repo = 'zeroae/app
       clock += ms;
       await new Promise((r) => setImmediate(r));
     },
-    s3: { get: async (key) => key === 'live' ? '2.339.1-0123456789ab' : archive, has: async () => true, link: async () => 'https://signed.example' },
+    s3: s3 ?? { get: async (key) => key === 'live' ? '2.339.1-0123456789ab' : archive, has: async () => true, link: async () => 'https://signed.example' },
     cloudformation: {
       createStack: async (i) => { templates.push(i.TemplateBody); },
       describeStacks: async () => ({ Stacks: [{ StackStatus: 'CREATE_COMPLETE', Outputs: [

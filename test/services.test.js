@@ -712,6 +712,105 @@ const [V1, V2, V3] = [VERSION, '2.340.0-ba9876543210', '2.341.0-00112233aabb'];
 const published = (t) => { for (const v of [V1, V2, V3]) t.objects[`versions/${v}/launcher.tar.gz`] = archive; return t; };
 const CANARY = { repo: 'zeroae/canary' };
 
+// From OnlyACompatibleLauncherGetsTheEvaluatedWorkspace at 565089e,
+// with this test repo's name. The listener reports no protocol number.
+const PRIVATE_DISK = '2.339.1-9ef516219aa2';
+const freshMarker = {
+  id: 'disk', image: 'zeroae/volume:v1', ports: [], settings: [],
+  workspace: '/home/runner/_work/app/app', env: { SAVE: 'false' },
+};
+
+function diskRelease(options) {
+  const t = setup(options);
+  t.objects.live = PRIVATE_DISK + '\n';
+  t.objects[`versions/${PRIVATE_DISK}/launcher.tar.gz`] = archive;
+  return t;
+}
+
+test('the #121 listener gets protocol 1 and its own task gets only the private disk settings', async () => {
+  const t = diskRelease({ plan: { report: { services: [freshMarker] } } });
+  await t.deliver();
+  assert.equal(JSON.parse(t.saw()[0].slice('started '.length)).env.CI_WORKSPACE_VERSION, '1');
+  assert.equal(t.logs[0].handoff, 'taken over', t.failed());
+  const { archive: link, workspace } = runnerEntry(t.of('putSecret')[0]);
+  assert.equal(link, `https://signed.example/versions/${PRIVATE_DISK}/task.tar.gz?for=900`);
+  assert.deepEqual(workspace, { path: marker.workspace, env: { SAVE: 'false' } });
+  const { managedEBSVolume: disk } = t.of('runTask')[0].volumeConfigurations[0];
+  assert.equal(disk.sizeInGiB, 50);
+  assert.equal(disk.volumeType, 'gp3');
+  assert.equal(disk.encrypted, true);
+  assert.equal(disk.terminationPolicy.deleteOnTermination, true);
+  assert.equal(disk.snapshotId, undefined);
+});
+
+test('the #121 build rejects save requests, mixed reports and unsupported markers before creating a stack', async () => {
+  for (const [change, reason] of [
+    [{ env: undefined }, /SAVE.*false/],
+    [{ env: { SAVE: 'true' } }, /SAVE.*false/],
+    [{ env: { SAVE: 'hidden' } }, /SAVE/],
+    [{ oidc: true, env: { SAVE: 'true' } }, /workspace/i],
+    [{ oidc: false }, /workspace/i],
+    [{ workspaceVersion: 2 }, /workspace/i],
+    [{ workspaceVersion: 1 }, /workspace/i],
+    [{ workspace: '/home/runner/_work/hidden/hidden' }, /workspace/i],
+    [{ env: { SAVE: 'false', SIZE: '201' } }, /SIZE/],
+    [{ env: { SAVE: 'false', KEY: 'hidden' } }, /KEY/],
+    [{ settings: ['credentials'] }, /credentials/],
+  ]) {
+    const plan = { report: { services: [{ ...freshMarker, ...change }] } };
+    const t = diskRelease({ plan });
+    await t.deliver();
+    assert.match(t.failed(), reason, JSON.stringify(change));
+    assert.doesNotMatch(JSON.stringify([t.logs, t.failed()]), /hidden/);
+    assert.deepEqual([t.of('createStack'), t.of('putSecret'), t.of('runTask')], [[], [], []]);
+  }
+});
+
+test('one launcher follows candidate cleanup, delayed promotion and rollback across #121 and v2 jobs', async () => {
+  const plan = {};
+  const t = diskRelease({ canary: 'app', plan, timed: true });
+  const next = async (version, service) => {
+    plan.report = { services: [service] };
+    assert.equal(await t.next(), version);
+    assert.equal(t.logs.find((l) => l.handoff).handoff, 'taken over', t.failed());
+    const protocol = JSON.parse(t.saw()[0].slice('started '.length)).env.CI_WORKSPACE_VERSION;
+    assert.equal(protocol, version === PRIVATE_DISK ? '1' : '2');
+    const { archive: link, workspace } = runnerEntry(t.of('putSecret').at(-1));
+    assert.equal(link, `https://signed.example/versions/${version}/task.tar.gz?for=900`);
+    const run = t.of('runTask').at(-1);
+    if (service === redis) {
+      assert.equal(workspace, undefined);
+      assert.equal(run.volumeConfigurations, undefined);
+    } else {
+      assert.equal(workspace.version, version === PRIVATE_DISK ? undefined : 2);
+      assert.equal(run.volumeConfigurations[0].managedEBSVolume.encrypted, true);
+    }
+  };
+  await next(PRIVATE_DISK, freshMarker);
+  t.objects.candidate = VERSION;
+  await next(VERSION, redis);
+  await next(VERSION, marker);
+  delete t.objects.candidate;
+  await next(PRIVATE_DISK, freshMarker);
+  await next(PRIVATE_DISK, redis);
+  t.objects.live = VERSION;
+  await next(VERSION, marker);
+  t.objects.live = PRIVATE_DISK;
+  await next(PRIVATE_DISK, freshMarker);
+});
+
+test('a report like #121 never downgrades another release, even with the same patch hash', async () => {
+  const t = diskRelease({ plan: { report: { services: [freshMarker] } } });
+  for (const version of [VERSION, '2.340.0-9ef516219aa2']) {
+    t.objects.live = version;
+    t.objects[`versions/${version}/launcher.tar.gz`] = archive;
+    await t.next({ version: PRIVATE_DISK });
+    assert.equal(JSON.parse(t.saw()[0].slice('started '.length)).env.CI_WORKSPACE_VERSION, '2');
+    assert.match(t.failed(), /patched runner.*workspace/i);
+    assert.deepEqual([t.of('createStack'), t.of('putSecret'), t.of('runTask')], [[], [], []]);
+  }
+});
+
 test('a job uses one version from the launcher to its task, though the pointer changes while it starts', async () => {
   const t = published(setup({ plan: { report: { services: [redis] } }, meanwhile: (objects) => { objects.live = `${V2}\n`; } }));
   assert.equal(await t.next(), V1);

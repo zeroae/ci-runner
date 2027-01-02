@@ -8,7 +8,9 @@ untracked files and ignored build products.
 
 **Rollout status.** Reuse needs the Spec #123 stack and the matching
 patched runner. [Shared-stack proof is pending](persistent-volume-proof.md).
-On the earlier release, use explicit `SAVE: 'false'` for an empty disk.
+During rollout or after a runner rollback, the [Spec #121 build](stack.md#private-workspace-disks)
+still requires explicit `SAVE: 'false'` and always starts empty. Wait for
+the v2 runner before requesting a save or relying on restore support.
 
 - On `ci-fargate` or `ci-fargate-spot`, choose `x64` or `arm64` and include
   `ci-services` with the [required labels](../README.md#moving-a-private-repos-jobs-onto-it).

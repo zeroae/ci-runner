@@ -1219,14 +1219,15 @@ version and says not to change the workflow. So such a version fails its proof. 
 jobs can be re-run once a version with
 `arm64` is live.
 
-A [workspace](stack.md#private-workspace-disks) protocol mismatch,
-including a rollback from v2 to a v1 listener, fails marked jobs before
-the first step. Follow [combined rollback](#clean-up-and-roll-back-workspace-reuse)
-for Spec #123. The launcher checks the version and path. It never falls back
-to ordinary task storage. Re-run the job once a version with workspace
-support is live. If ordinary task storage suffices, you can remove the
-marker instead. Keep `ci-services` if other services remain. Otherwise
-remove the label too.
+With the Spec #123 launcher, a rollback to the [#121 build](stack.md#private-workspace-disks)
+`2.339.1-9ef516219aa2` keeps explicit `SAVE: 'false'` jobs running on
+fresh private disks. That build cannot restore or save. Markers that
+omit `SAVE` or request a save fail before the first step. Other v1 builds
+have no compatibility path. Keep the matching task archives available
+for outstanding launches. A pointer change affects new launches only.
+Follow [workspace recovery](#clean-up-and-roll-back-workspace-reuse)
+for outstanding v2 work. Re-run a job that needs reuse once a compatible
+v2 version is live. The launcher never substitutes ordinary task storage.
 
 Going back marks the version you leave as **refused**: the weekly update never makes
 it live again. The mark is on that exact version, so a new GitHub release or a change
@@ -1381,7 +1382,8 @@ with the build, and verify the live permissions and parameters.
 | Symptom | Action |
 |---|---|
 | Missing `ci-services`, duplicate marker, unsupported field, `SAVE` or `SIZE` refusal | Follow the [workflow guide](persistent-volumes.md#if-setup-fails). A marker refusal by the launcher precedes the job stack. Share the field name alone. |
-| Launcher does not support the marker | Match launcher and listener protocol. Spec #123 requires `CI_WORKSPACE_VERSION=2`, even for readers. Spec #121 used v1. |
+| Launcher does not support the marker | Check the selected build and deployed launcher. Spec #123 sets `CI_WORKSPACE_VERSION=1` only for `2.339.1-9ef516219aa2`, and `2` for every other build. The workflow cannot choose it. |
+| Patched runner needs explicit `SAVE: 'false'` | The job selected the #121 build. Use that setting for an empty workspace or wait for v2 to use a history. |
 | Patched runner did not report the expected workspace | Check the version the launcher selected and the repository path. An older listener omits the path. With both components old, the launcher can try to pull the marker image. |
 | Workspace setup failed before takeover | On a marked job, runner exit 78 tells the launcher to suggest checking the mount, ownership and versions. Check the task definition, EBS attachment and runner startup error. Fresh mounts must be empty. For restores also check filesystem size and unsafe links or Git metadata. Keep the guard in place. |
 | Missing `id-token: write` or incompatible save support | Grant eligible writers the permission or use `SAVE: 'false'`. Check the v2 listener reports OIDC availability and both task archives include `save.js`. |
@@ -1449,12 +1451,16 @@ cannot establish reuse through this deployment.
    active or queued updates. Require an empty candidate slot before
    the trial. Arrange recovery even if interrupted. Keep all four vCPU
    budgets, `WorkspaceMaxGiB`, provider and `CanaryRepo` unchanged.
-   The launcher changes for **everyone**. A v1 live listener rejects
-   the v2 protocol on marked jobs, even with saving disabled.
-   Account for queued jobs, retries, reruns and new arrivals throughout
-   this gap, including after candidate cleanup.
-   Stop if affected work cannot be protected through rollback or the
-   normal promotion process. Do not switch consumers to prove this.
+   Check that `live` names the #121 build `2.339.1-9ef516219aa2` with its
+   launcher and both task archives, or a compatible v2 build. Verify
+   unexpected versions before proceeding. With #121 live, queued jobs,
+   reruns and new arrivals using explicit `SAVE: 'false'` get fresh private
+   disks throughout deployment and after candidate cleanup, even if
+   promotion is delayed. Only the canary uses the v2 candidate. A launch
+   already under way keeps its selected build through capacity retries.
+   Check the version in the launcher's handoff log against
+   `CI_RUNNER_VERSION` in the task definition for each proof job.
+   Do not switch consumers to prove this.
 5. Confirm native tests on **both** architectures for the exact release
    and version inputs before publishing. Check the existing canary proof
    workflow matches the reviewed copy. An incompatible copy needs separate

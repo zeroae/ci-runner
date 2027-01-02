@@ -15,6 +15,9 @@ const { unpack } = require('./unpack.js');
 const RUNNER = 'runner';
 const MARKER = 'zeroae/volume:v1';
 const WORKSPACE = 'workspace';
+// Allow protocol 1 only for the immutable build proved in Spec #121
+// (565089e). Never infer it from missing fields in a listener report.
+const DISK_ONLY_VERSION = '2.339.1-9ef516219aa2';
 // handoff/start.py exits with EX_CONFIG only when preparing the workspace fails.
 const WORKSPACE_ERROR = 78;
 // The container that makes the volumes writable, in a job that has any, before the
@@ -275,9 +278,10 @@ function layoutOf({ services: declaration, container, error }) {
 
 // The workspace path comes from the patched listener's github.workspace. A version
 // that omits it also lacks the task-side checks, so never guess a path for it.
-function markerProblem({ id, image, ports, settings, env: values = {}, workspaceVersion, workspace, oidc, ...other }, repo, sizeInGiB, limit) {
+function markerProblem({ id, image, ports, settings, env: values = {}, workspaceVersion, workspace, oidc, ...other }, repo, sizeInGiB, limit, diskOnly) {
   const name = repo.split('/')[1];
-  if (workspaceVersion !== 2 || !/^[\w.-]+$/.test(name) || name === '.' || name === '..' || workspace !== `/home/runner/_work/${name}/${name}`) {
+  const incompatible = diskOnly ? workspaceVersion !== undefined || oidc !== undefined : workspaceVersion !== 2;
+  if (incompatible || !/^[\w.-]+$/.test(name) || name === '.' || name === '..' || workspace !== `/home/runner/_work/${name}/${name}`) {
     return 'The patched runner did not report the expected workspace. Check that the launcher and patched runner both support workspace disks.';
   }
   if (!/^[A-Za-z_][\w-]*$/.test(id)) return 'The volume marker has an invalid name.';
@@ -285,6 +289,7 @@ function markerProblem({ id, image, ports, settings, env: values = {}, workspace
   if (field) return `The volume marker does not support ${field}.`;
   const extra = Object.keys(values).find((key) => !['SAVE', 'SIZE'].includes(key));
   if (extra !== undefined) return `The volume marker does not support env${/^[\w.-]+$/.test(extra) ? '.' + extra : ' with this variable name'}.`;
+  if (diskOnly && values.SAVE !== 'false') return "This patched runner needs explicit SAVE: 'false' on the volume marker. It supports only a fresh workspace.";
   if (!['true', 'false', undefined].includes(values.SAVE)) return 'Set SAVE to true or false on the volume marker.';
   // A restore-only v2 listener would pair us with a task that cannot save.
   if (values.SAVE !== 'false' && typeof oidc !== 'boolean') {
@@ -299,7 +304,7 @@ function markerProblem({ id, image, ports, settings, env: values = {}, workspace
 // {{resolve:...}} in it with the launcher's rights: so ids, images, ports and the
 // names of variables and volumes must be made of the characters such names have, and
 // options:, command:, entrypoint: and the paths of volumes must not have one.
-function refusal({ container, error, declaration, services, marker, sizeInGiB }, token, env, repo) {
+function refusal({ container, error, declaration, services, marker, sizeInGiB }, token, env, repo, diskOnly) {
   // GitHub's own words, with the job's secrets masked.
   if (error) return `GitHub could not evaluate this job's services: ${error}`;
   // First, since the messages below show names.
@@ -307,7 +312,7 @@ function refusal({ container, error, declaration, services, marker, sizeInGiB },
   if (exposed) return exposed;
   if (marker) {
     if (declaration.length - services.length > 1) return 'Use only one volume marker per job.';
-    const problem = markerProblem(marker, repo, sizeInGiB, env.WORKSPACE_MAX_GIB);
+    const problem = markerProblem(marker, repo, sizeInGiB, env.WORKSPACE_MAX_GIB, diskOnly);
     if (problem) return problem;
   }
   const why = () => {
@@ -875,7 +880,10 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
     // Every version has the one for x64. If S3 can't say, the launch fails and is retried:
     // GitHub's job isn't accepted yet.
     const archive = `versions/${version}/${ARCHES[arch].archive}`;
-    return { version, dir, archive: arch === 'x64' || await s3.has(archive, CALL_MS) ? archive : undefined };
+    return {
+      version, dir, diskOnly: version === DISK_ONLY_VERSION,
+      archive: arch === 'x64' || await s3.has(archive, CALL_MS) ? archive : undefined,
+    };
   }
 
   async function until(check, ms) {
@@ -886,7 +894,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
   // Runs the patched runner for one job, in a root of its own: it writes the
   // runner's configuration there. They talk through files (docs/stack.md,
   // "The patched runner").
-  function start(dir, jitConfig, arch) {
+  function start({ dir, diskOnly }, jitConfig, arch) {
     const root = fs.mkdtempSync(path.join(work, 'job-'));
     const files = path.join(root, 'handoff');
     fs.mkdirSync(files);
@@ -895,7 +903,10 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
     // the services' env:, whose runner.arch is that of the task, not of the launcher.
     const child = spawn(path.join(root, 'bin/Runner.Listener'), ['run', '--jitconfig', jitConfig], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch, CI_WORKSPACE_VERSION: '2', DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
+      env: {
+        PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch,
+        CI_WORKSPACE_VERSION: diskOnly ? '1' : '2', DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1',
+      },
     });
     let output = '';
     let exited = false;
@@ -931,14 +942,14 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
       // The runner's entry of the job's secret, as start.py reads it, with the task's archive.
       bootstrap: (archive, { marker, sizeInGiB }, { source, writer } = {}) => gzipSync(JSON.stringify({
         job: fs.readFileSync(path.join(files, 'job'), 'utf8'), archive,
-        workspace: marker && {
+        workspace: marker && (diskOnly ? { path: marker.workspace, env: marker.env } : {
           version: marker.workspaceVersion, path: marker.workspace, env: marker.env ?? {}, restore: !!source,
           // An opted-out reader still works with a restore-only v2 task.
           ...(marker.env?.SAVE !== 'false' && { save: writer ? {
             attempt: writer, role: env.BROKER_INVOKER_ROLE_ARN, region: env.BROKER_REGION, stack: env.STACK_NAME,
           } : false }),
           ...(source && { sizeInGiB, rename: source.rename }),
-        },
+        }),
         ...Object.fromEntries(CONFIGURATION.map((f) => [f, fs.readFileSync(path.join(root, f), 'base64')])),
       })).toString('base64'),
       release: () => tell('release'),
@@ -1298,7 +1309,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
     try {
       const runner = await patchedRunner(repo, arch);
       version = runner.version;
-      held = start(runner.dir, jitConfig, arch);
+      held = start(runner, jitConfig, arch);
       const ours = (j) => Boolean(j && j.status === 'in_progress' && j.runner_id === runnerId);
       const confirm = (job) => {
         if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
@@ -1315,10 +1326,14 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
       const report = held.services();
       const layout = layoutOf(report);
       const { services, marker } = layout;
-      const refused = refusal(layout, held.token(), env, repo);
+      const refused = refusal(layout, held.token(), env, repo, runner.diskOnly);
       if (refused) throw new Error(refused);
       if (!runner.archive) throw new Error(noArchive(arch, version));
-      if (marker && report.assignment && launch.queued?.volume) {
+      if (marker && runner.diskOnly) {
+        // The #121 listener never sends assignment evidence. Even a signed
+        // delivery must not let this build select or bind a history.
+        if (report.assignment !== undefined) throw new Error('The workspace assignment does not match the selected patched runner.');
+      } else if (marker && report.assignment && launch.queued?.volume) {
         const job = await readAssignment(launch, held);
         confirm(job);
         volume = await volumeLaunch({

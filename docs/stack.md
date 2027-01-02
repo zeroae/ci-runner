@@ -801,7 +801,7 @@ What it does, in order:
    the assignment (`job`, below). No other secret can get there: GitHub takes the
    `secrets` context only under `env:` and `credentials:`, and drops a job's output
    that holds a secret.
-   For a marker the launcher also verifies the assignment and selects
+   For a v2 marker handoff the launcher also verifies the assignment and selects
    any restore before it builds the stack. `queued` carries the signed
    delivery's evidence and `readWorkflow` reads the repository and run
    attempt. See [private workspace disks](#private-workspace-disks).
@@ -1534,15 +1534,27 @@ services don't evaluate, `error` is GitHub's message, with the job's
 secrets masked. The launcher decides which ordinary service settings
 it supports.
 
-For a [volume marker](#private-workspace-disks), the listener requires
-`CI_WORKSPACE_VERSION=2`. It reports `workspaceVersion: 2`, the evaluated
-`github.workspace`, and, unless saving was explicitly disabled, an `oidc`
-boolean derived from the system connection. It reports selected assignment
-fields separately from the full job. The launcher refuses an older protocol,
-an unexpected path or a save request without that boolean. Mixing v1
-and v2 breaks even marked jobs with `SAVE: 'false'`. A restore-only v2
-archive can still handle an explicit reader. The marked task's start
-command refuses a save instruction if `handoff/save.js` is absent.
+**Workspace protocol during rollout.** Before starting the listener the
+launcher sets `CI_WORKSPACE_VERSION` from the immutable build selected
+for this job. That build supplies both the listener and the task archive
+for the job's architecture. Capacity retries keep both. A new launch
+reads the pointers again, including after candidate cleanup or rollback.
+The marker image stays `zeroae/volume:v1` with either protocol.
+
+- Only `2.339.1-9ef516219aa2` ([Spec #121](persistent-volume-proof.md#private-workspace-with-saving-disabled))
+  gets protocol 1. A marker must set `SAVE: 'false'`. The listener reports
+  the evaluated `github.workspace` without `workspaceVersion`, `oidc` or
+  `assignment`. The launcher rejects conflicting fields. It gives the task
+  a fresh encrypted disk and skips the volume catalog entirely.
+- Every other build gets protocol 2. A marker requires `workspaceVersion: 2`
+  and the expected path. The listener reports assignment fields separately
+  from the full job and, unless saving was explicitly disabled, an `oidc`
+  boolean from the system connection. A save request requires that boolean.
+  A restore-only v2 archive can handle an explicit reader. The marked task's
+  start command refuses a save instruction if `handoff/save.js` is absent.
+
+Missing evidence never switches protocols. An incompatible marker fails
+before steps. Ordinary service jobs need no workspace evidence.
 
 GitHub sends a cancellation to the open session. Until `release` that is this
 runner's, which then reports the job cancelled; after it, the task's. A
@@ -1554,8 +1566,8 @@ with two variables:
 - `WORKER_BOOTSTRAP`, the runner's entry of the job's secret: base64 of gzip of a JSON object with
   `job` (the file's text) and `.runner`, `.credentials` and
   `.credentials_rsaparams` (each file's base64). A marked job adds
-  `workspace` with the checkout path, version, marker settings,
-  restore flag, size and rename data on restore, and the save decision.
+  `workspace` with the checkout path and marker settings. Protocol 2 adds
+  the version, restore flag, size and rename data on restore, and the save decision.
   Only a writer gets the attempt key, role ARN, region and stack in `save`.
   An unverified request gets `false` and an explicit reader omits `save`. The
   script removes it from the environment, so no step inherits it. Make the
@@ -1615,10 +1627,13 @@ and [rollout order](runbook.md#prove-workspace-reuse). Both Fargate
 capacities and architectures use the [service job handoff](#a-service-job).
 
 1. Before creating a job stack, `refusal()` validates one exact evaluated
-   marker `zeroae/volume:v1`, its v2 workspace path and its optional
-   settings. `SAVE` accepts `'true'` (default) or `'false'`. `SIZE` is
+   marker `zeroae/volume:v1`, its workspace path and its settings.
+   With protocol 2, `SAVE` accepts `'true'` (default) or `'false'`. `SIZE` is
    whole GiB from 1 to `WorkspaceMaxGiB` (initial ceiling 200).
-   The token and template checks still apply.
+   The token and template checks apply to both protocols. The #121 build
+   requires explicit `SAVE: 'false'` and skips ahead to step 5. It uses
+   the same runner-only mount, size limits, startup and cleanup checks
+   for fresh disks, with no history, reader or save hook.
 2. The launcher matches the listener's report to the signed webhook
    evidence and the GitHub App's view of the private repository, caller
    run attempt and assigned job. Allow up to 30 s for assignment lag.
@@ -1656,10 +1671,11 @@ capacities and architectures use the [service job handoff](#a-service-job).
    on restore the snapshot ID and `filesystemType: xfs`. Default to
    50 GiB cold or inherit the restored size. Growth is allowed up to the
    ceiling. Shrinkage fails setup. The launcher checks assignment again
-   and binds the returned task conditionally by runner, state, revision
-   and previous task. Capacity retries keep the selection. An uncertain
-   response reuses the client token. After a launch failure, a confirmed
-   missing snapshot permits a retry cold with the same observed generation.
+   and, for an attempt in the catalog, binds the returned task conditionally
+   by runner, state, revision and previous task. Capacity retries keep the
+   selection. An uncertain response reuses the client token. After a launch
+   failure, a confirmed missing snapshot permits a retry cold with the same
+   observed generation.
 8. `start.py` checks the real writable mount, runner ownership and mode
    `0700`. A fresh mount must be empty. On restore it checks filesystem
    size and rejects special files, linked Git metadata and unsafe links
@@ -1667,10 +1683,11 @@ capacities and architectures use the [service job handoff](#a-service-job).
    HTTPS origin without following config includes. Custom remotes stay
    untouched. A workspace setup error exits 78. Configuration, assignment,
    temporary files and siblings stay outside the checkout.
-9. Startup suppresses diagnostic stdout and sets the worker's v2 flag.
-   `hook.js` compares the evaluated marker to `handoff/workspace.json`,
-   the physical path, device and inode, and checks the completion hook
-   and OIDC availability for writers. A marker keeps an empty port slot.
+9. Startup suppresses diagnostic stdout. `hook.js` compares the evaluated
+   marker and physical path to `handoff/workspace.json`. With protocol 2,
+   startup also sets the worker's v2 flag. The hook compares device and
+   inode and checks the completion hook and OIDC availability for writers.
+   A marker keeps an empty port slot.
    Confirmed takeover refreshes the selected generation's expiry before
    releasing the reader. A confirmed end of launch also releases it.
    An uncertain task can leave protection for the sweeper.
