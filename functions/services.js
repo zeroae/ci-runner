@@ -284,6 +284,10 @@ function markerProblem({ id, image, ports, settings, env: values = {}, workspace
   if (incompatible || !/^[\w.-]+$/.test(name) || name === '.' || name === '..' || workspace !== `/home/runner/_work/${name}/${name}`) {
     return 'The patched runner did not report the expected workspace. Check that the launcher and patched runner both support workspace disks.';
   }
+  // Runner housekeeping owns these paths under _work. The image keeps the tool cache under /opt.
+  if (['_temp', '_actions', '_update', '_PipelineMapping'].includes(name)) {
+    return 'The repository name is reserved by the runner under _work. Remove the volume marker or rename the repository.';
+  }
   if (!/^[A-Za-z_][\w-]*$/.test(id)) return 'The volume marker has an invalid name.';
   const field = settings[0] || (ports.length && 'ports') || Object.keys(other)[0];
   if (field) return `The volume marker does not support ${field}.`;

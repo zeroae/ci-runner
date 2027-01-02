@@ -456,3 +456,26 @@ test('a marker-only restore timeout identifies the workspace and runner', async 
   assert.match(outcome.why, /runner.*restored workspace.*360 s/i);
   assert.doesNotMatch(outcome.why, /services/);
 });
+
+test('runner housekeeping cannot clear a marked checkout before its first step', async () => {
+  // JobRunner initializes _temp and ActionManager clears _actions after
+  // start.py checks the mount. A checkout below either would lose its files.
+  for (const name of ['_temp', '_actions', '_update', '_PipelineMapping']) {
+    const repo = 'zeroae/' + name;
+    const t = await reader({ repo });
+    t.catalog.reads.length = 0;
+    await t.launch();
+    assert.deepEqual(t.catalog.reads, [], name);
+    assert.equal(t.templates.length, 0);
+    assert.match(t.logs.find((l) => l.handoff)?.why, /reserved.*runner.*remove the volume marker/i);
+  }
+  const legacy = volumeJob({ repo: 'zeroae/_temp', s3: runnerBucket() });
+  delete legacy.plan.report.assignment;
+  delete legacy.marker.workspaceVersion;
+  await legacy.launch();
+  assert.equal(legacy.templates.length, 0);
+  const ordinary = volumeJob({ repo: 'zeroae/_temp' });
+  ordinary.plan.report = { services: [{ id: 'cache', image: 'redis', ports: [], settings: [] }] };
+  await ordinary.launch();
+  assert.equal(ordinary.logs.find((l) => l.handoff)?.handoff, 'taken over');
+});
