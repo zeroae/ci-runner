@@ -165,9 +165,8 @@ each built and smoke-tested on its own native runner.
 For a checkout and build that need more space, request a fresh encrypted
 gp3 EBS disk at `$GITHUB_WORKSPACE`. Only the runner mounts it. This example
 asks for 100 GiB and checks out the selected commit in a private repo.
-Once the [launcher and patched runner](docs/persistent-volume-proof.md)
-both support the marker, put this workflow on the default branch and
-choose **Run workflow**.
+Once the launcher and patched runner [both support the marker](docs/stack.md#private-workspace-disks),
+put this workflow on the default branch and choose **Run workflow**.
 
 ```yaml
 name: Check a large workspace
@@ -192,14 +191,26 @@ jobs:
 ```
 
 Keep `ci-services` even with just this **volume marker**. It starts no
-container. `SAVE: 'false'` is required. Every job starts empty and loses
-the disk when the task ends. Omit `SIZE` for 50 GiB or give a positive
-whole number of GiB up to the stack limit (initially 200). Checkout needs
-`contents: read`. The disk needs no `id-token: write`.
+container. A manual dispatch starts empty. `SAVE: 'false'` discards local
+changes and needs no volume OIDC permission. Checkout needs `contents: read`.
+Omit `SIZE` for 50 GiB on a cold start or the saved size on restore.
+You can grow a disk up to the stack limit (initially 200 GiB). To shrink,
+start a new history by changing the marker's service ID.
 
-Use either Fargate capacity on `x64` or `arm64`. Omit the marker on EC2
-and GitHub-hosted runners. The [workspace guide](docs/persistent-volumes.md)
-shows how to use it alongside a service.
+**Reuse across pushes** needs the Spec #123 stack and patched runner.
+[Live proof is pending](docs/persistent-volume-proof.md). On a verified
+push to the private repo's default branch, the marker alone restores the
+last published workspace and requests a save. Give writers `id-token: write`.
+A reader with `SAVE: 'false'` can still restore and modify its own copy.
+A receipt means the save is pending. Only successful jobs with a completed
+snapshot can publish. Be prepared to build from empty and keep secrets
+off the disk. Use [artifacts](#saving-and-fetching-a-file-the-artifact-store)
+for required outputs.
+
+[Try two builds](docs/persistent-volumes.md#try-two-builds) on `x64` and
+`arm64`. Each architecture has its own history. Both Fargate capacities
+support the marker [alongside services](docs/persistent-volumes.md#use-the-default-size-alongside-a-service).
+Omit it on EC2 and GitHub-hosted runners.
 
 ### Services on Fargate
 
@@ -403,6 +414,11 @@ jobs:
         with: { name: dist, path: dist }
 ```
 
+Both actions at `v1` now default to the broker invoker role (released
+in [v1.1.0](https://github.com/zeroae/actions/releases/tag/v1.1.0)).
+Older pins and explicit `role-arn` overrides still work during the
+[migration](docs/runbook.md#proposed-broker-role-migration).
+
 Only jobs of private repos in `zeroae`, on CI runners, can use it: the bucket
 refuses every transfer that doesn't come through the stack's VPC, so it fails
 on a GitHub-hosted runner. Artifacts last 7 days, a name can be saved once per
@@ -415,7 +431,7 @@ artifact store" in [docs/stack.md](docs/stack.md#the-artifact-store).
 ## Docs
 
 - [Private workspaces on Fargate](docs/persistent-volumes.md) covers disk
-  size and isolation. Saving and restoring files are proposals.
+  size, isolation and the two-push workspace reuse example.
 - [docs/runbook.md](docs/runbook.md): deploy, create the App, turn repos on and
   off, read a lost job or the logs, prove a change live.
 - [docs/traps.md](docs/traps.md): symptoms and their causes.

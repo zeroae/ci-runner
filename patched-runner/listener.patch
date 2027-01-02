@@ -1,9 +1,9 @@
 diff --git a/src/Runner.Listener/Handoff.cs b/src/Runner.Listener/Handoff.cs
 new file mode 100644
-index 0000000..39f9b4d
+index 0000000..da0eccf
 --- /dev/null
 +++ b/src/Runner.Listener/Handoff.cs
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,299 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -102,7 +102,8 @@ index 0000000..39f9b4d
 +                var services = evaluator.EvaluateJobServiceContainers(message.JobServiceContainers, contexts, null)
 +                    ?? new List<KeyValuePair<string, Pipelines.JobContainer>>();
 +                var workspace = contexts["github"].AssertDictionary("github")["workspace"].AssertString("workspace").Value;
-+                return Report(container, services.Where(x => x.Value != null).Select(x => Describe(x.Key, x.Value, workspace)), null);
++                var assignment = services.Any(x => x.Value?.Image == "zeroae/volume:v1") ? Assignment(contexts) : null;
++                return Report(container, services.Where(x => x.Value != null).Select(x => Describe(x.Key, x.Value, workspace, message)), null, assignment);
 +            }
 +            catch (Exception ex)
 +            {
@@ -137,12 +138,39 @@ index 0000000..39f9b4d
 +            }
 +        }
 +
-+        private static string Report(bool container, IEnumerable<object> services, string error) =>
-+            JsonUtility.ToString(new { container, services, error });
++        private static string Report(bool container, IEnumerable<object> services, string error, object assignment = null) =>
++            JsonUtility.ToString(new { container, services, error, assignment });
++
++        // github.workflow_ref names the caller even in a reusable workflow. github.job
++        // names the executing YAML job. The job's display name and labels can say anything.
++        private static object Assignment(DictionaryContextData contexts)
++        {
++            static PipelineContextData Field(PipelineContextData parent, string key) =>
++                parent is DictionaryContextData fields && fields.TryGetValue(key, out var value) ? value : null;
++            var github = contexts["github"];
++            var payload = Field(github, "event");
++            var check = Field(Field(contexts, "job"), "check_run_id");
++            return new
++            {
++                repository = Field(github, "repository")?.ToString(),
++                repository_id = Field(github, "repository_id")?.ToString(),
++                run_id = Field(github, "run_id")?.ToString(),
++                run_attempt = Field(github, "run_attempt")?.ToString(),
++                check_run_id = check?.ToString(),
++                job = Field(github, "job")?.ToString(),
++                event_name = Field(github, "event_name")?.ToString(),
++                @ref = Field(github, "ref")?.ToString(),
++                sha = Field(github, "sha")?.ToString(),
++                workflow_ref = Field(github, "workflow_ref")?.ToString(),
++                event_ref = Field(payload, "ref")?.ToString(),
++                after = Field(payload, "after")?.ToString(),
++                default_branch = Field(Field(payload, "repository"), "default_branch")?.ToString(),
++            };
++        }
 +
 +        // A setting the service doesn't set is left out: a launcher refuses each one it doesn't know.
 +        // `settings` names what is set but not given here.
-+        private static object Describe(string id, Pipelines.JobContainer service, string workspace)
++        private static object Describe(string id, Pipelines.JobContainer service, string workspace, Pipelines.AgentJobRequestMessage message)
 +        {
 +            var result = new Dictionary<string, object>
 +            {
@@ -152,14 +180,26 @@ index 0000000..39f9b4d
 +                ["settings"] = service.Credentials != null ? new[] { "credentials" } : Array.Empty<string>(),
 +            };
 +            // A launcher from before workspace disks would try to pull the marker.
-+            // The path also tells a newer launcher this version's task can check the mount.
++            // Only a task from this version can check a restored checkout.
 +            if (service.Image == "zeroae/volume:v1")
 +            {
-+                if (Environment.GetEnvironmentVariable("CI_WORKSPACE_VERSION") != "1")
++                if (Environment.GetEnvironmentVariable("CI_WORKSPACE_VERSION") != "2")
 +                {
 +                    throw new InvalidOperationException("The CI launcher does not support this volume marker. Update the launcher before retrying.");
 +                }
++                result["workspaceVersion"] = 2;
 +                result["workspace"] = workspace;
++                if (service.Environment == null || !service.Environment.TryGetValue("SAVE", out var save) || save != "false")
++                {
++                    // ScriptHandler exposes these two values to hooks only with id-token: write.
++                    // Report just the permission so the launcher can refuse a verified writer
++                    // before even an always() step can run. Older launchers reject this field.
++                    var connection = message.Resources.Endpoints.Single(x =>
++                        string.Equals(x.Name, WellKnownServiceEndpointNames.SystemVssConnection, StringComparison.OrdinalIgnoreCase));
++                    result["oidc"] = connection.Data.TryGetValue("GenerateIdTokenUrl", out var url) && !string.IsNullOrEmpty(url)
++                        && connection.Authorization?.Parameters.TryGetValue(EndpointAuthorizationParameters.AccessToken, out var token) == true
++                        && !string.IsNullOrEmpty(token);
++                }
 +            }
 +            if (service.Environment?.Count > 0) { result["env"] = service.Environment; }
 +            if (!string.IsNullOrEmpty(service.Options)) { result["options"] = service.Options; }
@@ -456,12 +496,49 @@ index a3693f8..9d33314 100644
                                  if (completeTask == jobDispatcher.RunOnceJobCompleted.Task)
                                  {
                                      runOnceJobCompleted = true;
+diff --git a/src/Runner.Worker/Worker.cs b/src/Runner.Worker/Worker.cs
+index 5d808ee..62dad30 100644
+--- a/src/Runner.Worker/Worker.cs
++++ b/src/Runner.Worker/Worker.cs
+@@ -66,6 +66,9 @@ namespace GitHub.Runner.Worker
+                     Trace.Info("Message received.");
+                     ArgUtil.Equal(MessageType.NewJobRequest, channelMessage.MessageType, nameof(channelMessage.MessageType));
+                     ArgUtil.NotNullOrEmpty(channelMessage.Body, nameof(channelMessage.Body));
++                    // The assignment includes private marker values. Keep it out of
++                    // local diagnostics too, including any uploaded debug archive.
++                    var workspace = Environment.GetEnvironmentVariable("CI_WORKSPACE_VERSION") == "2";
+                     Pipelines.AgentJobRequestMessage jobMessage = null;
+                     try
+                     {
+@@ -73,6 +76,10 @@ namespace GitHub.Runner.Worker
+                     }
+                     catch (JsonReaderException ex)
+                     {
++                        if (workspace)
++                        {
++                            throw new InvalidOperationException("Could not read the workspace job assignment.");
++                        }
+                         if (channelMessage.Body.Length > ex.LinePosition + 10)
+                         {
+                             var errorChunk = channelMessage.Body.Substring(ex.LinePosition - 10, 20);
+@@ -98,7 +105,10 @@ namespace GitHub.Runner.Worker
+                     SetCulture(jobMessage);
+
+                     // Start the job.
+-                    Trace.Info($"Job message:{Environment.NewLine} {StringUtil.ConvertToJson(jobMessage)}");
++                    if (!workspace)
++                    {
++                        Trace.Info($"Job message:{Environment.NewLine} {StringUtil.ConvertToJson(jobMessage)}");
++                    }
+                     Task<TaskResult> jobRunnerTask = jobRunner.RunAsync(jobMessage, jobRequestCancellationToken.Token);
+
+                     // Start listening for a cancel message from the channel.
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..082881d
+index 0000000..38c7953
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,714 @@
+@@ -0,0 +1,774 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -526,6 +603,7 @@ index 0000000..082881d
 +        [Theory]
 +        [InlineData(null)]
 +        [InlineData("1")]
++        [InlineData("2")]
 +        [Trait("Level", "L0")]
 +        [Trait("Category", "Runner")]
 +        public async Task OnlyACompatibleLauncherGetsTheEvaluatedWorkspace(string version)
@@ -534,7 +612,7 @@ index 0000000..082881d
 +            var report = await ReportAsync(Map(("disk", Map(
 +                ("image", Expr("format('zeroae/volume:v{0}', 1)")),
 +                ("env", Map(("SAVE", Text("false"))))))));
-+            if (version == null)
++            if (version != "2")
 +            {
 +                Assert.Contains("launcher", (string)report["error"]);
 +                Assert.Empty(report["services"]);
@@ -542,9 +620,68 @@ index 0000000..082881d
 +            else
 +            {
 +                var marker = Assert.Single(report["services"]);
++                Assert.Equal(2, (int)marker["workspaceVersion"]);
 +                Assert.Equal("/home/runner/_work/example/example", (string)marker["workspace"]);
 +                Assert.Equal("false", (string)marker["env"]["SAVE"]);
 +            }
++        }
++
++        [Theory]
++        [InlineData(true)]
++        [InlineData(false)]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AVolumeReportsWhetherTheWorkerCanRequestAnIdToken(bool allowed)
++        {
++            Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", "2");
++            var message = JobMessage(Map(("disk", Map(("image", Text("zeroae/volume:v1"))))));
++            if (allowed)
++            {
++                message.Resources.Endpoints.Single().Data["GenerateIdTokenUrl"] = "https://private.example/id";
++            }
++
++            var report = await ReportAsync(message);
++            var marker = Assert.Single(report["services"]);
++            Assert.Equal(allowed, (bool?)marker["oidc"]);
++            Assert.Null(marker["env"]);
++            Assert.DoesNotContain("private.example", report.ToString());
++            Assert.DoesNotContain("eyJ", report.ToString());
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AVolumeReportsTheCallerAndTheExecutingJobWithoutTheRestOfTheEvent()
++        {
++            Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", "2");
++            var message = JobMessage(Map(("disk", Map(("image", Text("zeroae/volume:v1"))))));
++            message.Variables["system.github.job"] = "compile";
++            message.ContextData["job"] = Context(
++                ("check_run_id", new NumberContextData(164944052591)),
++                ("workflow_ref", new StringContextData("octocat/shared/.github/workflows/reusable.yml@main")));
++            var github = message.ContextData["github"].AssertDictionary("github");
++            github["repository_id"] = new StringContextData("123");
++            github["run_id"] = new StringContextData("456");
++            github["run_attempt"] = new StringContextData("2");
++            github["event_name"] = new StringContextData("push");
++            github["ref"] = new StringContextData("refs/heads/main");
++            github["sha"] = new StringContextData("abc");
++            github["workflow_ref"] = new StringContextData("octocat/example/.github/workflows/build.yml@refs/heads/main");
++            github["event"] = Context(("ref", new StringContextData("refs/heads/main")),
++                ("after", new StringContextData("abc")), ("message", new StringContextData("private text")),
++                ("repository", Context(("default_branch", new StringContextData("main")))));
++
++            var report = await ReportAsync(message);
++
++            Assert.True(JToken.DeepEquals(JObject.FromObject(new
++            {
++                repository = "octocat/example", repository_id = "123", run_id = "456", run_attempt = "2",
++                check_run_id = "164944052591", job = "compile", event_name = "push", @ref = "refs/heads/main",
++                sha = "abc", workflow_ref = "octocat/example/.github/workflows/build.yml@refs/heads/main",
++                event_ref = "refs/heads/main", after = "abc", default_branch = "main",
++            }), report["assignment"]));
++            Assert.DoesNotContain("private text", report.ToString());
++            Assert.DoesNotContain("ghs_token", report.ToString());
 +        }
 +
 +        [Fact]
@@ -1176,3 +1313,41 @@ index 0000000..082881d
 +        }
 +    }
 +}
+diff --git a/src/Test/L0/Worker/WorkerL0.cs b/src/Test/L0/Worker/WorkerL0.cs
+index 28444ba..0dd3459 100644
+--- a/src/Test/L0/Worker/WorkerL0.cs
++++ b/src/Test/L0/Worker/WorkerL0.cs
+@@ -78,10 +78,12 @@ namespace GitHub.Runner.Common.Tests.Worker
+             return new JobCancelMessage(jobId, TimeSpan.FromSeconds(0));
+         }
+
+-        [Fact]
++        [Theory]
++        [InlineData(null)]
++        [InlineData("2")]
+         [Trait("Level", "L0")]
+         [Trait("Category", "Worker")]
+-        public async void DispatchRunNewJob()
++        public async Task DispatchRunNewJob(string workspaceVersion)
+         {
+             //Arrange
+             using (var hc = new TestHostContext(this))
+@@ -121,7 +123,17 @@ namespace GitHub.Runner.Common.Tests.Worker
+                     .Returns(Task.FromResult<TaskResult>(TaskResult.Succeeded));
+
+                 //Act
+-                await worker.RunAsync(pipeIn: "1", pipeOut: "2");
++                Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", workspaceVersion);
++                try
++                {
++                    await worker.RunAsync(pipeIn: "1", pipeOut: "2");
++                }
++                finally
++                {
++                    Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", null);
++                }
++                var trace = System.IO.File.ReadAllText(hc.TraceFileName);
++                Assert.Equal(workspaceVersion == null, trace.Contains("job1"));
+
+                 //Assert
+                 _processChannel.Verify(x => x.StartClient("1", "2"), Times.Once());

@@ -1,27 +1,35 @@
 # A private workspace on Fargate
 
-Use a volume marker when the checkout and build need their own disk.
-The [README workflow](../README.md#a-private-workspace-on-fargate)
-requests 100 GiB with no other services. Check the
-[rollout and proof status](persistent-volume-proof.md) before using it.
-Both the deployed launcher and the live patched runner need workspace support.
+A **volume marker** gives the runner a private, writable checkout on a
+fresh encrypted gp3 disk. The [README example](../README.md#a-private-workspace-on-fargate)
+requests 100 GiB for one job. On a verified default branch push, the
+disk can start with the last published workspace, including `.git`,
+untracked files and ignored build products.
+
+**Rollout status.** Reuse needs the Spec #123 stack and the matching
+patched runner. [Shared-stack proof is pending](persistent-volume-proof.md).
+During rollout or after a runner rollback, the [Spec #121 build](stack.md#private-workspace-disks)
+still requires explicit `SAVE: 'false'` and always starts empty. Wait for
+the v2 runner before requesting a save or relying on restore support.
 
 - On `ci-fargate` or `ci-fargate-spot`, choose `x64` or `arm64` and include
-  `ci-services` with the other [required labels](../README.md#moving-a-private-repos-jobs-onto-it).
-  The marker can come anywhere under `services:`. Only the exact evaluated
-  image `zeroae/volume:v1` requests storage. Other nonempty images name service containers.
-- Set `env.SAVE` to `'false'`. Every job starts with an empty, writable
-  checkout directory, including a rerun of the same commit. The runner
-  leaves checkout inputs to you. A private checkout needs `contents: read`.
-  The disk needs no GitHub OIDC permission or AWS credentials.
-- The encrypted gp3 disk holds only `$GITHUB_WORKSPACE` and its contents.
-  Write large outputs there. Increasing `env.SIZE` leaves the space for
-  `/tmp`, `$RUNNER_TEMP` and the rest of the runner's home unchanged.
-  Omit it for 50 GiB. Otherwise use decimal digits without leading zeros,
-  from `'1'` to the stack's `WorkspaceMaxGiB` (initially `'200'`), without a
-  unit suffix. Allow room for the filesystem.
-- ECS deletes the disk when the task ends. To pass files to a later job
-  in this run, use the [artifact store](../README.md#saving-and-fetching-a-file-the-artifact-store).
+  `ci-services` with the [required labels](../README.md#moving-a-private-repos-jobs-onto-it).
+  Put one marker anywhere under `services:`. Only the exact evaluated
+  image `zeroae/volume:v1` requests storage. It starts no container.
+- The marker alone requests a save. Setting `SAVE: 'true'` in its `env` does the same.
+  An eligible writer needs `id-token: write` or setup fails before the
+  build. Set `SAVE: 'false'` to read without that permission. Changes to
+  this copy disappear with the task. Private checkout needs `contents: read`.
+- Both reading and saving require a verified `push` to the private
+  repository's default branch. Other branches, tags, pull requests
+  (including `pull_request_target`), schedules, manual dispatches and
+  unverifiable events get empty storage and cannot save. An unverified
+  save request warns. Losing the assignment itself can fail setup.
+- Only `$GITHUB_WORKSPACE` goes on this disk. Its parent, `$RUNNER_TEMP`,
+  the rest of the runner's home and service data stay separate.
+  ECS deletes each task's disk. A published snapshot seeds a new disk.
+  Always support a cold build. Use [artifacts](../README.md#saving-and-fetching-a-file-the-artifact-store)
+  for outputs another job in this run must receive.
 
 On EC2 or GitHub-hosted runners, omit the marker. If the
 [repository switch](../README.md#moving-a-private-repos-jobs-onto-it)
@@ -77,82 +85,203 @@ jobs:
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$url/$private")" = 404
 ```
 
+## Reuse a checkout
+
+A history belongs to a repository ID, default branch and architecture.
+Its **volume key** combines the calling workflow file, the executing
+job's YAML ID and the marker's service ID, even in reusable workflows.
+A repository rename keeps the ID. Matrix variants with the same
+architecture share a history. Display names, job labels, vCPU counts,
+capacity and disk sizes do not separate them.
+
+Omit `env.SIZE` for 50 GiB on a cold start or the published size on
+restore. Use decimal digits without leading zeros, from `'1'` to
+`WorkspaceMaxGiB` (initially `'200'`). Allow for filesystem overhead.
+You can request a larger disk on restore. Setup fails if the mounted
+filesystem is too small. [Growth on Fargate still needs verification](persistent-volume-proof.md#required-live-evidence).
+A smaller request or an inherited size over the ceiling also fails
+setup. Change the marker ID to start a fresh history. The old one
+still counts until it expires.
+
+### Try two builds
+
+Use a private scratch repository enabled for ci-runner **after rollout**.
+Use a fresh workflow file and an unused output directory. These examples
+assume `main` is the actual default branch. Substitute yours and adjust
+`paths` to match the file in both versions. A push changing just that
+file is enough. Use the repository's normal approval process.
+
+**First push.** Add `.github/workflows/workspace-example.yml`. Each
+architecture should start empty and leave a small ignored build product
+identifying the architecture and commit.
+
+```yaml
+name: Check workspace reuse
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/workspace-example.yml]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, "${{ matrix.arch }}", ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-build-${{ strategy.job-index }}"]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    services:
+      disk:
+        image: zeroae/volume:v1
+    steps:
+      - name: Expect a cold start
+        run: |
+          contents=$(ls -A)
+          test -z "$contents"
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+          persist-credentials: false
+      - name: Build an ignored file
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir .volume-example
+          mkdir -p .git/info
+          printf '\n/.volume-example/\n' >> .git/info/exclude
+          printf '%s %s\n' "$RUNNER_ARCH" "$GITHUB_SHA" > .volume-example/product
+          git check-ignore -q .volume-example/product
+```
+
+**Wait for both publications.** After action cleanup, the runner has
+30 seconds to [check the workspace](#checkout-and-secrets), flush the
+disk and ask the volume broker for a **pending receipt**. A timeout or
+refusal warns without changing the build result. Even a failed or
+cancelled job can get a receipt. The publisher checks final GitHub success
+and snapshot completion independently. Its 30-minute wall-clock limit
+starts when the broker claims the save. Even a healthy snapshot can take
+too long. The publisher then abandons that save and leaves any previous
+publication in place until replacement or expiry. Have the operator
+[confirm publication](runbook.md#diagnose-a-missing-volume-save) for
+both attempts before the second push. A green job alone is insufficient.
+
+**Second push.** Replace the contents of that same file. Keep `build`
+and `disk`. For adjacent pushes `github.event.before` is the writer's
+commit. If other changes landed meanwhile, set `WRITER_SHA` to the
+writer's full commit ID instead. Neither reader has OIDC permission.
+
+```yaml
+name: Check workspace reuse
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/workspace-example.yml]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, "${{ matrix.arch }}", ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-build-${{ strategy.job-index }}"]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      WRITER_SHA: ${{ github.event.before }}
+    services:
+      disk:
+        image: zeroae/volume:v1
+        env:
+          SAVE: 'false'
+    steps:
+      - name: Check the writer's commit and bytes before checkout
+        run: |
+          test -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+          test -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          test -z "${ACTIONS_RUNNER_HOOK_JOB_COMPLETED:-}"
+          test "$(git rev-parse HEAD)" = "$WRITER_SHA"
+          printf '%s %s\n' "$RUNNER_ARCH" "$WRITER_SHA" | cmp -s - .volume-example/product
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+          persist-credentials: false
+      - name: Check the new commit and the same bytes, then change this copy
+        run: |
+          test "$WRITER_SHA" != "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf '%s %s\n' "$RUNNER_ARCH" "$WRITER_SHA" | cmp -s - .volume-example/product
+          echo private > .volume-example/product
+```
+
+These checks deliberately fail on a cache miss. In a normal workflow,
+rebuild missing or stale products. A job never waits for a pending save.
+It takes the last usable publication or starts empty, including after
+expiry or a missing snapshot. If the launcher cannot verify the history
+or snapshot, or repeatedly loses a race to select it, the job can build
+cold but cannot save. If multiple writers start from the same generation
+(or an empty history), only the first valid publication wins.
+
+One published generation lasts seven days after publication or the last
+successful restore, including a reader's. If your job starts empty at
+expiry and another job confirms a restore before your save publishes,
+the restored generation wins. At 100 histories per repository
+the broker skips a new history with a warning. Replacements can still save.
+
+### Checkout and secrets
+
+For [checkout v6](https://github.com/actions/checkout/blob/v6/action.yml)
+we recommend `clean: false` to keep ignored and untracked files and
+`persist-credentials: false` to avoid leaving Git credentials available.
+The workflow controls both inputs. Cleaning can explain a file present
+only before checkout. Even with cleaning disabled, checkout can
+[recreate the contents](https://github.com/actions/checkout/blob/v6/src/git-directory-helper.ts)
+if the existing repository is unusable or its remote differs. Invalidate
+stale files when sources, dependencies or toolchains change.
+
+**Never write secrets to the workspace**, even temporarily. Treat the
+whole disk as readable by subsequent matching jobs. Keep credentials and
+temporary material in `$RUNNER_TEMP`. Trust every step of a writer with
+its OIDC permission and every future reader with the saved contents.
+
+**Keep the workspace safe to restore.** For example,
+`python3 -m venv .venv` can leave an absolute link to the interpreter.
+Use `python3 -m venv "$RUNNER_TEMP/venv"` instead. Stop background writers
+and keep sockets, FIFOs, other special files and unreadable directories
+outside the checkout. Use only relative links that stay inside it and
+resolve within 40 hops. Keep the top-level `.git` a real directory and
+avoid symlinks in Git metadata. The completion hook checks these paths
+before requesting credentials. If the check fails, the hook warns and
+skips the save. It leaves your files and any earlier publication alone.
+If the warning says `could not verify the workspace`, the check itself
+failed. Ask the operator to check the runner installation.
+
 ## If setup fails
 
-Check for exactly one marker, `SAVE: 'false'` and a valid optional `SIZE`.
-Leave off all other settings, including `volumes:`, ports, health checks,
-credentials and other environment variables. A refusal names the setting.
-If setup reports a version, workspace or mount mismatch, ask the operator
-to [check the deployment](runbook.md#prove-a-private-workspace).
-Removing the marker returns the checkout to task storage. Keep
-`ci-services` for any remaining services.
+Check the marker count, `SAVE`, `SIZE` and writer permissions. Leave off
+all other settings, including `volumes:`, ports, health checks and
+credentials. The runner uses `_temp`, `_actions`, `_update` and
+`_PipelineMapping` for housekeeping. For repositories with those exact
+names, remove the marker or rename the repository.
+
+For a version or mount error, ask the operator to
+[check the handoff](runbook.md#troubleshoot-setup). For unsafe restored
+paths, startup stops before running steps. Fix what the writer leaves
+behind and change the marker's service ID (for example, `disk` to
+`disk2`) to start a fresh history. `SAVE: 'false'` still reads the old
+history under the old ID until expiry.
+Removing the marker returns checkout to task storage. Keep `ci-services`
+for any remaining services.
 
 ---
 
 ## Proposed workspace reuse
 
-**The remaining examples are proposals.** They require saving, restoration
-or explicit mappings, which this release refuses. The [prototype](persistent-volume-proof.md#github-jobs-on-fargate)
-tested parts of this design with its own launcher.
-
-Use a persistent volume when a fresh checkout would throw away useful
-work, such as a compiler's incremental build directory. Each job gets
-its own writable copy. It must still pass with an empty volume. To pass a
-required output to another job in the same run, use the
-[artifact store](../README.md#saving-and-fetching-a-file-the-artifact-store).
-
-### Try two builds
-
-**Proposed checkout reuse.** In a private scratch repository enabled for
-ci-runner, put this workflow on the default branch. Dispatch it twice on
-that branch. The marker's service ID is `persistent`. With no `volumes:` list it keeps the entire
-workspace, including the checkout.
-
-```yaml
-name: Check workspace reuse
-on: workflow_dispatch
-jobs:
-  build:
-    runs-on: [self-hosted, ci-fargate-spot, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-build-${{ strategy.job-index }}"]
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-    services:
-      persistent:
-        image: zeroae/volume:v1
-    steps:
-      - name: Check before checkout
-        run: |
-          if test -f .volume-example/previous; then echo restored; else echo empty; fi
-      - uses: actions/checkout@v6
-        with:
-          clean: false
-          persist-credentials: false
-      - name: Check after checkout and leave a file for next time
-        run: |
-          if test -f .volume-example/previous; then echo kept; else echo absent; fi
-          mkdir -p .volume-example
-          touch .volume-example/previous
-```
-
-With a fresh key, expect `empty` and `absent`. After the first successful
-job's snapshot has been published, expect `restored` and `kept`. A green job
-can finish before the snapshot is ready. For back-to-back runs see
-[waiting for a save](#waiting-for-a-save).
-
-If the log says `restored` and then `absent`, inspect checkout first.
-[`actions/checkout`](https://github.com/actions/checkout/blob/v6/action.yml)
-cleans untracked and ignored files by default. With `clean: false`, stale
-files can also survive. Ensure your build invalidates them. Checkout can
-still [recreate the directory contents](https://github.com/actions/checkout/blob/v6/src/git-directory-helper.ts)
-if the existing repository is unusable or its remote differs.
-
-**Keep secrets out of every saved directory.** Use `persist-credentials: false`
-and put temporary credentials in `$RUNNER_TEMP`. A job that can restore a
-volume can read the entire snapshot, including files outside its current
-mappings. Same-repository branches and pull requests can inherit the
-default branch's files.
+**Only proposals follow.** #124 covers directory mappings, #125 branch
+and event inheritance, #126 explicit keys and shared architectures,
+#127 waiting and #128 retention settings and eviction. These options
+are unavailable in Spec #123. The [earlier prototype](persistent-volume-proof.md#github-jobs-on-fargate)
+tested parts of the design with its own launcher.
 
 ### Choose the paths
 
@@ -202,7 +331,7 @@ reach them through `target`. A build that recreated that directory would
 write to the task's temporary storage.
 
 To avoid that, put the checkout in `src` and the saved directory beside it.
-Replace `services` and `steps` in the [proposed workflow](#try-two-builds)
+Replace `services` and `steps` in the [first push](#try-two-builds)
 with the following settings. The check fails if checkout removed the directory.
 
 ```yaml
@@ -230,7 +359,7 @@ build step's `env`.
 
 ### Choose which jobs share history
 
-**Proposed defaults.** This release requires explicit `SAVE: 'false'`.
+**Proposed extensions.** Spec #123 accepts only `SAVE` and `SIZE`.
 
 | Marker `env` setting | Default | When to change it |
 |---|---|---|
@@ -275,7 +404,7 @@ these two job settings.
 
 ```yaml
 concurrency:
-  group: volume-example-x64-${{ github.ref }}
+  group: volume-example-${{ matrix.arch }}-${{ github.ref }}
 services:
   persistent:
     image: zeroae/volume:v1

@@ -7,38 +7,15 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { gzipSync } = require('node:zlib');
-const { temp } = require('../../test/temp.js');
+const { start, prepare } = require('./task.js');
 
 const b64 = (s) => Buffer.from(s).toString('base64');
 const secret = (o) => gzipSync(JSON.stringify(o)).toString('base64');
 const files = { '.runner': '{"agentId":7}', '.credentials': '{"scheme":"OAuth"}', '.credentials_rsaparams': '{"d":"x"}' };
 const whole = { job: '{"jobId":"é"}', ...Object.fromEntries(Object.entries(files).map(([k, v]) => [k, b64(v)])) };
 
-// A published version's layout, whose runner reports what it was started with.
-function start(bootstrap, layout = []) {
-  const root = temp('start-');
-  fs.mkdirSync(path.join(root, 'bin'));
-  fs.mkdirSync(path.join(root, 'handoff'));
-  for (const file of ['start.py', 'hook.js']) fs.copyFileSync(path.join(__dirname, '..', file), path.join(root, 'handoff', file));
-  const workspace = path.join(fs.realpathSync(root), '_work', 'app', 'app');
-  if (typeof bootstrap === 'function') bootstrap = bootstrap(workspace, root);
-  fs.writeFileSync(path.join(root, 'bin', 'Runner.Listener'),
-    `#!${process.execPath}\nconsole.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), env: process.env }));\nprocess.exit(3);\n`, { mode: 0o755 });
-  const r = spawnSync('python3', [path.join(root, 'handoff', 'start.py')], {
-    cwd: os.tmpdir(), encoding: 'utf8', env: {
-      PATH: path.join(root, 'bin') + ':' + process.env.PATH, KEPT: 'yes', SERVICE_LAYOUT: JSON.stringify(layout),
-      ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT: '1',
-      ...(bootstrap && { WORKER_BOOTSTRAP: bootstrap }),
-    },
-  });
-  const read = (f) => fs.existsSync(path.join(root, f)) && { text: fs.readFileSync(path.join(root, f), 'utf8'), mode: fs.statSync(path.join(root, f)).mode & 0o777 };
-  const left = Object.fromEntries([...Object.keys(files), '.assigned-job'].map((f) => [f, read(f)]));
-  const realRoot = fs.realpathSync(root);
-  return { ...r, left, root: realRoot, workspace, runner: r.stdout && JSON.parse(r.stdout) };
-}
-
 const marker = { id: 'disk', image: 'zeroae/volume:v1', ports: [], env: ['SAVE', 'SIZE'] };
-const workspaceSecret = (dir) => secret({ ...whole, workspace: { path: dir, env: { SAVE: 'false', SIZE: '117' } } });
+const workspaceSecret = (dir) => secret({ ...whole, workspace: { version: 2, path: dir, env: { SAVE: 'false', SIZE: '117' }, restore: false } });
 
 function startWithDisk(layout = [marker]) {
   return start((dir, root) => {
@@ -51,7 +28,10 @@ function startWithDisk(layout = [marker]) {
 }
 
 test('only a job with a volume marker disables the image flag that prints the assignment to the task log', () => {
-  assert.equal(startWithDisk().runner.env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, undefined);
+  const { env } = startWithDisk().runner;
+  assert.equal(env.CI_WORKSPACE_VERSION, '2');
+  assert.equal(env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, undefined);
+  assert.equal(start(secret(whole), [cache]).runner.env.CI_WORKSPACE_VERSION, undefined);
   assert.equal(startWithDisk([cache, marker]).runner.env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, undefined);
   assert.equal(start(secret(whole), [cache]).runner.env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, '1');
 });
@@ -69,17 +49,6 @@ test('the runner gets an empty writable checkout directory with its own files ou
 });
 
 const workerMarker = { image: marker.image, portMappings: [], environmentVariables: { SIZE: '117', SAVE: 'false' } };
-
-function prepare({ runner, root, workspace }, services, dir = workspace) {
-  const responseFile = path.join(root, 'response');
-  fs.writeFileSync(responseFile, '');
-  const input = JSON.stringify({ command: 'prepare_job', responseFile, args: { services } });
-  const { status, stderr } = spawnSync(process.execPath, [runner.env.ACTIONS_RUNNER_CONTAINER_HOOKS], {
-    input, encoding: 'utf8', env: { ...runner.env, GITHUB_WORKSPACE: dir },
-  });
-  const text = fs.readFileSync(responseFile, 'utf8');
-  return { status, stderr, response: text && JSON.parse(text) };
-}
 
 test('the worker checks the volume marker and GitHub workspace against startup before the first step', () => {
   const task = startWithDisk();
@@ -192,4 +161,74 @@ test('without a whole secret the runner does not start', () => {
 
 test('GitHub\'s worker takes command: and entrypoint:, whether or not GitHub has switched them on', () => {
   assert.equal(start(secret(whole)).runner.env.ACTIONS_SERVICE_CONTAINER_COMMAND, 'true');
+});
+
+function restored(seed, change = {}) {
+  return start((dir, root) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(root, 'bin/mountpoint'), `#!/bin/sh\ntest "$3" = "${dir}"\n`, { mode: 0o755 });
+    seed(dir, root);
+    return secret({ ...whole, workspace: {
+      version: 2, restore: true, path: dir, env: { SAVE: 'false', SIZE: '1' }, sizeInGiB: 1, ...change,
+    } });
+  }, [marker]);
+}
+
+test('only a compatible launcher can authorize a nonempty writable mount, and the worker checks the same directory', () => {
+  const seed = (dir) => fs.writeFileSync(path.join(dir, 'product'), 'saved');
+  const worker = { ...workerMarker, environmentVariables: { SAVE: 'false', SIZE: '1' } };
+  const task = restored(seed);
+  assert.equal(task.status, 3, task.stderr);
+  assert.equal(prepare(task, [worker]).status, 0);
+  assert.equal(fs.readFileSync(path.join(task.workspace, 'product'), 'utf8'), 'saved');
+  assert.deepEqual(fs.readdirSync(task.workspace), ['product']);
+  fs.writeFileSync(path.join(task.workspace, 'product'), 'changed');
+  fs.renameSync(task.workspace, task.workspace + '-old');
+  fs.mkdirSync(task.workspace);
+  assert.equal(prepare(task, [worker]).status, 1);
+  for (const change of [{ version: 1 }, { restore: false }, { restore: 'true' }, { restore: undefined }]) {
+    const failed = restored(seed, change);
+    assert.equal(failed.status, 78);
+    assert.equal(failed.runner, '');
+  }
+});
+
+test('startup rejects escaping links, special files and redirected Git metadata before resuming', () => {
+  for (const seed of [
+    (dir) => fs.symlinkSync('../../.credentials', path.join(dir, 'private-link')),
+    (dir) => fs.symlinkSync('/mnt/services/workspace', path.join(dir, 'private-link')),
+    (dir) => fs.symlinkSync('private-link', path.join(dir, 'private-link')),
+    (dir) => {
+      fs.mkdirSync(path.join(dir, 'build'));
+      fs.symlinkSync('..', path.join(dir, 'build/up'));
+      fs.symlinkSync('build/up/../sibling', path.join(dir, 'private-link'));
+    },
+    (dir) => fs.symlinkSync('other', path.join(dir, '.git')),
+    (dir) => fs.writeFileSync(path.join(dir, '.git'), 'gitdir: /tmp/private-link'),
+    (dir) => {
+      fs.mkdirSync(path.join(dir, '.git'));
+      fs.symlinkSync('../../../.credentials', path.join(dir, '.git/config'));
+    },
+    (dir) => assert.equal(spawnSync('mkfifo', [path.join(dir, 'private-link')]).status, 0),
+  ]) {
+    const task = restored(seed);
+    assert.equal(task.status, 78, String(seed));
+    assert.equal(task.runner, '');
+    assert.ok(Object.values(task.left).every((f) => !f));
+    assert.doesNotMatch(task.stderr, /\.credentials|private-link|Traceback/);
+  }
+  const safe = restored((dir) => {
+    fs.mkdirSync(path.join(dir, 'build'));
+    fs.symlinkSync('../lib', path.join(dir, 'build/link'));
+  });
+  assert.equal(safe.status, 3, safe.stderr);
+});
+
+test('a larger disk request cannot silently resume on an undersized filesystem', () => {
+  const disk = fs.statfsSync(os.tmpdir());
+  const bigger = Math.ceil(disk.blocks * disk.bsize / 2 ** 30 * 2) + 1;
+  const task = restored(() => {}, { sizeInGiB: bigger, env: { SAVE: 'false', SIZE: String(bigger) } });
+  assert.equal(task.status, 78);
+  assert.match(task.stderr, /workspace.*SIZE/);
+  assert.doesNotMatch(task.stderr, new RegExp(String(bigger)));
 });

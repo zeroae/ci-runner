@@ -2,9 +2,11 @@
 // sweeper: scheduled. Terminates the stack's CI runner instances and stops
 // the cluster's tasks older than MAX_AGE, removes the runner group's
 // registrations that are offline and have no instance or task, and deletes the
-// job stacks and detached workspace disks of finished launches. Inlined into
+// job stacks, detached disks and unused snapshots of finished launches. Inlined into
 // the template by scripts/build-template.js as one dependency-free file.
 const crypto = require('node:crypto');
+const { listCatalog, sweepCatalog } = require('./volume-cleanup.js');
+const { releaseReader, refreshHistory } = require('./readers.js');
 
 const MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const MAX_AGE = `${MAX_AGE_MS / 3600e3} hours`;
@@ -28,7 +30,8 @@ const API = 'https://api.github.com';
 const b64u = (s) => Buffer.from(s).toString('base64url');
 
 function appJwt(appId, pem, nowMs) {
-  const iat = Math.floor(nowMs / 1000) - 60; // GitHub allows for clock drift this way
+  // GitHub allows for clock drift this way
+  const iat = Math.floor(nowMs / 1000) - 60;
   const data = `${b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))}.${b64u(JSON.stringify({ iat, exp: iat + 540, iss: String(appId) }))}`;
   return `${data}.${crypto.sign('sha256', Buffer.from(data), pem).toString('base64url')}`;
 }
@@ -36,7 +39,7 @@ function appJwt(appId, pem, nowMs) {
 const tagOf = (inst, key) => ((inst.Tags || []).find((t) => t.Key === key) || {}).Value;
 const taskTag = (task, key) => ((task.tags || []).find((t) => t.key === key) || {}).value;
 
-function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log = console.log }) {
+function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, env, log = console.log }) {
   const org = env.GITHUB_ORG;
   // Instances that can still be (or become) a runner: everything not terminated.
   const alive = (i) => i.State.Name !== 'terminated';
@@ -180,6 +183,49 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     if (tag(STACK_TAG) !== env.STACK_NAME || tag(PURPOSE_TAG) !== 'workspace') return;
     const runner = tag(RUNNER_TAG);
     if (launchTime(runner) <= new Date(volume.CreateTime).getTime()) return runner;
+  }
+
+  // A launcher can disappear before it knows the task ARN, even before
+  // RunTask answers. Give it its whole launch window AND the maximum task
+  // lifetime before trusting an empty cluster listing. Still check every
+  // running and stopping task: a timeout is not evidence that one ended.
+  async function launchGone(runner, live) {
+    if (live.has(runner) || !(now() - launchTime(runner) > MAX_AGE_MS + GRACE_MS)) return false;
+    // A task can appear late, after the cluster inventory. Either view
+    // protects its launch and any reader left behind.
+    const startedBy = jobPrefix + runner.slice(runnerPrefix.length);
+    const found = await ecs.listTasks({ cluster: env.CLUSTER, startedBy })
+      .catch(() => { throw new Error('Cannot confirm the workspace task ended.'); });
+    return Array.isArray(found.taskArns) && !found.taskArns.length && !found.nextToken;
+  }
+
+  async function sweepReaders(guard, snapshot, rows, live) {
+    // Retry the original expiry before any stale release. A failed or
+    // ambiguous launch never records one. The scan alone cannot extend it.
+    if (guard.expiresAt > now()) {
+      const head = rows.get(guard.destination);
+      // A paginated scan can miss the publication altogether. Only a
+      // newer generation or an equal or later deadline settles it here.
+      const settled = head && (head.generation > guard.generation || (head.generation === guard.generation
+        && head.snapshot === snapshot && head.expiresAt >= guard.expiresAt));
+      if (!settled) {
+        const refresh = refreshHistory(env.VOLUME_TABLE, { ...guard, snapshot }, guard.expiresAt);
+        try {
+          await catalog.transactWrite({ TransactItems: [{ Update: refresh }] });
+        } catch (error) {
+          // A concurrent refresh or replacement already settled this
+          // deadline. A conflict or missing reason proves nothing.
+          const reasons = error.CancellationReasons;
+          if (error.name !== 'TransactionCanceledException' || reasons?.length !== 1
+            || reasons[0]?.Code !== 'ConditionalCheckFailed') throw new Error('Could not refresh the restored workspace.');
+        }
+      }
+    }
+    for (const runner of guard.readers) {
+      if (!await launchGone(runner, live)) continue;
+      await releaseReader(catalog, env.VOLUME_TABLE, snapshot, runner);
+      log(`sweeper: released workspace reader ${runner}`);
+    }
   }
 
   async function sweepWorkspaces(volumes, live, uncertain) {
@@ -329,12 +375,22 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     const terminated = await sweepInstances(instances);
     const stacks = await attempt(listJobStacks, []);
     const volumes = await attempt(listWorkspaces, []);
+    const rows = catalog && await attempt(() => listCatalog(catalog, env.VOLUME_TABLE)
+      .catch(() => { throw new Error('Cannot list the volume catalog.'); }));
     const { tasks, stopped } = await checkTasks('RUNNING');
     const removed = runners ? await attempt(() => sweepRunners(token, runners, instances, tasks, removalsEnd)) : [];
     const over = stacks.filter((s) => s.StackStatus !== 'DELETE_IN_PROGRESS' && now() - new Date(s.CreationTime).getTime() > GRACE_MS);
-    const { live, uncertain } = await liveLaunches(tasks, over.length || volumes.length);
+    const { live, uncertain } = await liveLaunches(tasks, over.length || volumes.length || rows?.size);
     const deleted = await attempt(() => sweepJobStacks(over, live));
     const reclaimed = await attempt(() => sweepWorkspaces(volumes, live, uncertain));
+    if (rows && !uncertain) {
+      for (const guard of rows.values()) {
+        const snapshot = /^readers\/(snap-[a-f0-9]+)$/.exec(guard.pk)?.[1];
+        if (snapshot && guard.readers instanceof Set) await attempt(() => sweepReaders(guard, snapshot, rows, live));
+      }
+      await attempt(() => sweepCatalog({ catalog, ec2, env, now, log, launchTime, live, launchGone }, rows)
+        .catch(() => { throw new Error('Could not clean up the volume catalog.'); }));
+    }
     if (failures.length) throw failures[0];
     return { terminated, stopped, removed, deleted, reclaimed };
   };
@@ -348,6 +404,8 @@ let live;
 exports.handler = async (event) => {
   if (!live) {
     const sm = require('@aws-sdk/client-secrets-manager');
+    const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
+    const { DynamoDBDocument } = require('@aws-sdk/lib-dynamodb');
     const ec2sdk = require('@aws-sdk/client-ec2');
     const ECS = require('@aws-sdk/client-ecs');
     const CF = require('@aws-sdk/client-cloudformation');
@@ -357,6 +415,7 @@ exports.handler = async (event) => {
     const cfc = new CF.CloudFormationClient({});
     const SecretId = process.env.SECRET_ARN;
     live = createHandler({
+      catalog: DynamoDBDocument.from(new DynamoDBClient({})),
       secret: {
         get: async () => JSON.parse((await smc.send(new sm.GetSecretValueCommand({ SecretId }))).SecretString),
       },
@@ -369,6 +428,8 @@ exports.handler = async (event) => {
           return out;
         },
         describeVolumes: (i) => ec2c.send(new ec2sdk.DescribeVolumesCommand(i)),
+        describeSnapshots: (i) => ec2c.send(new ec2sdk.DescribeSnapshotsCommand(i)),
+        deleteSnapshot: (i) => ec2c.send(new ec2sdk.DeleteSnapshotCommand(i)),
         deleteVolume: (i) => ec2c.send(new ec2sdk.DeleteVolumeCommand(i)),
         terminate: async (InstanceIds) => { await ec2c.send(new ec2sdk.TerminateInstancesCommand({ InstanceIds })); },
       },

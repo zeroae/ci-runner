@@ -46,8 +46,10 @@ Keep one role for jobs to invoke brokers. During the
 [migration](docs/runbook.md#try-the-broker-invoker-role-and-roll-back) only,
 allow both `ArtifactRole` and `BrokerInvokerRole` so pinned actions, queued
 jobs and reruns can still use the original ARN. Both trust only GitHub OIDC
-tokens for STS from repos of the org. Each grants only `lambda:InvokeFunction`
-on the exact artifact broker ARN. The broker checks a second token before
-signing anything ([ADR-0005](docs/adr/0005-artifacts-go-through-a-role-a-job-can-reach.md)).
+tokens for STS from repos of the org. Both grant only `lambda:InvokeFunction`.
+`ArtifactRole` names the artifact broker ARN alone. `BrokerInvokerRole`
+names exactly the artifact and volume broker ARNs. Neither broker has a
+public endpoint. Each has its own execution role and checks a second token
+for its own audience before granting access ([ADR-0005](docs/adr/0005-artifacts-go-through-a-role-a-job-can-reach.md)).
 Any wider trust or grant needs owner review first. Retire `ArtifactRole` and
 restore the single-role check when the migration ends.

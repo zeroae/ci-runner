@@ -8,12 +8,16 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { gzipSync } = require('node:zlib');
+const { volumeLaunch } = require('./volumes.js');
 const { unpack } = require('./unpack.js');
 
 // The runner's container in the task. The launcher's RunTask overrides it by name.
 const RUNNER = 'runner';
 const MARKER = 'zeroae/volume:v1';
 const WORKSPACE = 'workspace';
+// Allow protocol 1 only for the immutable build proved in Spec #121
+// (565089e). Never infer it from missing fields in a listener report.
+const DISK_ONLY_VERSION = '2.339.1-9ef516219aa2';
 // handoff/start.py exits with EX_CONFIG only when preparing the workspace fails.
 const WORKSPACE_ERROR = 78;
 // The container that makes the volumes writable, in a job that has any, before the
@@ -36,6 +40,8 @@ const GITHUB_MS = 3000;
 // GitHub gives a waiting job to its runner within seconds. One that doesn't
 // come is held back (a concurrency group), and is tried again later.
 const ACCEPT_MS = 180e3;
+// The file proving the listener has the job can precede the App's view of it.
+const ASSIGNMENT_MS = 30e3;
 // How long the patched runner may take to report a failed job, and to exit.
 const REPORT_MS = 30e3;
 const EXIT_MS = 5e3;
@@ -86,12 +92,20 @@ const STACK_TAGS = ['ci-runner:stack', 'ci-runner:runner', 'ci-runner:repo', 'ci
 // environment a step can read in /proc. That is why the image's wrapper
 // (ci-runner-idle-exit) runs only on the side, without the secret, to cap
 // cargo's jobs, and why the task has no init process.
-const START = [
+const startCommand = (marker) => [
   'cd /home/runner',
   'env -u WORKER_BOOTSTRAP /usr/local/bin/ci-runner-idle-exit true',
   'url=$(printf %s "$WORKER_BOOTSTRAP" | base64 -d | gunzip | jq -r .archive)',
   'rm -rf bin externals',
-  'curl -fsSL --retry 3 "$url" | tar -xzf -',
+  // The signed link also contains a session token. Feed curl its config
+  // on stdin. Check the archive ahead of start.py, since a restore-only
+  // version would accept the workspace and ignore the save instruction.
+  ...(marker ? [
+    'curl -fsSL --retry 3 --config - <<<"url = $url" | tar -xzf -',
+    'if [[ ! -r handoff/save.js ]]; then',
+    '  printf %s "$WORKER_BOOTSTRAP" | base64 -d | gunzip | jq -e ".workspace.save == null" >/dev/null || exit 78',
+    'fi',
+  ] : ['curl -fsSL --retry 3 "$url" | tar -xzf -']),
   'exec handoff/start.py',
 ].join('\n');
 
@@ -264,17 +278,27 @@ function layoutOf({ services: declaration, container, error }) {
 
 // The workspace path comes from the patched listener's github.workspace. A version
 // that omits it also lacks the task-side checks, so never guess a path for it.
-function markerProblem({ id, image, ports, settings, env: values = {}, workspace, ...other }, repo, sizeInGiB, limit) {
+function markerProblem({ id, image, ports, settings, env: values = {}, workspaceVersion, workspace, oidc, ...other }, repo, sizeInGiB, limit, diskOnly) {
   const name = repo.split('/')[1];
-  if (!/^[\w.-]+$/.test(name) || name === '.' || name === '..' || workspace !== `/home/runner/_work/${name}/${name}`) {
+  const incompatible = diskOnly ? workspaceVersion !== undefined || oidc !== undefined : workspaceVersion !== 2;
+  if (incompatible || !/^[\w.-]+$/.test(name) || name === '.' || name === '..' || workspace !== `/home/runner/_work/${name}/${name}`) {
     return 'The patched runner did not report the expected workspace. Check that the launcher and patched runner both support workspace disks.';
+  }
+  // Runner housekeeping owns these paths under _work. The image keeps the tool cache under /opt.
+  if (['_temp', '_actions', '_update', '_PipelineMapping'].includes(name)) {
+    return 'The repository name is reserved by the runner under _work. Remove the volume marker or rename the repository.';
   }
   if (!/^[A-Za-z_][\w-]*$/.test(id)) return 'The volume marker has an invalid name.';
   const field = settings[0] || (ports.length && 'ports') || Object.keys(other)[0];
   if (field) return `The volume marker does not support ${field}.`;
   const extra = Object.keys(values).find((key) => !['SAVE', 'SIZE'].includes(key));
   if (extra !== undefined) return `The volume marker does not support env${/^[\w.-]+$/.test(extra) ? '.' + extra : ' with this variable name'}.`;
-  if (values.SAVE !== 'false') return 'Set SAVE to false on the volume marker. Saving is not supported yet.';
+  if (diskOnly && values.SAVE !== 'false') return "This patched runner needs explicit SAVE: 'false' on the volume marker. It supports only a fresh workspace.";
+  if (!['true', 'false', undefined].includes(values.SAVE)) return 'Set SAVE to true or false on the volume marker.';
+  // A restore-only v2 listener would pair us with a task that cannot save.
+  if (values.SAVE !== 'false' && typeof oidc !== 'boolean') {
+    return 'This patched runner does not support saving a workspace. Ask the CI runner operator to update it.';
+  }
   if (!(sizeInGiB >= 1 && sizeInGiB <= Number(limit))) return `The volume marker needs SIZE in whole GiB from 1 to ${limit}.`;
 }
 
@@ -284,7 +308,7 @@ function markerProblem({ id, image, ports, settings, env: values = {}, workspace
 // {{resolve:...}} in it with the launcher's rights: so ids, images, ports and the
 // names of variables and volumes must be made of the characters such names have, and
 // options:, command:, entrypoint: and the paths of volumes must not have one.
-function refusal({ container, error, declaration, services, marker, sizeInGiB }, token, env, repo) {
+function refusal({ container, error, declaration, services, marker, sizeInGiB }, token, env, repo, diskOnly) {
   // GitHub's own words, with the job's secrets masked.
   if (error) return `GitHub could not evaluate this job's services: ${error}`;
   // First, since the messages below show names.
@@ -292,7 +316,7 @@ function refusal({ container, error, declaration, services, marker, sizeInGiB },
   if (exposed) return exposed;
   if (marker) {
     if (declaration.length - services.length > 1) return 'Use only one volume marker per job.';
-    const problem = markerProblem(marker, repo, sizeInGiB, env.WORKSPACE_MAX_GIB);
+    const problem = markerProblem(marker, repo, sizeInGiB, env.WORKSPACE_MAX_GIB, diskOnly);
     if (problem) return problem;
   }
   const why = () => {
@@ -680,6 +704,9 @@ function endOf(ended, about) {
     stopped = `${exits.length > 1 ? 'one of the services' : `the service ${exits[0].name}`} stopped while the job waited for its services to be healthy:`;
   }
   const { exitCode } = shown({ name: RUNNER }) || {};
+  const setupFailure = about.restoring
+    ? 'restored workspace setup failed. Check the task log for unsafe or unreadable paths, filesystem size and mount errors. For unsafe contents, change the marker service ID to start a fresh history.'
+    : 'workspace setup failed. Ask the CI runner operator to check the disk mount and ownership, then verify that the launcher and patched runner versions are compatible.';
   const what = (cut) => [
     own(cut),
     ofTask && explained(ofTask, cut(ecsReason(ofTask, about))),
@@ -687,7 +714,7 @@ function endOf(ended, about) {
     !listed && othersUnpulled(task, services) && 'other images weren\'t pulled either and may be wrong too',
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(ecsReason(c.reason, about))}`),
     sizeInGiB && exitCode === WORKSPACE_ERROR
-      ? 'workspace setup failed. Ask the CI runner operator to check the disk mount and ownership, then verify that the launcher and patched runner versions are compatible.'
+      ? setupFailure
       : Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
     stopped,
   ].filter(Boolean).join('; ');
@@ -719,9 +746,10 @@ const tooLarge = (what) => new Error(`This job's services are too large for one 
 
 // Match every disk of this launch to its task by the unique runner name,
 // even after the job stack is gone. No repository or job contents on the disk tags.
-function workspaceVolume(name, sizeInGiB, env) {
+function workspaceVolume(name, sizeInGiB, env, source) {
   return { name: WORKSPACE, managedEBSVolume: {
     roleArn: env.VOLUME_ROLE_ARN, volumeType: 'gp3', sizeInGiB, encrypted: true,
+    ...(source && { snapshotId: source.snapshot, filesystemType: 'xfs' }),
     terminationPolicy: { deleteOnTermination: true },
     tagSpecifications: [{ resourceType: 'volume', tags: [
       { key: 'ci-runner:stack', value: env.STACK_NAME }, { key: 'ci-runner:purpose', value: 'workspace' },
@@ -772,7 +800,7 @@ function jobTemplate(name, version, { declaration, services, marker }, { arch, r
         ...(disks.length && { Volumes: disks }),
         ContainerDefinitions: [
           { Name: RUNNER, Image: env.RUNNER_IMAGE, Essential: true, LogConfiguration,
-            EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', START],
+            EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', startCommand(marker)],
             ...(runnerMounts.length && { MountPoints: runnerMounts }),
             Environment: [
               { Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) },
@@ -808,7 +836,7 @@ function jobTemplate(name, version, { declaration, services, marker }, { arch, r
   };
 }
 
-function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp }) {
+function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp }) {
   const work = path.join(tmp, 'ci-runner-services');
   // The version each pointer named when this copy of the launcher last read it,
   // and the versions unpacked in the copy.
@@ -859,7 +887,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     // Every version has the one for x64. If S3 can't say, the launch fails and is retried:
     // GitHub's job isn't accepted yet.
     const archive = `versions/${version}/${ARCHES[arch].archive}`;
-    return { version, dir, archive: arch === 'x64' || await s3.has(archive, CALL_MS) ? archive : undefined };
+    return {
+      version, dir, diskOnly: version === DISK_ONLY_VERSION,
+      archive: arch === 'x64' || await s3.has(archive, CALL_MS) ? archive : undefined,
+    };
   }
 
   async function until(check, ms) {
@@ -870,7 +901,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // Runs the patched runner for one job, in a root of its own: it writes the
   // runner's configuration there. They talk through files (docs/stack.md,
   // "The patched runner").
-  function start(dir, jitConfig, arch) {
+  function start({ dir, diskOnly }, jitConfig, arch) {
     const root = fs.mkdtempSync(path.join(work, 'job-'));
     const files = path.join(root, 'handoff');
     fs.mkdirSync(files);
@@ -879,7 +910,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     // the services' env:, whose runner.arch is that of the task, not of the launcher.
     const child = spawn(path.join(root, 'bin/Runner.Listener'), ['run', '--jitconfig', jitConfig], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch, CI_WORKSPACE_VERSION: '1', DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
+      env: {
+        PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch,
+        CI_WORKSPACE_VERSION: diskOnly ? '1' : '2', DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1',
+      },
     });
     let output = '';
     let exited = false;
@@ -895,6 +929,11 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     // It runs, and has not reported how its job ended.
     const running = () => !exited && !has('stopped');
     const lastWords = () => output.trim().split('\n').slice(-3).join(' | ');
+    // JSON.parse can quote a fragment of the assignment in its error.
+    const readReport = (file) => {
+      try { return JSON.parse(fs.readFileSync(path.join(files, file), 'utf8')); }
+      catch { throw new Error('The patched runner did not provide a readable assignment.'); }
+    };
     return {
       running,
       lastWords,
@@ -903,14 +942,21 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         await until(() => has('ready') || !running(), ms);
         return has('ready');
       },
-      services: () => JSON.parse(fs.readFileSync(path.join(files, 'services'), 'utf8')),
+      services: () => readReport('services'),
       // The job's github.token: where the runner that evaluated the services took it
       // from. If the assignment has none, that is empty for them too.
-      token: () => JSON.parse(fs.readFileSync(path.join(files, 'job'), 'utf8')).variables?.['system.github.token']?.value,
+      token: () => readReport('job').variables?.['system.github.token']?.value,
       // The runner's entry of the job's secret, as start.py reads it, with the task's archive.
-      bootstrap: (archive, marker) => gzipSync(JSON.stringify({
+      bootstrap: (archive, { marker, sizeInGiB }, { source, writer } = {}) => gzipSync(JSON.stringify({
         job: fs.readFileSync(path.join(files, 'job'), 'utf8'), archive,
-        workspace: marker && { path: marker.workspace, env: marker.env },
+        workspace: marker && (diskOnly ? { path: marker.workspace, env: marker.env } : {
+          version: marker.workspaceVersion, path: marker.workspace, env: marker.env ?? {}, restore: !!source,
+          // An opted-out reader still works with a restore-only v2 task.
+          ...(marker.env?.SAVE !== 'false' && { save: writer ? {
+            attempt: writer, role: env.BROKER_INVOKER_ROLE_ARN, region: env.BROKER_REGION, stack: env.STACK_NAME,
+          } : false }),
+          ...(source && { sizeInGiB, rename: source.rename }),
+        }),
         ...Object.fromEntries(CONFIGURATION.map((f) => [f, fs.readFileSync(path.join(root, f), 'base64')])),
       })).toString('base64'),
       release: () => tell('release'),
@@ -977,6 +1023,19 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     }
   }
 
+  async function readAssignment({ readJob, remaining, runnerId }, held) {
+    const end = now() + ASSIGNMENT_MS;
+    let job;
+    do {
+      if (!held.running()) throw died(held);
+      job = await readJob(Math.max(1, Math.min(end - now(), LAST_CALL_MS))).catch(() => undefined);
+      if (completed(job) || (job?.status === 'in_progress' && job.runner_id && (job.runner_id !== runnerId || job.runner_name))) break;
+      if (remaining() < LAUNCH_MARGIN_MS || now() + GITHUB_MS >= end) break;
+      await sleep(GITHUB_MS);
+    } while (now() < end);
+    return job;
+  }
+
   const died = (held) => new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
 
   // Watches until the job's first step starts in the task. Its runner renews the
@@ -991,10 +1050,11 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // If ECS stops the task because it has no capacity for it, answers { lack }, its reason,
   // once the task has ended: no part of it can run any more. `lastly` is when no new task
   // would be started for the job; from then on this throws what `unplaced` makes.
-  async function takeover(held, task, { services, sizeInGiB }, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
+  async function takeover(held, attempt, { services, sizeInGiB }, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced, restoring }) {
+    const { task } = attempt;
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
-    const about = { arch, checked, services, sizeInGiB, group: env.RUNNER_LOG_GROUP, task };
+    const about = { arch, checked, services, sizeInGiB, restoring, group: env.RUNNER_LOG_GROUP, task };
     let released = false;
     // The task as last shown, and why it ended, once it has.
     let seen;
@@ -1014,8 +1074,13 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     const timeLeft = () => released || now() < (placed ? placed + SERVICES_MS : Math.max(lastly, began + LATE_MS));
     while (remaining() > WATCH_MARGIN_MS && timeLeft()) {
       // The task is read first: a job with no step after its task's end gets none.
-      const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }, callMs()).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
+      const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }, callMs()).then((r) => {
+        // Only the current task can prove a restore has ended.
+        if (restoring && (r.failures?.length || r.tasks?.length !== 1 || r.tasks[0]?.taskArn !== task)) return;
+        return r.tasks?.[0];
+      }, () => undefined);
       seen = shown || seen;
+      if (shown?.taskArn === task && ['STOPPED', 'DELETED'].includes(shown.lastStatus)) attempt.stopped = true;
       if (shown && hadMachine(shown)) placed ??= now();
       const lack = shown && !placed && lackOf(shown);
       if (!lack) end = endOf(shown, about) || end;
@@ -1023,8 +1088,13 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (health.length) waiting = health.filter((c) => c.healthStatus !== 'HEALTHY').map((c) => c.name);
       // ECS shows a service's health up to 10 s late, but not that it started the
       // runner, for which all of them were healthy.
-      if (shown && (shown.containers || []).some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING')) waiting = [];
-      release();
+      const running = shown?.containers?.some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING');
+      if (running) waiting = [];
+      // A network interface can be attached while EBS is still trying
+      // to create the disk. Retain the session for a possible cold retry.
+      if (!restoring || running || shown?.lastStatus === 'RUNNING') release();
+      const failedRestore = restoring && !released && seen?.stopCode === 'TaskFailedToStart'
+        && !seen.startedAt && !(seen.containers || []).some(hasRun);
       unopened ||= lack ? undefined : notOpened(shown, about);
       const job = await readJob().catch(() => null);
       if (cancelled(job)) return { handoff: 'cancelled' };
@@ -1037,7 +1107,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (lack && now() >= lastly) break;
       // ECS documents STOPPED as the end; before it, the task's network is taken down.
       if (lack && ['STOPPED', 'DELETED'].includes(shown.lastStatus)) return { lack };
-      if (end && job !== null) throw new Error(end);
+      if (end && job !== null) {
+        if (!failedRestore) throw new Error(end);
+        if (attempt.stopped) return { refused: end };
+      }
       if (health.some((c) => c.healthStatus === 'UNHEALTHY') && job !== null) {
         const failures = failuresIn(shown, about);
         const several = failures.filter((f) => f.blamed).length > 1;
@@ -1051,6 +1124,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     if (!placed) throw seen ? unplaced() : new Error(`ECS did not show the job's task for ${Math.round((now() - began) / 1000)} s after it was started, so the job could not be handed to it`);
     if (!released) {
       const seconds = Math.round((now() - placed) / 1000);
+      if (restoring && !waiting.length) {
+        throw new Error(`The runner with the restored workspace did not start within ${seconds} s. Check the task and workspace disk in ECS.`);
+      }
       const failures = failuresIn(seen, about);
       const late = waiting.filter((id) => !failures.some((f) => f.name === id))
         .map((name) => ({ name, say: () => `${name} is still not healthy`, ran: checkedIn(seen, [name]).some(hasRun) }));
@@ -1086,19 +1162,26 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       let error;
       try {
         const answer = await ecs.runTask(input, callMs());
+        // An incomplete workspace launch can still own a task. Replay the
+        // same token until ECS supplies its ARN or a definite refusal.
+        if (layout.marker && !answer.tasks?.[0]?.taskArn && (answer.tasks?.length || !answer.failures?.length)) {
+          throw new Error('Incomplete ECS workspace task response.');
+        }
         attempt.unsure = undefined;
         if (answer.tasks && answer.tasks[0]) return { task: answer.tasks[0].taskArn };
         const why = refusalsIn(answer);
         if (kindOf(why) === 'capacity') return { lack: why };
-        throw Object.assign(new Error(`no task launched: ${explained(why, ecsReason(why, layout))}`), { answered: true });
+        return { refused: `no task launched: ${explained(why, ecsReason(why, layout))}` };
       } catch (e) {
-        if (e.answered) throw e;
         const text = String(e.message || e);
         const kind = kindOf(text);
         error = explained(text, ecsReason(text, layout));
         if (!isRefusal(e)) attempt.unsure = `ECS did not say whether it started the job's task: ${error}`;
         else if (kind === 'capacity' && !attempt.unsure) return { lack: text };
-        else if (kind === 'limit' || (kind !== 'capacity' && !isThrottle(e))) throw new Error(error);
+        else if (kind === 'limit' || (kind !== 'capacity' && !isThrottle(e))) {
+          if (attempt.unsure) throw new Error(error);
+          return { refused: error };
+        }
       }
       await pause(wait);
       const end = attempt.unsure ? lastRepeat : last;
@@ -1217,14 +1300,32 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     const stackName = `${env.STACK_NAME}-job-${launchId}`;
     // The one under way: its task, or that ECS hasn't said whether there is one.
     let attempt = {};
-    const ended = async (outcome) => ({
-      ...outcome, ...(['taken over', 'not seen'].includes(outcome.handoff) ? { task: attempt.task } : await cleanUp(attempt, stackName, timed)), version,
-    });
+    let volume;
+    let skipped;
+    const ended = async (outcome) => {
+      const handed = ['taken over', 'not seen'].includes(outcome.handoff);
+      // A stop request or a failed search after a lost reply proves nothing
+      // about a disk still being provisioned. Let the sweeper reconcile it.
+      const finished = !attempt.unsure && (!attempt.task || attempt.stopped);
+      let pending;
+      try {
+        if (!handed) await volume?.end();
+        if (volume?.source && (outcome.handoff === 'taken over' || finished)) await volume.release(outcome.handoff === 'taken over');
+      } catch {
+        pending = true;
+      }
+      const cleanup = handed ? { task: attempt.task } : await cleanUp(attempt, stackName, timed);
+      return { ...outcome, ...cleanup, version, ...skipped, ...(pending && { volumeCleanupPending: true }) };
+    };
     try {
       const runner = await patchedRunner(repo, arch);
       version = runner.version;
-      held = start(runner.dir, jitConfig, arch);
+      held = start(runner, jitConfig, arch);
       const ours = (j) => Boolean(j && j.status === 'in_progress' && j.runner_id === runnerId);
+      const confirm = (job) => {
+        if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
+        if (volume && !volume.matches(job)) throw new Error('GitHub no longer shows the same volume job attempt.');
+      };
       // The job, after a moment if GitHub doesn't show it with this runner yet.
       const settled = (j) => (ours(j) || completed(j) ? j : readUntil(readJob, ours, remaining));
       const latest = async () => settled(await readThroughErrors(readJob, remaining));
@@ -1233,17 +1334,43 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!given) return { failure: wait.why, unassigned: wait.unassigned };
       if (wait.why) throw new Error(wait.why);
 
-      const layout = layoutOf(held.services());
-      const { services, marker, sizeInGiB } = layout;
-      const refused = refusal(layout, held.token(), env, repo);
+      const report = held.services();
+      const layout = layoutOf(report);
+      const { services, marker } = layout;
+      const refused = refusal(layout, held.token(), env, repo, runner.diskOnly);
       if (refused) throw new Error(refused);
       if (!runner.archive) throw new Error(noArchive(arch, version));
+      if (marker && runner.diskOnly) {
+        // The #121 listener never sends assignment evidence. Even a signed
+        // delivery must not let this build select or bind a history.
+        if (report.assignment !== undefined) throw new Error('The workspace assignment does not match the selected patched runner.');
+      } else if (marker && report.assignment && launch.queued?.volume) {
+        const job = await readAssignment(launch, held);
+        confirm(job);
+        volume = await volumeLaunch({
+          catalog, table: env.VOLUME_TABLE, ec2, launch: timed, assignment: report.assignment, marker, job,
+          family: stackName, now, sleep, canRetry: () => remaining() > WATCH_MARGIN_MS,
+          skipSave: (attemptKey, reason) => { skipped = { attempt: attemptKey, volumeSaveSkipped: reason }; },
+        });
+      }
+      const coldSize = layout.sizeInGiB;
+      if (volume?.source) {
+        if (marker.env?.SIZE === undefined) layout.sizeInGiB = volume.source.sizeInGiB;
+        if (layout.sizeInGiB < volume.source.sizeInGiB || layout.sizeInGiB > Number(env.WORKSPACE_MAX_GIB)) {
+          throw new Error('SIZE cannot shrink a saved workspace or exceed the stack limit. For a fresh history, change the marker service ID.');
+        }
+      }
       // Before the stack is made: it may be too large.
-      const secret = secretOf(held.bootstrap(await s3.link(runner.archive, LINK_SECONDS), marker), services);
+      const link = await s3.link(runner.archive, LINK_SECONDS);
+      const bootstrap = () => secretOf(held.bootstrap(link, layout, volume), services);
+      const secret = bootstrap();
       const stack = await createJobStack(stackName, version, layout, timed);
-      await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
       const taskRequest = { ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName };
-      if (marker) taskRequest.volumeConfigurations = [workspaceVolume(name, sizeInGiB, env)];
+      const configure = async (SecretString) => {
+        await jobSecret.put({ SecretId: stack.Secret, SecretString }, callMs());
+        if (marker) taskRequest.volumeConfigurations = [workspaceVolume(name, layout.sizeInGiB, env, volume?.source)];
+      };
+      await configure(secret);
 
       // Before each request: a job cancelled or lost meanwhile gets no task, so this throws.
       // While the job waits for ECS, until `end`, a read that fails costs only time: there
@@ -1254,7 +1381,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
           let unread = 'it did not show the job';
           try { job = await (end ? readJob().then(settled) : latest()); } catch (e) { if (!end) throw e; unread = e.message || e; }
           if (!held.running()) throw died(held);
-          if ((job || !end) && !ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
+          if (job || !end) confirm(job);
           const late = remaining() < LAUNCH_MARGIN_MS;
           if (job) return late ? 'no time left to start the task' : undefined;
           if (late || now() >= end) return `GitHub could not be read, to tell whether the job was still this CI runner's: ${unread}`;
@@ -1287,12 +1414,25 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         const input = { ...taskRequest, clientToken: `${launchId}-${tries}` };
         const answer = await requestTask(attempt, input, layout, { check, pause, last: lastly, lastRepeat: Math.max(lastly, began + LATE_MS), remaining, callMs });
         if (answer.ending) throw lack ? short(answer.ending) : new Error(answer.ending);
+        let { refused: failure } = answer;
         ({ task: attempt.task, lack } = answer);
         if (attempt.task) {
-          const outcome = await takeover(held, attempt.task, layout, { ...timed, lastly, unplaced: short });
-          if (!outcome.lack) return await ended(outcome);
-          lack = outcome.lack;
+          if (volume) {
+            // The ECS reply might have been lost for minutes.
+            confirm(await readAssignment(launch, held));
+            await volume.bind(attempt.task);
+          }
+          const outcome = await takeover(held, attempt, layout, { ...timed, lastly, unplaced: short, restoring: !!volume?.source });
+          if (outcome.handoff) return await ended(outcome);
+          ({ refused: failure, lack } = outcome);
           attempt = {};
+          if (lack) await volume?.bind(null);
+        }
+        if (failure) {
+          if (!await volume?.startColdIfMissing()) throw new Error(failure);
+          layout.sizeInGiB = coldSize;
+          await configure(bootstrap());
+          continue;
         }
         await pause(ATTEMPT_MS);
       }

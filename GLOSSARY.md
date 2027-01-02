@@ -51,13 +51,19 @@ _Avoid_: workspace (the checkout can be one of the directories), artifact (belon
 An entry under `services:` that requests a **persistent volume** on a **Fargate capacity**. A marker starts no **service container**.
 
 **Volume key**:
-The name by which jobs in a repository ask for the same **persistent volume**. Jobs can choose a common key across workflows, but each key still follows the repository's branch, pull request and architecture rules.
+The calling workflow file, executing YAML job ID and marker service ID together. On verified default branch pushes, that key selects one history per repository ID, default branch and architecture. Matrix variants on the same architecture share it.
 
 **Volume generation**:
-One saved version of all the directories in a **persistent volume**. A job publishes a generation when it makes that version available to later jobs.
+A saved version of a **persistent volume** made available to later jobs by the **volume publisher**.
 
 **Volume broker**:
-The proposed broker that checks a job's request to save its **persistent volume**. A request can only concern the job's own copy.
+The private Lambda that verifies a writer's identity and requests a snapshot of its active task's own disk.
+
+**Pending receipt**:
+The **volume broker**'s acknowledgement that it recorded the snapshot ID for this job attempt and destination. The snapshot can still be incomplete and the job can still fail.
+
+**Volume publisher**:
+The scheduled Lambda that checks the exact job's final success and the completed snapshot. It publishes a **volume generation** only if the destination still has the generation the writer saw at launch, including an empty destination.
 
 **Service job**:
 A job on a **Fargate capacity** that declares **service containers**, a **volume marker** or both. On an EC2 capacity, a job with services is an ordinary job.
@@ -108,4 +114,4 @@ The original IAM role a job of an org repo assumes through STS with its GitHub O
 _Avoid_: runner role, job role
 
 **Broker invoker role**:
-The IAM role a job can select in place of the artifact role during migration. It trusts the same GitHub OIDC tokens, may only invoke the artifact broker and is attached to no runner.
+The IAM role used by current artifact actions and by workspace writers. It trusts the same GitHub OIDC tokens as the **artifact role**. Spec #123 grants it only invocation of the **artifact broker** and the **volume broker**. It is attached to no runner.

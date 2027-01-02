@@ -50,6 +50,11 @@ Parameters:
     MinValue: 50
     MaxValue: 16384
     Description: Largest gp3 workspace a Fargate job can request in GiB. The default workspace needs 50 GiB.
+  VolumeSaves:
+    Type: String
+    Default: enabled
+    AllowedValues: [enabled, paused]
+    Description: Pause new workspace save claims while existing claims, restores and scheduled cleanup continue.
   ExistingOidcProviderArn:
     Type: String
     Default: ""
@@ -193,6 +198,24 @@ Resources:
         - { AttributeName: place, KeyType: RANGE }
       TimeToLiveSpecification: { AttributeName: until, Enabled: true }
 
+  # A volume launch outlives the job's place in the waiting line. Both the
+  # history and the signed attempt must support strongly consistent reads.
+  VolumeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-volumes"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: state, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: by-state
+          KeySchema:
+            - { AttributeName: state, KeyType: HASH }
+          Projection: { ProjectionType: KEYS_ONLY }
+
   # --- webhook: verify, label contract, fence 3, enqueue ----------------------
   WebhookLogGroup:
     Type: AWS::Logs::LogGroup
@@ -315,6 +338,42 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:PutItem, dynamodb:Query, dynamodb:DeleteItem]
                 Resource: !GetAtt WaitingTable.Arn
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*", "attempt/*", "readers/*"]
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*"]
+              - Effect: Allow
+                Action: dynamodb:ConditionCheckItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*"]
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["readers/*"]
+              # Refresh only after takeover or on replay of a recorded takeover, conditional on the selected source.
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*"]
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes: [pk, generation, snapshot, expiresAt]
+              - Effect: Allow
+                Action: ec2:DescribeSnapshots
+                Resource: "*"
               # The budgets count instances' vCPUs; no resource-level permissions.
               - Effect: Allow
                 Action: ec2:DescribeInstances
@@ -483,6 +542,7 @@ Resources:
           SUBNET_IDS: !Join [",", [!Ref Subnet0, !Ref Subnet1, !Ref Subnet2]]
           QUEUE_URL: !Ref JobQueue
           WAITING_TABLE: !Ref WaitingTable
+          VOLUME_TABLE: !Ref VolumeTable
           SPOT_VCPU_CAP: !Ref SpotVcpuCap
           ONDEMAND_VCPU_CAP: !Ref OnDemandVcpuCap
           FARGATE_SPOT_VCPU_CAP: !Ref FargateSpotVcpuCap
@@ -500,6 +560,8 @@ Resources:
           RUNNER_LOG_GROUP: !Ref RunnerTaskLogGroup
           EXECUTION_ROLE_ARN: !GetAtt RunnerExecutionRole.Arn
           VOLUME_ROLE_ARN: !GetAtt WorkspaceVolumeRole.Arn
+          BROKER_INVOKER_ROLE_ARN: !GetAtt BrokerInvokerRole.Arn
+          BROKER_REGION: !Ref AWS::Region
           WORKSPACE_MAX_GIB: !Ref WorkspaceMaxGiB
       Code:
         ZipFile: |
@@ -542,6 +604,59 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !Ref AppSecret
+              - Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes: [pk, readers, retiring, snapshot, generation, expiresAt, histories, attempts, state, claim, disk, runner_name, destination]
+                  StringEquals:
+                    dynamodb:Select: SPECIFIC_ATTRIBUTES
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["readers/*"]
+              - Effect: Allow
+                Action: dynamodb:ConditionCheckItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "history/*", "readers/*"]
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*", "quota/*"]
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: ["TransactWriteItems"]
+              - Effect: Allow
+                Action: dynamodb:DeleteItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "quota/*", "readers/*"]
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: ["TransactWriteItems"]
+              - Effect: Allow
+                Action: ec2:DescribeSnapshots
+                Resource: "*"
+              # Snapshot ARNs have no account field. Check ownership and
+              # require all five tags that the broker supplies on creation.
+              - Effect: Allow
+                Action: ec2:DeleteSnapshot
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+                Condition:
+                  StringEquals:
+                    ec2:Owner: !Ref AWS::AccountId
+                    aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName
+                    aws:ResourceTag/ci-runner:purpose: workspace
+                  StringLike:
+                    aws:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"
+                    aws:ResourceTag/ci-runner:attempt: "attempt/?*/?*/?*/?*"
+                    aws:ResourceTag/ci-runner:claim: "?*"
               # Neither describe action supports resource-level permissions.
               - Effect: Allow
                 Action: [ec2:DescribeInstances, ec2:DescribeVolumes]
@@ -607,7 +722,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-sweeper"
-      Description: Ends CI runner instances and tasks over 2 hours old and removes orphan registrations, job stacks and workspace disks.
+      Description: Ends CI runner instances and tasks over 2 hours old and reclaims registrations, job stacks, disks and snapshots.
       Runtime: nodejs22.x
       Handler: index.handler
       Role: !GetAtt SweeperRole.Arn
@@ -622,6 +737,8 @@ Resources:
           GITHUB_ORG: !Ref GitHubOrg
           RUNNER_GROUP: !Ref RunnerGroup
           CLUSTER: !Ref RunnerCluster
+          VOLUME_TABLE: !Ref VolumeTable
+          ACCOUNT_ID: !Ref AWS::AccountId
       Code:
         ZipFile: |
           //@inline functions/sweeper.js
@@ -1272,6 +1389,221 @@ Resources:
         ZipFile: |
           //@inline functions/broker.js
 
+  VolumeBrokerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-volume-broker"
+      RetentionInDays: !Ref LogRetentionDays
+
+  VolumeBrokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "PowerUserPB-${AWS::StackName}-volume-broker"
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "PowerUserPB-${AWS::StackName}-volume-broker"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt VolumeBrokerLogGroup.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecret
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "quota/*"]
+              # Reserve a place with the claim. Only the publisher can publish.
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "quota/*"]
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: ["TransactWriteItems"]
+              - Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName
+              - Effect: Allow
+                Action: [ec2:DescribeVolumes, ec2:DescribeSnapshots]
+                Resource: "*"
+              # EC2 authorizes the source volume and new snapshot separately.
+              - Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/ci-runner:stack: !Ref AWS::StackName
+                    ec2:ResourceTag/ci-runner:purpose: workspace
+                  StringLike:
+                    ec2:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"
+              - Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/ci-runner:stack: !Ref AWS::StackName
+                    aws:RequestTag/ci-runner:purpose: workspace
+                  StringLike:
+                    aws:RequestTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"
+                    aws:RequestTag/ci-runner:attempt: "attempt/*"
+                    aws:RequestTag/ci-runner:claim: "?*"
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: ["ci-runner:stack", "ci-runner:purpose", "ci-runner:runner", "ci-runner:attempt", "ci-runner:claim"]
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: CreateSnapshot
+                    aws:RequestTag/ci-runner:stack: !Ref AWS::StackName
+                    aws:RequestTag/ci-runner:purpose: workspace
+                  StringLike:
+                    aws:RequestTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"
+                    aws:RequestTag/ci-runner:attempt: "attempt/*"
+                    aws:RequestTag/ci-runner:claim: "?*"
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: ["ci-runner:stack", "ci-runner:purpose", "ci-runner:runner", "ci-runner:attempt", "ci-runner:claim"]
+
+  VolumeBrokerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-volume-broker"
+      Description: Records a pending snapshot of the verified job's attached workspace.
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt VolumeBrokerRole.Arn
+      Timeout: 20
+      MemorySize: 512
+      LoggingConfig:
+        LogGroup: !Ref VolumeBrokerLogGroup
+      Environment:
+        Variables:
+          GITHUB_ORG_ID: !Ref GitHubOrgId
+          STACK_NAME: !Ref AWS::StackName
+          ACCOUNT_ID: !Ref AWS::AccountId
+          SECRET_ARN: !Ref AppSecret
+          VOLUME_TABLE: !Ref VolumeTable
+          VOLUME_SAVES: !Ref VolumeSaves
+      Code:
+        ZipFile: |
+          //@inline functions/volume-broker.js
+
+  # GitHub and EC2 can finish in either order, long after the runner exits.
+  VolumePublisherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-volume-publisher"
+      RetentionInDays: !Ref LogRetentionDays
+
+  VolumePublisherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # Leave room for a 36-character stack name within IAM's 64 characters.
+      RoleName: !Sub "PowerUserPB-${AWS::StackName}-volume-publish"
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "PowerUserPB-${AWS::StackName}-volume-publish"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt VolumePublisherLogGroup.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecret
+              - Effect: Allow
+                Action: dynamodb:Query
+                Resource:
+                  - !GetAtt VolumeTable.Arn
+                  - !Sub "${VolumeTable.Arn}/index/by-state"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys: ["pending", "claiming"]
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "history/*"]
+              - Effect: Allow
+                Action: dynamodb:ConditionCheckItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*", "readers/*"]
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "history/*", "quota/*"]
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: ["TransactWriteItems"]
+              - Effect: Allow
+                Action: ec2:DescribeSnapshots
+                Resource: "*"
+
+  VolumePublisherFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-volume-publisher"
+      Description: Recovers interrupted saves and publishes the first completed snapshot from a successful job.
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt VolumePublisherRole.Arn
+      Timeout: 60
+      MemorySize: 512
+      LoggingConfig:
+        LogGroup: !Ref VolumePublisherLogGroup
+      Environment:
+        Variables:
+          STACK_NAME: !Ref AWS::StackName
+          ACCOUNT_ID: !Ref AWS::AccountId
+          SECRET_ARN: !Ref AppSecret
+          VOLUME_TABLE: !Ref VolumeTable
+      Code:
+        ZipFile: |
+          //@inline functions/volume-publisher.js
+
+  VolumePublisherSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-volume-publisher"
+      ScheduleExpression: rate(1 minute)
+      Targets:
+        - Id: publisher
+          Arn: !GetAtt VolumePublisherFunction.Arn
+
+  VolumePublisherPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref VolumePublisherFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt VolumePublisherSchedule.Arn
+
   # Keep this role for pinned actions, queued jobs and reruns during the
   # migration to BrokerInvokerRole (CODING_STANDARDS.md, IAM).
   ArtifactRole:
@@ -1333,7 +1665,9 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: lambda:InvokeFunction
-                Resource: !GetAtt ArtifactBrokerFunction.Arn
+                Resource:
+                  - !GetAtt ArtifactBrokerFunction.Arn
+                  - !GetAtt VolumeBrokerFunction.Arn
 
   # The patched runner's published versions, and the pointers to two of them
   # (patched-runner/publish.sh). Not the artifact bucket: that one forgets its
@@ -1415,7 +1749,7 @@ Outputs:
     Description: The role a job assumes (AssumeRoleWithWebIdentity) to invoke the artifact broker.
     Value: !GetAtt ArtifactRole.Arn
   BrokerInvokerRoleArn:
-    Description: The role a job can opt into for artifact uploads and downloads.
+    Description: The role a job assumes to invoke the artifact and volume brokers.
     Value: !GetAtt BrokerInvokerRole.Arn
   ArtifactBrokerFunctionName:
     Description: The artifact broker, which a job invokes for a presigned URL.

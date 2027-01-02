@@ -197,6 +197,11 @@ terminated.
    leading zeros. The disk must be over **20 minutes** old,
    `available` and have no attachments. This also covers a failed launch
    whose job stack is already gone.
+7. Reconciles abandoned readers, expires published histories and reclaims
+   unused snapshots and catalog entries. See [retention and cleanup](#retention-and-cleanup).
+   Catalog discovery precedes task discovery. Uncertain task ownership
+   defers this work. A failed catalog operation fails the sweep after
+   independent cleanup has run.
 
 The two task lists in steps 3 and 5 protect both job stacks and disks. Each capacity
 attempt has the same runner name and `startedBy` (the job stack name). Any
@@ -300,7 +305,10 @@ App's webhook points at), for each delivery:
    labels, installation_id}` (`label` is the capacity label, lower case;
    `vcpus` is 2, 4, 8 or 16; `arch` is `x64` or `arm64`), plus `services: true`
    for a job with the service label, and answers `202`. A message without
-   `services` is an ordinary job.
+   `services` is an ordinary job. For private Fargate service jobs the
+   message also carries `volume` with `repository_id`, `default_branch`,
+   `head_branch`, `run_attempt` and the ID from `check_run_url` as `check_run_id`. Missing
+   evidence cannot authorize [workspace reuse](#private-workspace-disks).
 
 **The job label** (ADR-0004). A job must carry one label unique to it,
 `ci-job-<run_id>-<run_attempt>-<job key>-<matrix index>`, compared
@@ -736,9 +744,9 @@ call. The launcher makes it after its ordinary checks and after it mints the
 runner's registration:
 
 ```js
-createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
-  -> launchServiceJob({ repo, name, runnerId, jitConfig, arch, capacity, other, request, readJob, remaining, retrying })
-  -> { handoff, why, unreported, unstopped, task, version } | { failure, unassigned }
+createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
+  -> launchServiceJob({ repo, name, runnerId, jitConfig, arch, capacity, other, request, readJob, readWorkflow, queued, remaining, retrying })
+  -> { handoff, why, unreported, unstopped, task, version, volumeCleanupPending, attempt, volumeSaveSkipped } | { failure, unassigned }
 ```
 
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
@@ -793,6 +801,10 @@ What it does, in order:
    the assignment (`job`, below). No other secret can get there: GitHub takes the
    `secrets` context only under `env:` and `credentials:`, and drops a job's output
    that holds a secret.
+   For a v2 marker handoff the launcher also verifies the assignment and selects
+   any restore before it builds the stack. `queued` carries the signed
+   delivery's evidence and `readWorkflow` reads the repository and run
+   attempt. See [private workspace disks](#private-workspace-disks).
 4. Creates the **job stack** and waits for it, about 10 s. A
    [volume marker](#private-workspace-disks) alone makes a runner-only task.
 5. Writes the job's secret (below). The runner's entry holds the assignment, the
@@ -1078,7 +1090,11 @@ stop the cluster's tasks (`ecs:StopTask`), by the same grant as the sweeper's. I
 none of them. Only the execution role reads the secrets.
 
 **Its log** has one line per accepted job, `{repo, job_id, handoff, why,
-unreported, unstopped, task, version}`:
+unreported, unstopped, task, version}`. A failure to finish catalog
+cleanup adds `volumeCleanupPending: true`. If a verified writer must
+start cold without save authority, the line also carries the numeric
+IDs in `attempt` and a [fixed reason in `volumeSaveSkipped`](runbook.md#diagnose-a-missing-volume-save).
+Explicit readers and ineligible jobs omit both fields.
 
 | `handoff` | Meaning |
 |---|---|
@@ -1178,10 +1194,10 @@ For each event it:
 A GitHub failure fails the invocation, and EventBridge's async invoke retries
 it. Two events handled at the same moment can still report twice.
 
-The launcher, the notifier and the sweeper each carry their own copy of
+The launcher, notifier, sweeper and `volume-github.js` each carry a copy of
 `appJwt()` and `gh()`, because bundling a shared module costs more template
-bytes than the copies. `test/conventions.test.js` fails if the copies differ,
-so change all three at once.
+bytes than the copies. `patched-runner/github.js` also shares the API URL,
+`b64u()` and `appJwt()`. `test/conventions.test.js` checks all copies.
 
 Its role allows `GetSecretValue` on the secret, `ec2:DescribeInstances`, and
 `ecs:DescribeTasks` only on the cluster's tasks.
@@ -1260,10 +1276,12 @@ can be accepted in one place and run in a task that starts later
 launcher uses it for service jobs (see "A service job"). The runbook's "Publish,
 prove or roll back the patched runner" has the commands.
 
-- **`listener.patch`** touches only the listener. Its logic is in the new file
-  `Handoff.cs`, called from `Runner.cs` and `JobDispatcher.cs`; its tests are
-  `HandoffL0.cs`, inside GitHub's own suite.
-- **`start.py`** and **`hook.js`** run in the task (below).
+- **`listener.patch`** changes the listener (`Handoff.cs`, `Runner.cs` and
+  `JobDispatcher.cs`) and the worker (`Worker.cs`). For workspace protocol
+  v2 the worker suppresses its assignment trace and uses a generic error
+  if it cannot read the assignment. `HandoffL0.cs` and `WorkerL0.cs` run
+  inside GitHub's suite.
+- **`start.py`**, **`hook.js`** and **`save.js`** run in the task (below).
 - **`build.sh`** makes a version, of GitHub's newest full release or of one it is
   given. It asks GitHub for the release's commit and the SHA-256 of its x64 and arm64
   archives, and checks them all. A machine of either architecture builds both. It also says whether `main` has newer ones of the files that decide
@@ -1282,12 +1300,12 @@ prove or roll back the patched runner" has the commands.
 one for the task on each architecture, and a record of the release they all come from.
 The launcher has its own because the listener runs without the worker and is a quarter
 of the size. Each architecture has its own listener, built for it. Everything in the archives
-is GitHub's own build, but for our `Runner.Listener.dll` and `handoff/`:
+is GitHub's own build, but for our `Runner.Listener.dll`, `Runner.Worker.dll` and `handoff/`:
 
 | Object in `RunnerBucketName` | Holds |
 |---|---|
 | `versions/<version>/launcher.tar.gz` (33 MB) | `bin/`: what the listener loads, 75 MB unpacked |
-| `versions/<version>/task.tar.gz` (142 MB) | for a task on `x64`: GitHub's whole archive, and `handoff/start.py` and `handoff/hook.js` |
+| `versions/<version>/task.tar.gz` (142 MB) | for a task on `x64`: the patched listener and worker, the rest of GitHub's archive and `handoff/{start.py,hook.js,save.js}` |
 | `versions/<version>/task-arm64.tar.gz` (92 MB) | the same for a task on `arm64`. The versions made before service jobs could use `arm64` have none; they are published all the same, and serve `x64` |
 | `versions/<version>/release.json` | the GitHub release it was built from: `{release, commit, sha256: {x64, arm64}}`, the last of GitHub's archives. `build.sh` takes this JSON in place of a release, and then builds from exactly that. It refuses a record whose `sha256` is one string: that version has no `arm64` archive, and only the commit that made it builds it again. The versions made before the weekly update have none |
 | `live` | the live version's name and a newline, such as `2.339.1-0123456789ab`. Its metadata holds what the record says of it (below) |
@@ -1299,7 +1317,7 @@ is GitHub's own build, but for our `Runner.Listener.dll` and `handoff/`:
 upload that stopped halfway: it can be neither live nor the candidate.
 
 **Its name** is `<release>-<hash>`. The hash covers our own files that decide what
-it holds (`listener.patch`, `start.py`, `hook.js` and `build.sh`) and nothing of
+it holds (`listener.patch`, `start.py`, `hook.js`, `save.js` and `build.sh`) and nothing of
 GitHub's, so two versions with the same hash differ only by the GitHub release.
 
 `functions/unpack.js` unpacks `launcher.tar.gz` in a Lambda, whose image has no
@@ -1473,7 +1491,7 @@ root. `CI_TASK_ARCH`, `x64` or `arm64`, tells it the architecture of the job's t
 | File | Written by | Meaning |
 |---|---|---|
 | `ready` | runner | the job is accepted and renewed once; `services` and `job` can be read |
-| `services` | runner | JSON: `{container, services: [{id, image, ports, settings, env, options, entrypoint, command, volumes, workspace}], error}`. Only a volume marker has `workspace`. The values can be secret |
+| `services` | runner | JSON: `{container, services: [{id, image, ports, settings, env, options, entrypoint, command, volumes, workspace, workspaceVersion, oidc}], error, assignment}`. Only a marker adds workspace fields and assignment evidence. The values can be secret |
 | `job` | runner | the assignment, for the task. It holds the job's secrets; the launcher reads the GitHub token in it (`variables`, `system.github.token`) |
 | `renewed` | runner | the time the assignment now lasts until, ISO 8601 in UTC; rewritten every minute |
 | `release` | launcher | the task's runner is about to start: close the GitHub session, keep renewing |
@@ -1519,11 +1537,27 @@ services don't evaluate, `error` is GitHub's message, with the job's
 secrets masked. The launcher decides which ordinary service settings
 it supports.
 
-For a [volume marker](#private-workspace-disks), the current listener
-checks that the launcher set `CI_WORKSPACE_VERSION=1`. Otherwise it
-refuses the marker, returning an empty service list and the reason in
-`error`. The current launcher refuses the marker if an older
-listener omits the workspace path.
+**Workspace protocol during rollout.** Before starting the listener the
+launcher sets `CI_WORKSPACE_VERSION` from the immutable build selected
+for this job. That build supplies both the listener and the task archive
+for the job's architecture. Capacity retries keep both. A new launch
+reads the pointers again, including after candidate cleanup or rollback.
+The marker image stays `zeroae/volume:v1` with either protocol.
+
+- Only `2.339.1-9ef516219aa2` ([Spec #121](persistent-volume-proof.md#private-workspace-with-saving-disabled))
+  gets protocol 1. A marker must set `SAVE: 'false'`. The listener reports
+  the evaluated `github.workspace` without `workspaceVersion`, `oidc` or
+  `assignment`. The launcher rejects conflicting fields. It gives the task
+  a fresh encrypted disk and skips the volume catalog entirely.
+- Every other build gets protocol 2. A marker requires `workspaceVersion: 2`
+  and the expected path. The listener reports assignment fields separately
+  from the full job and, unless saving was explicitly disabled, an `oidc`
+  boolean from the system connection. A save request requires that boolean.
+  A restore-only v2 archive can handle an explicit reader. The marked task's
+  start command refuses a save instruction if `handoff/save.js` is absent.
+
+Missing evidence never switches protocols. An incompatible marker fails
+before steps. Ordinary service jobs need no workspace evidence.
 
 GitHub sends a cancellation to the open session. Until `release` that is this
 runner's, which then reports the job cancelled; after it, the task's. A
@@ -1535,7 +1569,10 @@ with two variables:
 - `WORKER_BOOTSTRAP`, the runner's entry of the job's secret: base64 of gzip of a JSON object with
   `job` (the file's text) and `.runner`, `.credentials` and
   `.credentials_rsaparams` (each file's base64). A marked job adds
-  `workspace` with the checkout path and marker settings. The
+  `workspace` with the checkout path and marker settings. Protocol 2 adds
+  the version, restore flag, size and rename data on restore, and the save decision.
+  Only a writer gets the attempt key, role ARN, region and stack in `save`.
+  An unverified request gets `false` and an explicit reader omits `save`. The
   script removes it from the environment, so no step inherits it. Make the
   script the container's entry point: a wrapper that starts it would keep the
   secret in its own environment, which a step can read in `/proc`.
@@ -1588,49 +1625,94 @@ runbook says what they mean to the owner.
 
 ## Private workspace disks
 
-Both Fargate capacities and architectures use the same
-[service job handoff](#a-service-job), even for a [marker alone](persistent-volumes.md).
-Each launch starts cold. There is no snapshot, broker call or job OIDC
-permission for this disk.
+This is the Spec #123 implementation. See [proof status](persistent-volume-proof.md)
+and [rollout order](runbook.md#prove-workspace-reuse). Both Fargate
+capacities and architectures use the [service job handoff](#a-service-job).
 
-1. The launcher sets `CI_WORKSPACE_VERSION=1` for the listener. For the
-   exact evaluated image `zeroae/volume:v1` the listener reports
-   `github.workspace`. Each side refuses a marker if the other lacks this
-   support. Before creating a job stack, `refusal()` checks the path against
-   the repository, allows only one marker, requires `SAVE: 'false'` and
-   accepts only an optional `SIZE` in whole GiB from 1 to `WorkspaceMaxGiB`
-   (initial ceiling 200, default request 50). The token and template
-   checks still apply.
-2. `SERVICE_LAYOUT` keeps the entire declaration in order, including the
+1. Before creating a job stack, `refusal()` validates one exact evaluated
+   marker `zeroae/volume:v1`, its workspace path and its settings.
+   Both protocols reject repository names `_temp`, `_actions`, `_update`
+   and `_PipelineMapping`. The runner owns these paths under `_work`
+   and can clear them before steps run.
+   With protocol 2, `SAVE` accepts `'true'` (default) or `'false'`. `SIZE` is
+   whole GiB from 1 to `WorkspaceMaxGiB` (initial ceiling 200).
+   The token and template checks apply to both protocols. The #121 build
+   requires explicit `SAVE: 'false'` and skips ahead to step 5. It uses
+   the same runner-only mount, size limits, startup and cleanup checks
+   for fresh disks, with no history, reader or save hook.
+2. The launcher matches the listener's report to the signed webhook
+   evidence and the GitHub App's view of the private repository, caller
+   run attempt and assigned job. Allow up to 30 s for assignment lag.
+   Check numeric IDs, runner name and ID, job, check run, SHA and push
+   `after`, full ref in both assignment and event payload, default branch
+   and caller workflow ref. Only a verified default branch push can use
+   history. Other triggers and incomplete evidence, including old messages,
+   cannot read or save. An ineligible job can run cold if the catalog
+   is unavailable for its optional binding. A conflicting binding or
+   a lost assignment still ends the handoff. Missing
+   OIDC permission fails an eligible writer before the stack is created.
+3. `VolumeTable` (`<stack>-volumes`) is separate from the waiting line.
+   `history/<repository id>/<hash>` hashes the default branch ref,
+   architecture, caller workflow path, executing YAML job ID and marker
+   ID together. The launcher reads the history consistently. If a snapshot
+   appears expired, it checks the reader record for a confirmed restore,
+   applies any outstanding refresh and rereads the history. This also
+   catches a sweep that applied the refresh and removed the reader record
+   between reads. A failed lookup or replay gives a cold disk without
+   save authority. An absent or
+   expired publication or a confirmed missing snapshot permits a cold
+   writer. The attempt keeps the observed generation, including absence,
+   independently of the source.
+4. Select only an owned, completed, encrypted, unarchived snapshot of
+   the recorded size. One transaction checks the publication and expiry,
+   records the launch and adds its runner to `readers/<snapshot id>`
+   unless retirement has started. Retry confirmed transaction conflicts
+   twice within the launch budget. A changed publication allows one
+   reselection. Exhausted selection or uncertain snapshot evidence gives
+   a cold build without a save hook or broker authority, even with a
+   valid token. A pending save never delays launch or hides a publication.
+5. `SERVICE_LAYOUT` keeps the entire declaration in order, including the
    marker with its variable names. Its values travel in the runner's
    bootstrap secret. Only real services count for ports, individual
    secret entries, container limits, dependencies and health checks.
    A marker alone produces no `DependsOn` or volume helper.
-3. The job stack declares `workspace` with `ConfiguredAtLaunch`. Only
+6. The job stack declares `workspace` with `ConfiguredAtLaunch`. Only
    `runner` mounts it, directly at `/home/runner/_work/<repo>/<repo>`.
    Ordinary volumes get separate ECS names (`service-0`, `service-1`, …).
    Even a service volume called `workspace` stays at
    `/mnt/services/workspace` in the runner. The helper sees only ordinary
    volumes.
-4. `RunTask` requests a fresh encrypted gp3 volume with
-   `deleteOnTermination: true`. The size goes to ECS outside the template.
-   Each capacity attempt keeps the settings and the same stack, purpose
-   and runner tags. After an uncertain response the launcher repeats the
-   same request with the same client token.
-5. Before resuming the job, `start.py` verifies the real mount, gives
-   the runner ownership, sets mode `0700` and checks for an empty, writable
-   directory. If the layout or mount check fails, `start.py` exits with
-   code 78. On success it unsets `ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT`
-   before starting the listener so the worker's assignment stays out of
-   the task log.
-   The runner configuration, assignment, temporary files and siblings of
-   the checkout stay on task storage. The hook compares the
-   worker's marker and `GITHUB_WORKSPACE` with the private settings in
-   `handoff/workspace.json`. A mismatch fails setup. The marker keeps an
-   empty port slot so subsequent services get their own ports.
-6. ECS detaches and deletes the disk on termination. The
-   [sweeper](#the-sweeper) checks detached disks independently of the
-   lifetime of the job stack.
+7. `RunTask` requests a fresh encrypted gp3 disk with
+   `deleteOnTermination: true`, stack, purpose and runner tags, and
+   on restore the snapshot ID and `filesystemType: xfs`. Default to
+   50 GiB cold or inherit the restored size. A job can request growth
+   up to the ceiling. Shrinkage fails setup. The launcher checks assignment
+   again and, for a cataloged attempt, binds the returned task conditionally
+   by runner, state, revision and previous task. Capacity retries keep the
+   selection. An uncertain response reuses the client token. After a launch
+   failure, a confirmed missing snapshot permits a retry cold with the same
+   observed generation.
+8. `start.py` checks the real writable mount, runner ownership and mode
+   `0700`. A fresh mount must be empty. On restore it checks filesystem
+   size with `statvfs`, allowing the larger of 128 MiB or 1/256 of the
+   requested bytes for overhead. [Actual growth still needs proof](persistent-volume-proof.md#required-live-evidence).
+   It rejects special files, unreadable directories, linked Git metadata
+   and unsafe links before use. On repository rename it can rewrite the
+   previous default HTTPS origin without following config includes.
+   Custom remotes stay untouched. A workspace setup error exits 78.
+   Configuration, assignment,
+   temporary files and siblings stay outside the checkout.
+9. Startup suppresses diagnostic stdout. `hook.js` compares the evaluated
+   marker and physical path to `handoff/workspace.json`. With protocol 2,
+   startup also sets the worker's v2 flag. The hook compares device and
+   inode and checks the completion hook and OIDC availability for writers.
+   A marker keeps an empty port slot.
+   Confirmed takeover refreshes the selected generation's expiry before
+   releasing the reader. A confirmed end of launch also releases it.
+   An uncertain task can leave protection for the sweeper.
+10. ECS detaches and deletes the disk on termination. The
+    [sweeper](#the-sweeper) checks detached disks independently of the
+    job stack and snapshots.
 
 **Who manages the disk.** The launcher receives `WORKSPACE_MAX_GIB` and
 `VOLUME_ROLE_ARN`. It can pass `WorkspaceVolumeRole` only to
@@ -1638,50 +1720,165 @@ permission for this disk.
 (`aws:SourceAccount`) with `AmazonECSInfrastructureRolePolicyForVolumes`
 and the `PowerUserAccess` boundary. The existing execution role is still
 passed only to `ecs-tasks.amazonaws.com`. Neither role is available to
-the job. See the [rollout checks](runbook.md#prove-a-private-workspace).
+the job. See the [rollout checks](runbook.md#prove-workspace-reuse).
+
+## Saving and publishing a workspace
+
+The attempt key is `attempt/<repository id>/<run id>/<run attempt>/<check run id>`.
+The launch row binds this key to the workflow job, eligibility, save
+intent, destination, source, runner and current task. The job label and
+display name grant no access. Any step with OIDC permission can ask
+for a token. The token proves identity and cannot establish completion.
+
+1. Only a verified writer runs `handoff/save.js` via
+   `ACTIONS_RUNNER_HOOK_JOB_COMPLETED`. After action posts and
+   `cleanup_job` it checks the cleanup marker and original mount, then
+   runs the startup path check via `start.py --check-workspace` in an
+   isolated Python process with an empty environment. Exit 78 reports
+   rejected contents. Other check failures report that verification
+   failed, with a separate warning on timeout or interruption. All skip
+   the save. Otherwise the hook flushes with `sync -f`, requests
+   two OIDC tokens and invokes the broker.
+   One **30 s** deadline covers these operations, including STS and the
+   CLI call. The CLI uses a private temporary home in `/dev/shm` removed
+   on exit. Tokens go through files, outside the checkout and arguments.
+   A skipped or failed save warns without changing the job result.
+2. STS takes the `sts.amazonaws.com` token for `BrokerInvokerRole`.
+   The private `<stack>-volume-broker` Lambda accepts only `{token}`
+   for `<stack>-volumes`. Both brokers use `oidc.js` to check GitHub's
+   signature, issuer, lifetime, their own audience, numeric org ID and
+   private visibility. The signed attempt selects the row consistently.
+   The broker checks event, ref, SHA and save authority. For a new claim
+   it independently checks GitHub still shows this job in progress on
+   this runner and ECS still shows the bound task running. Its one attached
+   workspace must match the encrypted in-use EC2 disk and launch tags.
+   Ownership keys must match exactly. A duplicate in any case disqualifies
+   the task or disk.
+3. A transaction moves the active binding to `claiming` and reserves
+   quota. Only the claimant calls `CreateSnapshot`, once, with the five
+   ownership tags below. A transaction stores its ID, marks the attempt
+   `pending` and adds the attempt to `pending/<history key>`. Only then
+   can the hook receive the claim ID as a pending receipt and return
+   before normal GitHub completion. Replays while pending return the
+   same receipt. A missing response never authorizes blind creation.
+   Recovery can adopt one uniquely matching owned snapshot after reading
+   all pages. A page missing `Snapshots` leaves the claim unresolved.
+   A timeout can leave a durable receipt.
+4. Every minute EventBridge invokes `<stack>-volume-publisher`.
+   The `by-state` index discovers `claiming` and `pending` keys. The
+   publisher rereads each attempt consistently, recovers interrupted
+   claims and checks the repository, exact run, job, check run, runner
+   and final GitHub success independently. Both Lambdas use App tokens
+   restricted to the repository and Actions read. The publisher checks
+   ownership, source disk, tags, encryption, size and completed,
+   unarchived state. Neither the notifier nor a successor drives this.
+5. Publication atomically compares the destination generation (or
+   absence), advances it, resolves the attempt and removes its pending
+   membership and quota claim. A competing winner keeps the publication.
+   A writer that started cold on expiry records the old snapshot and
+   observation time. Its transaction also requires that snapshot and
+   checks that neither the history nor the reader record has a deadline
+   past that time. A confirmed restore can therefore supersede a cold
+   save without changing the generation.
+   Failed or cancelled jobs and terminal snapshot errors cannot publish.
+   Incomplete evidence, including a lost job or a slow snapshot, gets up
+   to 30 minutes from the claim, then the publisher abandons it. A repeated
+   delivery or lost transaction reply cannot advance the generation twice.
+
+### Pausing new saves
+
+`VolumeSaves` defaults to `enabled`. It sets only the volume broker's
+`VOLUME_SAVES`. After token and launch eligibility checks, only that exact
+value lets an `active` attempt request a new claim. With `paused` or a
+missing setting the broker logs `skipped` with reason `paused` and returns
+`{error: "paused"}` without reserving quota, changing the binding or
+creating a snapshot. The existing completion hook warns and the job
+keeps its result. There is no backlog of skipped saves to replay.
+
+The [in-place recovery](runbook.md#pause-and-resume-workspace-saves)
+applies across the stack. Requests already running can finish. A signed
+retry for `claiming` can still recover a uniquely owned snapshot, and
+`pending` returns the same receipt. Publication, reader protection,
+seven-day expiry and cleanup continue normally. The parameter changes
+neither writer setup nor the restore path, runner selection or artifact
+permissions.
+
+### Workspace permissions
+
+The [two job roles](#the-artifact-store) have invocation rights only.
+The following grants apply to the stack's own catalog and resources.
+For full conditions see [the built-template tests](../test/template.test.js).
+
+| Execution role | Workspace access |
+|---|---|
+| `LauncherRole` | Describe snapshots. Get history, attempt and readers, put attempt, condition-check history, update readers and refresh history expiry (attributes limited to `pk`, `generation`, `snapshot`, `expiresAt`). Pass the ECS roles as described above. |
+| `VolumeBrokerRole` | Read the App secret, get attempt and quota, transactionally update attempt, pending and quota. Describe only stack-tagged tasks in the runner cluster. EC2 volume and snapshot describe calls require `Resource: "*"`. Create a snapshot from this account and region's workspace disk with stack, purpose and runner tags. Require exactly `ci-runner:stack`, `ci-runner:purpose`, `ci-runner:runner`, `ci-runner:attempt` and `ci-runner:claim` on creation. Tag only during `CreateSnapshot`. No publication or deletion. |
+| `VolumePublisherRole` | Read the App secret, query the table and index for the two unfinished states, get attempt and history, condition-check history and readers and transactionally update attempt, pending, history and quota. Describe snapshots only on EC2. Only its schedule gets the invoke permission. |
+| `SweeperRole` | Scan projected cleanup fields, update readers, condition-check attempts, histories and readers. Transactionally update history and quota and delete attempt, pending, quota and reader rows. Describe snapshots. Delete only regional snapshots with this account as owner and all five tag conditions. |
+
+The two new Lambda roles trust Lambda, have the `PowerUserAccess`
+boundary and write their own log groups. Neither broker has a public
+endpoint. The volume broker has no S3 grant and the artifact broker
+has no catalog or disk grant.
+
+### Retention and cleanup
+
+The broker reserves a place in `quota/<repository id>` in the
+transaction that claims a save, before asking EC2 for a snapshot.
+Claims for the same destination share one of the 100 places. At capacity
+the job gets a warning and can finish. The publisher removes a claim
+when it publishes or abandons the attempt. The publisher or sweeper can
+give the place back only when the destination has neither a publication
+nor another claim.
+
+A publication and a confirmed worker takeover after restore each set the
+source history's expiry to seven days later. The launcher retries a
+transient refresh or reader release twice within its remaining budget.
+If it cannot confirm the refresh, it tries to record the destination,
+generation and latest requested expiry on `readers/<snapshot id>` while
+it still holds the reader. This record counts immediately, even before
+the next sweep. The launcher and sweeper replay only the original
+deadline while it is in the future and the same snapshot and generation
+still need it. A conditional update prevents shortening a later expiry
+or reviving a cleared publication. A reader alone cannot prove success.
+If an outage prevents both writes, the reader still protects the snapshot
+during launch, but there is no durable evidence to extend retention.
+
+Before releasing a stale reader, the sweeper checks any recorded
+refresh. Even if the scan missed the history, a conditional update can
+apply the deadline or confirm that a newer refresh or replacement won.
+An ambiguous cancellation, a transaction conflict or a failed check
+keeps that reader protected. The sweep processes other snapshots before
+reporting the failure.
+
+A pending replacement leaves the previous snapshot readable until it
+expires. The sweeper checks expiry, generation and snapshot again and
+requires an empty reader set. It clears
+the publication and advances the counter. Keep the counter even after the
+last snapshot is gone. Otherwise a delayed writer could match a second
+empty history or another generation 1.
+
+The sweeper checks the snapshot's source disk ID, encryption, account
+and all five ownership tags. It claims retirement in one transaction
+that checks the terminal attempt, the unpublished snapshot and absence
+of readers. It keeps the claim across a failed delete. A later sweep can
+finish the same deletion. An interrupted launch keeps its reader through
+the launch window and maximum task lifetime. After two hours plus the
+20-minute grace period, the sweeper checks running and stopping tasks
+and looks up the launch by `startedBy` again before releasing it.
+
+See [diagnostics by attempt](runbook.md#diagnose-a-missing-volume-save)
+and [cleanup and rollback](runbook.md#clean-up-and-roll-back-workspace-reuse).
 
 ## Proposed persistent volumes on Fargate
 
-Saving and restoring files and explicit directory mappings remain
-[proposals](persistent-volumes.md#proposed-workspace-reuse). All four
-planning ADRs are Proposed. The [prototype](persistent-volume-proof.md#can-the-completion-hook-register-a-pending-save-in-time)
-used a local launcher and a temporary broker.
-
-1. Extend the [volume marker](adr/0000-001-volume-marker-and-ebs-snapshots.md)
-   to support multiple mappings on the single runner-only disk.
-2. Resolve the [volume key and inheritance](adr/0000-002-persistent-volume-inheritance.md)
-   from the job and its GitHub event. Remember the generation at the
-   **destination**, including an empty destination when restoring from
-   the default branch. A wait for a pending save uses the launcher's
-   existing 900 s budget and must respect the cutoff for starting a task
-   with 90 s left.
-   Protect the chosen snapshot through capacity retries until the restore
-   finishes or the launch ends. Expose the directories before the first
-   step. A job with no eligible snapshot gets empty directories.
-3. For a job eligible to save, check for OIDC permission at setup unless
-   it opted out. The completion hook should flush writes and request the
-   snapshot while the task still owns the volume. The volume broker must
-   record the pending save and acknowledge the request before the runner
-   reports completion to GitHub. This lets a job in the same concurrency
-   group discover the pending save without holding the first task open
-   until EBS finishes.
-4. [Publish](adr/0000-003-publishing-volume-generations.md) only when EBS
-   reports completion and GitHub reports success for that job attempt.
-   Check the destination generation and advance it in one atomic operation.
-   A concurrent winner, failed save or cancelled job leaves the current
-   generation intact. The [sweeper](#the-sweeper) can reclaim superseded,
-   expired and abandoned snapshots once no launch depends on them, and
-   remove orphaned volumes.
-
-The broker invoker role currently allows only artifact broker calls.
-The [proposal](adr/0000-004-shared-broker-invoker-role.md) would let a
-job invoke the volume broker through that role too. Share the OIDC verification code with
-[the artifact broker](#the-artifact-store), keeping separate audiences,
-authorization rules and Lambda execution roles. The launch record binds
-the GitHub job attempt to the task and volume. Neither a task role nor a
-caller-supplied volume ID is needed. See the
-[role migration](runbook.md#proposed-broker-role-migration) for the
-temporary overlap with `ArtifactRole`.
+The four planning ADRs stay **Proposed**. The remaining
+[workflow options](persistent-volumes.md#proposed-workspace-reuse) cover
+[mappings](adr/0000-001-volume-marker-and-ebs-snapshots.md) (#124),
+[inheritance and explicit keys](adr/0000-002-persistent-volume-inheritance.md)
+(#125–126), [waiting and retention controls](adr/0000-003-publishing-volume-generations.md)
+(#127–128). The [shared role decision](adr/0000-004-shared-broker-invoker-role.md)
+awaits the separate retirement in #130.
 
 ## The artifact store
 
@@ -1708,8 +1905,11 @@ The template's resources:
   or `ExistingOidcProviderArn`), with `aud` `sts.amazonaws.com` and `sub`
   `StringLike` `repo:<GitHubOrg>/*` or `repo:<GitHubOrg>@<GitHubOrgId>/*`
   (GitHub's two subject formats). Each has the `PowerUserAccess` boundary,
-  a one-hour session limit and just `lambda:InvokeFunction` on the artifact
-  broker. No runner carries either role. The [temporary overlap](../CODING_STANDARDS.md#iam)
+  a one-hour session limit and only `lambda:InvokeFunction`.
+  `ArtifactRole` names only `ArtifactBrokerFunction`. `BrokerInvokerRole`
+  names exactly `ArtifactBrokerFunction` and `VolumeBrokerFunction` in
+  Spec #123. Neither can invoke the publisher. No runner carries either role.
+  The [temporary overlap](../CODING_STANDARDS.md#iam)
   keeps pinned actions, queued jobs and reruns working during migration.
 - **`ArtifactBrokerFunction`**, `${stack}-artifact-broker`
   (`functions/broker.js`), with no Function URL and no resource policy.
@@ -1736,19 +1936,18 @@ The template's resources:
   (`gh api orgs/<org> --jq .id`).
 
 Run `make outputs` to find the values for both
-[`upload-artifact`](https://github.com/zeroae/actions/blob/v1.0.0/upload-artifact/action.yml)
-and [`download-artifact`](https://github.com/zeroae/actions/blob/v1.0.0/download-artifact/action.yml).
+[`upload-artifact`](https://github.com/zeroae/actions/blob/v1.1.0/upload-artifact/action.yml)
+and [`download-artifact`](https://github.com/zeroae/actions/blob/v1.1.0/download-artifact/action.yml).
 
 | Stack output | Input on both actions |
 |---|---|
 | `ArtifactRoleArn` | `role-arn` for rollback. Both actions at v1.0.0 default to this ARN on the live `ci-runner` stack. |
-| `BrokerInvokerRoleArn` | `role-arn` to opt in. |
+| `BrokerInvokerRoleArn` | `role-arn` default for both actions at v1.1.0 and the moving v1 tag (#129). |
 | `ArtifactBrokerFunctionName` | `function-name` for either role. Both actions default to `ci-runner-artifact-broker`. |
 
-Give both jobs `id-token: write` and set
-`role-arn: ${{ env.ARTIFACT_ROLE_ARN }}` under `with` on both actions. Set the workflow's
-`ARTIFACT_ROLE_ARN` to the value of `BrokerInvokerRoleArn` to try it,
-or to the value of `ArtifactRoleArn` to switch both back. Keep the file,
+Give both jobs `id-token: write`. On this stack omit `role-arn` for
+the current defaults. For rollback explicitly supply the original
+`ArtifactRoleArn` on both actions. Keep the file,
 artifact name and broker the same. Follow the
 [runbook example](runbook.md#try-the-broker-invoker-role-and-roll-back)
 and record the role choice, run ID, attempt and checksum result for each run.

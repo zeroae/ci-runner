@@ -337,6 +337,7 @@ test('a GitHub call that hangs is given up long before the run\'s 60 s, and the 
     }
   }
   const sdk = new Proxy({
+    DynamoDBDocument: { from: () => ({ scan: async () => ({ Items: [] }) }) },
     async* paginateDescribeInstances() { yield { Reservations: [{ Instances: [{ ...instance('i-old', 0), LaunchTime: new Date(Date.now() - 200 * 60e3) }] }] }; },
   }, { get: (own, name) => own[name] || (name.endsWith('Client') ? Client : class { constructor(input) { Object.assign(this, { of: name, input }); } }) });
   const load = Module._load;
@@ -855,14 +856,17 @@ test('the sweeper may terminate only instances carrying the stack tag', () => {
   ]);
 
   const describe = all.filter((s) => s.some((l) => l.includes('ec2:Describe')));
-  assert.deepEqual(describe, [['Effect: Allow', 'Action: [ec2:DescribeInstances, ec2:DescribeVolumes]', 'Resource: "*"']]);
+  assert.deepEqual(describe, [
+    ['Effect: Allow', 'Action: ec2:DescribeSnapshots', 'Resource: "*"'],
+    ['Effect: Allow', 'Action: [ec2:DescribeInstances, ec2:DescribeVolumes]', 'Resource: "*"'],
+  ]);
 
   const secrets = all.filter((s) => s.some((l) => l.includes('secretsmanager:')) && !s.some((l) => l.includes('-job-*')));
   assert.deepEqual(secrets, [['Effect: Allow', 'Action: secretsmanager:GetSecretValue', 'Resource: !Ref AppSecret']]);
 
   const logs = all.filter((s) => s.some((l) => l.includes('logs:')));
   assert.equal(logs.length, 1);
-  assert.equal(all.length, 11, 'nothing else is granted');
+  assert.equal(all.length, 18, 'nothing else is granted');
 });
 
 test('the sweeper may list, describe and stop only the tasks of the stack\'s cluster', () => {

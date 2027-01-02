@@ -1,5 +1,175 @@
 # Fargate workspace proof record
 
+## Workspace reuse on default branch pushes
+
+**Spec #123, local checks only, 2027-01-02.** The second review fixes
+await combined re-review, checks on the exact reviewed revision and a
+separate, scoped coordinator handoff.
+No deployment, candidate change or private canary run is recorded for
+this proof. The earlier empty-disk and prototype results below cover
+different paths.
+
+### Second review checks
+
+- With shared fakes, a writer starting after the old expiry but before
+  the next sweep inherited the recorded restore's 100 GiB snapshot.
+  A cold writer that saw expiry before confirmation lost publication
+  when a restore refreshed either record. The DynamoDB emulator checked
+  both records at commit and allowed a genuinely expired replacement.
+  Repeated sweeps reclaimed the losing snapshots and stale readers.
+- A refresh or replacement after the scan left the winner intact.
+  A transaction conflict or missing cancellation reason kept the
+  affected reader protected while another stale reader was released.
+- Ran the [log query](runbook.md#diagnose-a-missing-volume-save) locally
+  with launcher events and simulated CLI responses. It showed all three
+  skip reasons on matching attempts and excluded unrelated attempts,
+  unknown reasons and private values. Opt-outs and ineligible jobs
+  produced no launcher skip.
+- The completion hook distinguished rejected contents from a failed
+  check and a missing interpreter. The local version inputs give
+  `2.339.1-78e1b4b7a4cf`. With simulated upstream inputs, both task
+  archives included the changed hook. Checkout v6.1.0 passed again
+  with simulated capacity. Native checks on the final reviewed revision
+  and actual filesystem growth on both architectures remain pending.
+- The built resource changes against `565089e` and the decoded notifier
+  comparison match the first review checks below. The launcher now reads
+  reader records and the publisher can check them in a transaction.
+  The two job roles matched `c32887d`.
+
+### First review checks
+
+At `48e7d2a` on Linux arm64 with Node 22.24.0, AWS emulator 1.0.1632
+and `REQUIRE_AWS_EMULATOR=1`, the following checks passed without skips.
+
+| Check | Local result |
+|---|---|
+| `make test` | 1,372 tests, including #121 and #123 handoffs, cold builds without save authority, transaction conflicts, recovery of a confirmed restore before reader cleanup and agreement between completion and startup on unsafe paths. |
+| `make build` | 340,236 bytes. Against a clean build of `565089e`, nine resources added, eight modified, none removed, one parameter added and one output description changed. See [expected changes](runbook.md#inspect-and-deploy-the-combined-change). |
+| `node --test test/notifier.test.js` | 63 tests passed. |
+| `node --test test/webhook.test.js` | 41 tests passed. |
+| `node --test patched-runner/test/*.test.js` | 178 script tests. With simulated upstream inputs, both task archives contained the checked scripts and the version hash covered them. The local inputs predict `2.339.1-f8cc301d2627` for that release. Native builds and tests for this revision remain pending. |
+| `node --test test/volume-checkout.js` | Passed with checkout v6.1.0 and a local Git remote. The test controlled the mounted capacity seen by startup. A reader inherited 50 GiB. A 51 GiB request passed with 51 GiB and failed with exit 78 at 50 GiB. Actual EBS and filesystem growth remain unverified. |
+
+The built `NotifierFunction` matched `565089e` byte for byte after
+removing exactly ` // GitHub allows for clock drift this way` (including
+the leading space) from the baseline. Moving that comment onto its own
+line in all five copies of `appJwt` lets the bundler strip it. Executable
+code and environment were unchanged. The notifier role, log group, both
+event rules and both invoke permissions were identical. The webhook's
+role, configuration and notification path also matched. Its only code
+change added volume evidence to the queue message.
+
+| Decoded notifier `ZipFile` | Bytes | SHA-256 |
+|---|---:|---|
+| `565089e` | 7,407 | `81daceba5636d5ab1c996052821545bf8ce36b554b69322c83d022e666166da1` |
+| `48e7d2a` | 7,365 | `99d3ed6de95775a5f4f42676d2114f83657423c6d8f043f519bbb51c4978b300` |
+
+### Earlier automated evidence at `d1499ed`
+
+| Check on Linux arm64 | Result |
+|---|---|
+| `REQUIRE_AWS_EMULATOR=1 make test` | 1,351 passed, none skipped. Includes ordinary jobs, artifact broker, waiting line, notifier and built-template IAM checks. |
+| `make build` | 321,230 bytes. Compared with the built template at `565089e`, nine resources added, seven modified, none removed and one output description changed. |
+| `make runner-test RELEASE=2.339.1` with the emulator required | 178 script tests and 1,204 native arm64 tests passed, none skipped. |
+| `make runner-build RELEASE=2.339.1` | Built `2.339.1-aef1ae95ac8f` locally. Both task archives contain the listener, worker, `start.py`, `hook.js` and `save.js`. Building x64 here does not establish native x64 test results. |
+| `node --test test/volume-checkout.js` | Passed with checkout v6.1.0 and a local Git remote. Use the [CI pin and directory](../.github/workflows/test.yml) to repeat. |
+
+The [checkout test](../test/volume-checkout.js) sends a signed test
+delivery through the webhook and launcher with simulated assignment,
+GitHub and storage. It runs the packaged startup and hooks, broker,
+publisher and sweeper against shared fakes. It observes the receipt
+while the job is in progress, then requires success and snapshot
+completion. Two readers after a repository rename recover ignored
+bytes, fetch the new commit and change their private copies without
+changing the published generation. At this revision the test requested
+larger disks but measured the host's temporary filesystem.
+
+| Other automated cases | Tests |
+|---|---|
+| Assignment lag, ineligible events and older messages, identity and matrix scope, cancellation, lost replies, capacity retries, missing snapshots, shrink refusal, path and version checks | [Launch](../test/volume-launch.test.js), [restore](../test/volume-restore.test.js), [startup](../patched-runner/test/start.test.js) |
+| Missing permission, cleanup, failed flush, interruption, timeout, failed posts, quota race, signed token and attachment refusals, replay and interrupted creation | [Completion](../test/volume-completion.test.js), [broker](../test/volume-broker.test.js) |
+| Either completion order, failed and cancelled writers, lost jobs, interrupted writes, competing initial and replacement publications, duplicate processing, expiry and deletion races, active readers, ambiguity and lost deletion replies | [Publisher](../test/volume-publisher.test.js), [sweeper](../test/volume-sweep.test.js), [DynamoDB expressions on the emulator](../test/volume-table.test.js) |
+
+### Local checks of the examples and queries
+
+- Extracted both workflow blocks and checked them with actionlint 1.7.9
+  configured for the custom labels. Ran the shell steps for both matrix
+  labels using the [job](../test/volume-job.js) and [worker](../test/volume-worker.js)
+  adapters, two local commits and the same checkout pin. Both cold writers
+  produced the ignored bytes. After simulated publication, both readers
+  verified them before and after checkout, checked the new commit and
+  changed only their copy. The two destinations differed.
+- Checked both [artifact variants](runbook.md#try-the-broker-invoker-role-and-roll-back)
+  standalone and combined with the corresponding workspace workflow.
+  The checksum commands accepted matching bytes and rejected changed
+  bytes. The moving `v1` and released `v1.1.0` resolved to `ffab49a` in
+  `zeroae/actions`. No artifact transfer or role assumption ran here.
+- Ran the [attempt queries](runbook.md#diagnose-a-missing-volume-save)
+  with simulated CLI responses. Used handler events with Lambda-style
+  prefixes for enqueue, takeover, pending, quota skip, workspace refusal,
+  retry, publication, cancellation, abandonment, retirement, clearing,
+  deferred cleanup and failed deletion.
+  Similar IDs, unbound refusals, non-JSON lines and receipt values stayed
+  out of the output. Tested the catalog projections with pending,
+  published, reader and missing rows. Live log delivery and filtering
+  remain to be checked.
+
+### Earlier local recovery check
+
+The [pause for new claims](runbook.md#pause-and-resume-workspace-saves)
+was tested locally on Linux arm64 on 2027-01-02. Compared with the
+build at `296a21e`, the only changes were the `VolumeSaves` parameter
+and the volume broker's code and environment. Against `565089e` the
+resource and output changes at `d1499ed` still apply, plus that one parameter.
+The recovery build was 321,569 bytes. With the emulator required,
+`make test` passed 1,354 tests and `make runner-test RELEASE=2.339.1`
+passed 178 script and 1,204 native arm64 tests without skips. The local
+checkout test also passed.
+
+- The [completion hook](../test/volume-completion.test.js) warned for a
+  writer paused after launch. The broker logged `skipped paused` and left
+  the catalog and snapshots untouched.
+- The [first-push interruption test](../test/volume-sweep.test.js) replayed
+  a pending receipt and recovered a lost snapshot reply on the other
+  architecture while paused. One writer published. The cancelled writer's
+  snapshot was reclaimed. A later job restored the winner without saving.
+  On resume a new writer advanced that history once. Expiry and repeated
+  sweeps left only its generation counter.
+- During a capacity retry, a pause blocked a late writer while an earlier
+  claim published. A sweep preserved the reader's selected snapshot until
+  takeover or cancellation.
+- Ran the inspection and execution blocks separately with simulated CLI
+  responses in both directions. Other parameters kept their previous
+  values. The drain query against emulated DynamoDB found just the two
+  unfinished attempts among five, then zero after they were removed.
+  No shared change set was created or executed.
+
+### Required live evidence
+
+Follow [Prove workspace reuse](runbook.md#prove-workspace-reuse). Record
+the reviewed and deployed revisions, native checks on both architectures,
+change set and code comparison, actual policy decisions, candidate and
+original and final runner versions. Fill this table from independent
+observations only.
+
+| Observation through the shared webhook, queue and deployed functions | x64 | arm64 |
+|---|---|---|
+| Existing patched runner proof and cold marker-only writer on candidate | Pending | Pending |
+| Durable pending receipt while the same job is still in progress | Pending | Pending |
+| Final GitHub success, completed encrypted snapshot and publication before push two | Pending | Pending |
+| 50 GiB writer to 51 GiB reader, verified requests, attached device sizes and measured growth in mounted capacity | Pending | Pending |
+| Fresh disk from that snapshot, restored bytes before and after private checkout v6, new commit, no OIDC or save, unchanged publication | Pending | Pending |
+
+Both artifact role routes and checksums, scoped canary reversion, resource
+inventory, cleanup, settings restoration and coordinator handoff remain
+pending. Record counts, outcomes, retained counters and unresolved gaps.
+If interrupted, record the effective save mode, drain and recovery outcome
+and follow-up for each proof history. Keep the original role proof's
+initial UTC time in the private #130 handoff.
+Keep private evidence and raw output out of this record.
+
+---
+
 ## Private workspace with saving disabled
 
 **Shared-stack proof, 2027-01-02.** The reviewed build at `24638c1` ran
@@ -104,14 +274,14 @@ failures or attempt to delete protected resources on the shared stack.
 
 ## Earlier prototype results
 
-The experiments below concern proposed persistence features. The
+The experiments below predate the shared implementation. The
 [prototype](https://github.com/zeroae/ci-runner/blob/1a593d7db0f516204fe00b4124b3d433a613c787/scripts/prototype-volumes/README.md)
 on `prototype/fargate-persistent-volumes` used a local launcher and a
 temporary AWS broker. On arm64 and x64 a private job saved its workspace
 and registry together. Its successor restored both on a fresh task.
 These runs bypassed the shared webhook and queue. They mounted the
 workspace parent for a full checkout. The current implementation mounts
-the checkout itself and starts empty every time.
+the checkout itself. Spec #121 always started empty.
 
 ## Can a job reuse a checkout and selected directories?
 
@@ -164,7 +334,7 @@ Redirect the action's repository URL to the local repository with Git's
 post entry points with `persist-credentials: false` and a placeholder token.
 For the first three rows use `ln -s "$storage" "$GITHUB_WORKSPACE"`, ignore
 `.volume-example/` in Git, change one tracked file per commit and run the
-[before and after checks](persistent-volumes.md#try-two-builds). For each
+file checks before and after checkout on the same ignored path. For each
 remaining row create a fresh workspace with no `.git`, link only
 `"$GITHUB_WORKSPACE/target"` to a directory containing `example.o`, then
 check the link and file separately. Without a usable `.git`, checkout can
@@ -313,31 +483,13 @@ accepted deletion. Keep cleanup separate from the decision to restore.
 See the [trial data](https://github.com/zeroae/ci-runner/blob/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes/live.csv)
 and [measurement procedure](https://github.com/zeroae/ci-runner/blob/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes/README.md#reading-the-measurements).
 
-### Remaining integration checks for the proposal
+### Scope of the prototype
 
-Publishing snapshots would require lookup by destination, an independent
-publisher, and recovery after interruption between claiming the request,
-creating a snapshot and recording its ID. Test terminal EBS errors and
-expired waits, protecting a selected snapshot through a capacity retry,
-and cleanup with active readers. Exercise invalid and overlapping paths
-through the deployed launcher. Repeat the canary through the shared
-webhook and queue during the [role migration](runbook.md#proposed-broker-role-migration).
-
-## Documentation for later proposals
-
-Ship each change with its corresponding documentation. Keep the proposal
-warnings until the matching stack and runner support the examples.
-
-- **Workflow authors** get a README entry and a [guide](persistent-volumes.md)
-  with tested whole-workspace and directory examples, marker settings,
-  permissions, inheritance, checkout pitfalls, waiting and cold starts.
-- **Maintainers** get the [glossary](../GLOSSARY.md), decisions linked from
-  the [stack lifecycle](stack.md#proposed-persistent-volumes-on-fargate),
-  prototype findings and measured timings. Record which assumptions changed
-  before turning the decisions into an implementation spec.
-- **Operators** get the [migration and diagnostics](runbook.md#proposed-broker-role-migration)
-  with verified outputs, log queries, rollout checks, rollback and cleanup
-  steps. Update the IAM convention and tests at each migration stage.
-- **Artifact action consumers** get release notes and updated examples for
-  both actions in `zeroae/actions`, including how to migrate a pinned version
-  or a `role-arn` override before the old role retires.
+The [current checks](#workspace-reuse-on-default-branch-pushes) cover
+independent publication, recovery, reader protection and races locally.
+The prototype's timing, injected delays, fixed mappings and controller
+are outside the shared proof. Directory mappings, inheritance, explicit
+keys, waiting and retention controls remain [proposals](persistent-volumes.md#proposed-workspace-reuse)
+under #124–128. All four planning ADRs remain Proposed. The
+[artifact defaults](runbook.md#proposed-broker-role-migration) shipped
+under #129. Retirement is separate under #130.

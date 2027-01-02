@@ -208,6 +208,8 @@ test('the launcher gets the stack size ceiling and the role dedicated to ECS vol
   assert.match(resource('WorkspaceMaxGiB', built), /Type: Number\n    Default: 200\n    MinValue: 50\n    MaxValue: 16384/);
   assert.match(resource('LauncherFunction', built), /WORKSPACE_MAX_GIB: !Ref WorkspaceMaxGiB\n/);
   assert.match(resource('LauncherFunction', built), /VOLUME_ROLE_ARN: !GetAtt WorkspaceVolumeRole\.Arn\n/);
+  assert.match(resource('LauncherFunction', built), /BROKER_INVOKER_ROLE_ARN: !GetAtt BrokerInvokerRole\.Arn\n/);
+  assert.match(resource('LauncherFunction', built), /BROKER_REGION: !Ref AWS::Region\n/);
   const role = resource('WorkspaceVolumeRole', built);
   assert.match(role, /Principal: \{ Service: ecs\.amazonaws\.com \}\n +Action: sts:AssumeRole\n +Condition:\n +StringEquals:\n +aws:SourceAccount: !Ref AWS::AccountId/);
   assert.match(role, /ManagedPolicyArns:\n +- arn:aws:iam::aws:policy\/service-role\/AmazonECSInfrastructureRolePolicyForVolumes\s*$/);
@@ -230,11 +232,69 @@ test('the sweeper can delete only this stack\'s workspace disks with a launch ta
 });
 
 test('the launcher keeps the waiting line in its own table, whose lapsed places expire', () => {
-  const grants = statements(resource('LauncherRole')).filter((s) => /dynamodb:/.test(s));
+  const grants = statements(resource('LauncherRole', built)).filter((s) => /WaitingTable/.test(s));
   assert.equal(grants.length, 1);
-  assert.match(grants[0], /Action: \[dynamodb:PutItem, dynamodb:Query, dynamodb:DeleteItem\]\n\s+Resource: !GetAtt WaitingTable\.Arn\n/);
+  assert.match(grants[0], /Action: \[dynamodb:PutItem, dynamodb:Query, dynamodb:DeleteItem\]\n\s+Resource: !GetAtt WaitingTable\.Arn$/);
   assert.match(resource('LauncherFunction'), /\n {10}WAITING_TABLE: !Ref WaitingTable\n/);
   assert.match(resource('WaitingTable'), /\n {6}TimeToLiveSpecification: \{ AttributeName: until, Enabled: true \}\n/);
+});
+
+test('the launcher records attempts and readers and refreshes only restored history in its own catalog', () => {
+  const grants = statements(resource('LauncherRole', built)).filter((s) => /dynamodb:/.test(s) && !/WaitingTable/.test(s));
+  assert.deepEqual(grants.map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*", "attempt/*", "readers/*"]'],
+    ['Allow', 'Action: dynamodb:PutItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*"]'],
+    ['Allow', 'Action: dynamodb:ConditionCheckItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["readers/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*"]',
+      'ForAllValues:StringEquals:', 'dynamodb:Attributes: [pk, generation, snapshot, expiresAt]'],
+  ]);
+  assert.match(resource('LauncherRole', built), /Action: ec2:DescribeSnapshots\n +Resource: "\*"/);
+  assert.doesNotMatch(resource('LauncherRole', built), /ec2:(Create|Delete|Modify)Snapshot/);
+  const table = resource('VolumeTable', built);
+  assert.match(table, /Type: AWS::DynamoDB::Table/);
+  assert.match(table, /BillingMode: PAY_PER_REQUEST/);
+  assert.match(table, /AttributeName: pk, AttributeType: S/);
+  assert.match(table, /AttributeName: pk, KeyType: HASH/);
+  assert.doesNotMatch(table, /TimeToLiveSpecification|KeyType: RANGE/);
+  assert.match(resource('LauncherFunction', built), /VOLUME_TABLE: !Ref VolumeTable\n/);
+  assert.match(resource('SweeperFunction', built), /VOLUME_TABLE: !Ref VolumeTable\n/);
+});
+
+test('only the sweeper retires snapshots and deletes stale catalog records', () => {
+  assert.match(resource('SweeperFunction', built), /ACCOUNT_ID: !Ref AWS::AccountId\n/);
+  const role = resource('SweeperRole', built);
+  const snapshots = statements(role).filter((s) => /ec2:.*Snapshot/.test(s));
+  assert.deepEqual(snapshots.map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: ec2:DescribeSnapshots', 'Resource: "*"'],
+    ['Allow', 'Action: ec2:DeleteSnapshot', 'Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"',
+      'Condition:', 'StringEquals:', 'ec2:Owner: !Ref AWS::AccountId',
+      'aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName', 'aws:ResourceTag/ci-runner:purpose: workspace',
+      'StringLike:', 'aws:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"',
+      'aws:ResourceTag/ci-runner:attempt: "attempt/?*/?*/?*/?*"', 'aws:ResourceTag/ci-runner:claim: "?*"'],
+  ]);
+  assert.equal(built.match(/ec2:DeleteSnapshot\b/g).length, 1);
+  const sweeper = statements(role).filter((s) => /dynamodb:/.test(s));
+  assert.deepEqual(sweeper.map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: dynamodb:Scan', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringEquals:', 'dynamodb:Attributes: [pk, readers, retiring, snapshot, generation, expiresAt, histories, attempts, state, claim, disk, runner_name, destination]',
+      'StringEquals:', 'dynamodb:Select: SPECIFIC_ATTRIBUTES'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["readers/*"]'],
+    ['Allow', 'Action: dynamodb:ConditionCheckItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "history/*", "readers/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*", "quota/*"]',
+      'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
+    ['Allow', 'Action: dynamodb:DeleteItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "quota/*", "readers/*"]',
+      'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
+  ]);
 });
 
 // Service jobs (#78).
@@ -347,7 +407,7 @@ for (const [role, suffix] of [['ArtifactRole', 'artifact'], ['BrokerInvokerRole'
     ].join('\n'));
   });
 
-  test(`${role} may only invoke the artifact broker`, () => {
+  test(`${role} may only invoke its named private brokers`, () => {
     const r = resource(role, built);
     assert.doesNotMatch(r, /ManagedPolicyArns/);
     const policies = r.split('      Policies:\n')[1].split(/\n {6}\w/)[0].trimEnd();
@@ -358,7 +418,11 @@ for (const [role, suffix] of [['ArtifactRole', 'artifact'], ['BrokerInvokerRole'
       '            Statement:',
       '              - Effect: Allow',
       '                Action: lambda:InvokeFunction',
-      '                Resource: !GetAtt ArtifactBrokerFunction.Arn',
+      ...(role === 'ArtifactRole' ? ['                Resource: !GetAtt ArtifactBrokerFunction.Arn'] : [
+        '                Resource:',
+        '                  - !GetAtt ArtifactBrokerFunction.Arn',
+        '                  - !GetAtt VolumeBrokerFunction.Arn',
+      ]),
     ].join('\n'));
   });
 }
@@ -467,4 +531,82 @@ test('the proof\'s App is created by the same resources as the stack\'s own App'
   const [first, second] = [of(template), of(proof)];
   assert.deepEqual(Object.keys(second), ['AppSecret', 'SetupLogGroup', 'SetupRole', 'SetupFunction', 'SetupUrl', 'SetupUrlPermission', 'SetupUrlInvokePermission']);
   for (const [name, block] of Object.entries(second)) assert.equal(block, first[name], name);
+});
+
+test('VolumeSaves defaults to enabled and pausing it changes only the volume broker environment', () => {
+  assert.deepEqual(built.split('\n').filter((line) => line.includes('VolumeSaves')), [
+    '  VolumeSaves:',
+    '          VOLUME_SAVES: !Ref VolumeSaves',
+  ]);
+  assert.match(resource('VolumeSaves', built), /Type: String\n    Default: enabled\n    AllowedValues: \[enabled, paused\]/);
+  assert.match(resource('VolumeBrokerFunction', built), /VOLUME_SAVES: !Ref VolumeSaves\n/);
+});
+
+test('only the volume broker role can claim and register a workspace save, with no right to publish', () => {
+  const fn = resource('VolumeBrokerFunction', built);
+  assert.match(fn, /FunctionName: !Sub "\$\{AWS::StackName\}-volume-broker"\n/);
+  assert.match(fn, /Role: !GetAtt VolumeBrokerRole\.Arn\n/);
+  assert.match(fn, /LogGroup: !Ref VolumeBrokerLogGroup\n/);
+  assert.match(fn, /VOLUME_TABLE: !Ref VolumeTable\n/);
+  assert.match(fn, /ACCOUNT_ID: !Ref AWS::AccountId\n/);
+  assert.match(fn, /STACK_NAME: !Ref AWS::StackName\n/);
+  assert.match(fn, /GITHUB_ORG_ID: !Ref GitHubOrgId\n/);
+  assert.match(fn, /SECRET_ARN: !Ref AppSecret\n/);
+  const role = resource('VolumeBrokerRole', built);
+  assert.doesNotMatch(role, /ManagedPolicyArns/);
+  const snapshot = 'Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"';
+  const tags = [
+    'aws:RequestTag/ci-runner:stack: !Ref AWS::StackName', 'aws:RequestTag/ci-runner:purpose: workspace',
+    'StringLike:', 'aws:RequestTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"',
+    'aws:RequestTag/ci-runner:attempt: "attempt/*"', 'aws:RequestTag/ci-runner:claim: "?*"',
+    'ForAllValues:StringEquals:', 'aws:TagKeys: ["ci-runner:stack", "ci-runner:purpose", "ci-runner:runner", "ci-runner:attempt", "ci-runner:claim"]',
+  ];
+  assert.deepEqual(statements(role).map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: [logs:CreateLogStream, logs:PutLogEvents]', 'Resource: !GetAtt VolumeBrokerLogGroup.Arn'],
+    ['Allow', 'Action: secretsmanager:GetSecretValue', 'Resource: !Ref AppSecret'],
+    ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "quota/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "quota/*"]',
+      'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
+    ['Allow', 'Action: ecs:DescribeTasks', 'Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"',
+      'Condition:', 'StringEquals:', 'aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName'],
+    ['Allow', 'Action: [ec2:DescribeVolumes, ec2:DescribeSnapshots]', 'Resource: "*"'],
+    ['Allow', 'Action: ec2:CreateSnapshot', 'Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"',
+      'Condition:', 'StringEquals:', 'ec2:ResourceTag/ci-runner:stack: !Ref AWS::StackName',
+      'ec2:ResourceTag/ci-runner:purpose: workspace', 'StringLike:', 'ec2:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"'],
+    ['Allow', 'Action: ec2:CreateSnapshot', snapshot, 'Condition:', 'StringEquals:', ...tags],
+    ['Allow', 'Action: ec2:CreateTags', snapshot, 'Condition:', 'StringEquals:', 'ec2:CreateAction: CreateSnapshot', ...tags],
+  ]);
+});
+
+test('only the schedule invokes the volume publisher and it can resolve saves without controlling tasks or snapshots', () => {
+  const fn = resource('VolumePublisherFunction', built);
+  assert.match(fn, /FunctionName: !Sub "\$\{AWS::StackName\}-volume-publisher"\n/);
+  assert.match(fn, /Role: !GetAtt VolumePublisherRole\.Arn\n/);
+  assert.match(fn, /LogGroup: !Ref VolumePublisherLogGroup\n/);
+  assert.match(fn, /SECRET_ARN: !Ref AppSecret\n/);
+  assert.match(fn, /ACCOUNT_ID: !Ref AWS::AccountId\n/);
+  assert.match(fn, /STACK_NAME: !Ref AWS::StackName\n/);
+  assert.match(fn, /VOLUME_TABLE: !Ref VolumeTable\n/);
+  assert.match(resource('VolumePublisherSchedule', built), /Type: AWS::Events::Rule\n[^]*ScheduleExpression: rate\(1 minute\)\n +Targets:\n +- Id: publisher\n +Arn: !GetAtt VolumePublisherFunction\.Arn\n/);
+  assert.match(resource('VolumePublisherPermission', built), /Type: AWS::Lambda::Permission\n +Properties:\n +FunctionName: !Ref VolumePublisherFunction\n +Action: lambda:InvokeFunction\n +Principal: events.amazonaws.com\n +SourceArn: !GetAtt VolumePublisherSchedule\.Arn\n/);
+  assert.equal(built.match(/(?:!Ref|!GetAtt) VolumePublisherFunction\b/g).length, 2);
+  const role = resource('VolumePublisherRole', built);
+  assert.doesNotMatch(role, /ManagedPolicyArns/);
+  assert.match(role, /Principal: \{ Service: lambda\.amazonaws\.com \}/);
+  assert.deepEqual(statements(role).map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: [logs:CreateLogStream, logs:PutLogEvents]', 'Resource: !GetAtt VolumePublisherLogGroup.Arn'],
+    ['Allow', 'Action: secretsmanager:GetSecretValue', 'Resource: !Ref AppSecret'],
+    ['Allow', 'Action: dynamodb:Query', 'Resource:', '- !GetAtt VolumeTable.Arn', '- !Sub "${VolumeTable.Arn}/index/by-state"',
+      'Condition:', 'ForAllValues:StringEquals:', 'dynamodb:LeadingKeys: ["pending", "claiming"]'],
+    ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "history/*"]'],
+    ['Allow', 'Action: dynamodb:ConditionCheckItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*", "readers/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "history/*", "quota/*"]',
+      'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
+    ['Allow', 'Action: ec2:DescribeSnapshots', 'Resource: "*"'],
+  ]);
 });
