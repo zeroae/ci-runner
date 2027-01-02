@@ -21,4 +21,14 @@ async function releaseReader(catalog, table, snapshot, runner, retry = (operatio
   }
 }
 
-module.exports = { readerChange, releaseReader };
+function refreshHistory(TableName, { destination, generation, snapshot }, expiry) {
+  return {
+    TableName, Key: { pk: destination },
+    UpdateExpression: 'SET expiresAt = :expiry',
+    ConditionExpression: '#generation = :generation AND #snapshot = :snapshot AND expiresAt < :expiry',
+    ExpressionAttributeNames: { '#generation': 'generation', '#snapshot': 'snapshot' },
+    ExpressionAttributeValues: { ':generation': generation, ':snapshot': snapshot, ':expiry': expiry },
+  };
+}
+
+module.exports = { readerChange, releaseReader, refreshHistory };

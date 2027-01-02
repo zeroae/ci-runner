@@ -541,3 +541,42 @@ test('an uncertain source lets a writer build cold but cannot replace a larger p
     }
   }
 });
+
+test('a delayed restore refresh cannot roll back a newer expiry or revive a replaced publication', async () => {
+  for (const changed of ['newer expiry', 'published', 'expired']) {
+    const { launch, catalog, advance, snapshots } = lifecycle();
+    const first = await launch();
+    await first.save();
+    await first.finish();
+    advance(86400e3);
+    const { update } = catalog;
+    catalog.update = async () => { throw new Error('unavailable'); };
+    const reader = await launch(false);
+    reader.stop();
+    catalog.update = update;
+    const guard = 'readers/snap-1';
+    assert.ok(catalog.items.get(guard).expiresAt > first.head().expiresAt);
+    advance(3 * 3600e3);
+    if (changed === 'newer expiry') {
+      const next = await launch(false);
+      next.stop();
+    } else if (changed === 'published') {
+      const next = await launch();
+      await next.save();
+      await next.finish();
+    } else {
+      advance(week);
+    }
+    const latest = structuredClone(first.head());
+    await first.sweep();
+    await first.sweep();
+    assert.equal(catalog.items.has(guard), false);
+    if (changed === 'expired') {
+      assert.deepEqual(first.head(), { pk: first.destination, generation: 2 });
+      assert.deepEqual(snapshots, []);
+    } else {
+      assert.deepEqual(first.head(), latest);
+      assert.deepEqual(snapshots.map((s) => s.SnapshotId), [latest.snapshot]);
+    }
+  }
+});

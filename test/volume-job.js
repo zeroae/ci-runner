@@ -94,10 +94,23 @@ function fakeCatalog() {
         items.set(mark.Key.pk, { ...mark.Key, retiring: row.claim });
         return;
       }
-      if (TransactItems[0].Update?.Key.pk.startsWith('history/')) {
+      const first = TransactItems[0].Update;
+      if (first?.Key.pk.startsWith('readers/')) {
+        const guard = items.get(first.Key.pk);
+        const v = first.ExpressionAttributeValues;
+        if (!guard?.readers?.has(v[':runner']) || guard.expiresAt >= v[':expiry']) throw conflict();
+        Object.assign(guard, { destination: v[':destination'], generation: v[':generation'], expiresAt: v[':expiry'] });
+        return;
+      }
+      if (first?.Key.pk.startsWith('history/')) {
         const [{ Update: expiry }, { ConditionCheck: guard }] = TransactItems;
         const head = items.get(expiry.Key.pk);
         const v = expiry.ExpressionAttributeValues;
+        if (v[':expiry']) {
+          if (head?.generation !== v[':generation'] || head.snapshot !== v[':snapshot'] || head.expiresAt >= v[':expiry']) throw conflict();
+          head.expiresAt = v[':expiry'];
+          return;
+        }
         if (head?.generation !== v[':previous'] || head.snapshot !== v[':snapshot'] || head.expiresAt > v[':now']
           || items.get(guard.Key.pk)?.readers) throw conflict();
         items.set(head.pk, { pk: head.pk, generation: v[':next'] });

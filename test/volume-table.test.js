@@ -262,3 +262,50 @@ test('the quota, retirement guard and generation fence hold together in the real
     assert.equal(await read(key), undefined, key);
   }
 });
+
+test('a sweep retries a confirmed restore at takeover time after the launcher exhausts its refresh budget', { skip }, async (t) => {
+  const catalog = await tableFor(t);
+  const first = volumeJob({ catalog });
+  await first.launch();
+  const { destination } = await readVolume(catalog, TableName, 'attempt/123/444/2/987');
+  const snapshot = 'snap-1234567890abcdef0';
+  const expiresAt = first.now() + 60000;
+  const read = (pk) => readVolume(catalog, TableName, pk);
+  const guard = 'readers/' + snapshot;
+  await catalog.put({ TableName, Item: { pk: destination, generation: 5, snapshot, sizeInGiB: 64, expiresAt } });
+  const reader = volumeJob({ catalog, job: 556, check: 988 });
+  reader.ec2.snapshots.set(snapshot, { SnapshotId: snapshot, Encrypted: true, VolumeSize: 64, State: 'completed' });
+  const { update, transactWrite } = catalog;
+  let calls = 0;
+  catalog.update = async (input) => {
+    calls++;
+    throw new Error('transient failure before commit');
+  };
+  await reader.launch();
+  const outcome = reader.logs.find((l) => l.handoff);
+  assert.equal(outcome.handoff, 'taken over');
+  assert.equal(outcome.volumeCleanupPending, true);
+  assert.ok(calls >= 2 && calls <= 3);
+  assert.equal((await read(destination)).expiresAt, expiresAt);
+  assert.equal((await read(guard))?.readers?.size, 1);
+  const expiry = Date.parse(reader.github.job.steps[0].started_at) + 7 * 86400e3;
+  const broker = volumeBroker(reader);
+  reader.ecs.tasks.clear();
+  catalog.update = update;
+  let now = expiresAt + 3 * 3600e3;
+  const { sweep } = require('./volume-sweep.js').volumeSweep(broker, () => now);
+  catalog.transactWrite = async (i) => {
+    if (i.TransactItems[0].Update?.Key.pk === destination) throw new Error('offline');
+    return transactWrite(i);
+  };
+  await assert.rejects(sweep());
+  assert.equal((await read(guard))?.readers?.size, 1);
+  catalog.transactWrite = transactWrite;
+  await sweep();
+  await sweep();
+  assert.equal((await read(destination)).expiresAt, expiry);
+  assert.equal(await read(guard), undefined);
+  now = expiry;
+  await sweep();
+  assert.deepEqual(await read(destination), { pk: destination, generation: 6 });
+});

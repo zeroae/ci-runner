@@ -6,7 +6,7 @@
 // the template by scripts/build-template.js as one dependency-free file.
 const crypto = require('node:crypto');
 const { listCatalog, sweepCatalog } = require('./volume-cleanup.js');
-const { releaseReader } = require('./readers.js');
+const { releaseReader, refreshHistory } = require('./readers.js');
 
 const MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const MAX_AGE = `${MAX_AGE_MS / 3600e3} hours`;
@@ -188,18 +188,6 @@ function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, 
   // RunTask answers. Give it its whole launch window AND the maximum task
   // lifetime before trusting an empty cluster listing. Still check every
   // running and stopping task: a timeout is not evidence that one ended.
-  function listReaders(rows) {
-    const readers = [];
-    for (const { pk, readers: names } of rows.values()) {
-      const snapshot = /^readers\/(snap-[a-f0-9]+)$/.exec(pk)?.[1];
-      if (!snapshot || !(names instanceof Set)) continue;
-      for (const runner of names) {
-        if (now() - launchTime(runner) > MAX_AGE_MS + GRACE_MS) readers.push({ snapshot, runner });
-      }
-    }
-    return readers;
-  }
-
   async function launchGone(runner, live) {
     if (live.has(runner) || !(now() - launchTime(runner) > MAX_AGE_MS + GRACE_MS)) return false;
     // A task can appear late, after the cluster inventory. Either view
@@ -210,11 +198,26 @@ function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, 
     return Array.isArray(found.taskArns) && !found.taskArns.length && !found.nextToken;
   }
 
-  async function sweepReaders(readers, live) {
-    for (const { snapshot, runner } of readers) {
-      if (!await launchGone(runner, live)) continue;
-      await releaseReader(catalog, env.VOLUME_TABLE, snapshot, runner);
-      log(`sweeper: released workspace reader ${runner}`);
+  async function sweepReaders(rows, live) {
+    for (const guard of rows.values()) {
+      const snapshot = /^readers\/(snap-[a-f0-9]+)$/.exec(guard.pk)?.[1];
+      if (!snapshot || !(guard.readers instanceof Set)) continue;
+      // Retry the original expiry before any stale release. A failed or
+      // ambiguous launch never records one. The scan alone cannot extend it.
+      if (guard.expiresAt > now()) {
+        const head = rows.get(guard.destination);
+        if (!head) continue;
+        if (head.snapshot === snapshot && head.generation === guard.generation && head.expiresAt < guard.expiresAt) {
+          const refresh = refreshHistory(env.VOLUME_TABLE, { ...guard, snapshot }, guard.expiresAt);
+          await catalog.transactWrite({ TransactItems: [{ Update: refresh }] })
+            .catch(() => { throw new Error('Could not refresh the restored workspace.'); });
+        }
+      }
+      for (const runner of guard.readers) {
+        if (!await launchGone(runner, live)) continue;
+        await releaseReader(catalog, env.VOLUME_TABLE, snapshot, runner);
+        log(`sweeper: released workspace reader ${runner}`);
+      }
     }
   }
 
@@ -367,7 +370,6 @@ function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, 
     const volumes = await attempt(listWorkspaces, []);
     const rows = catalog && await attempt(() => listCatalog(catalog, env.VOLUME_TABLE)
       .catch(() => { throw new Error('Cannot list the volume catalog.'); }));
-    const readers = rows ? listReaders(rows) : [];
     const { tasks, stopped } = await checkTasks('RUNNING');
     const removed = runners ? await attempt(() => sweepRunners(token, runners, instances, tasks, removalsEnd)) : [];
     const over = stacks.filter((s) => s.StackStatus !== 'DELETE_IN_PROGRESS' && now() - new Date(s.CreationTime).getTime() > GRACE_MS);
@@ -375,7 +377,7 @@ function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, 
     const deleted = await attempt(() => sweepJobStacks(over, live));
     const reclaimed = await attempt(() => sweepWorkspaces(volumes, live, uncertain));
     if (rows && !uncertain) {
-      await attempt(() => sweepReaders(readers, live));
+      await attempt(() => sweepReaders(rows, live));
       await attempt(() => sweepCatalog({ catalog, ec2, env, now, log, launchTime, live, launchGone }, rows)
         .catch(() => { throw new Error('Could not clean up the volume catalog.'); }));
     }

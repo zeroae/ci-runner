@@ -4,7 +4,7 @@
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 
-const { readerChange, releaseReader } = require('./readers.js');
+const { readerChange, releaseReader, refreshHistory } = require('./readers.js');
 
 const RETENTION_MS = 7 * 86400e3;
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
@@ -199,31 +199,38 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     });
     Object.assign(row, bound);
   }
+
+  async function refresh(source) {
+    const { destination, generation, snapshot } = source;
+    const expiry = now() + RETENTION_MS;
+    try {
+      await retry((ms) => catalog.update(refreshHistory(table, source, expiry), ms));
+    } catch (error) {
+      // Another reader refreshed it, or publication moved on.
+      if (error.name === 'ConditionalCheckFailedException') return;
+      const current = await readVolume(catalog, table, destination, callMs()).catch(() => null);
+      if (current && (current.snapshot !== snapshot || current.expiresAt >= expiry)) return;
+
+      // The attempt may already belong to the broker. Leave the latest
+      // confirmed takeover with the reader set for the sweeper to replay.
+      const record = {
+        TableName: table, Key: { pk: 'readers/' + snapshot },
+        ConditionExpression: 'contains(readers, :runner) AND (attribute_not_exists(expiresAt) OR expiresAt < :expiry)',
+        UpdateExpression: 'SET #destination = :destination, #generation = :generation, expiresAt = :expiry',
+        ExpressionAttributeNames: { '#destination': 'destination', '#generation': 'generation' },
+        ExpressionAttributeValues: { ':destination': destination, ':generation': generation, ':expiry': expiry, ':runner': name },
+      };
+      await retry((ms) => catalog.transactWrite({ TransactItems: [{ Update: record }] }, ms), true);
+      throw error;
+    }
+  }
+
   return {
     get source() { return row.source; },
     writer: row.save && row.pk,
     async release(restored) {
-      const { destination, generation, snapshot } = row.source;
-      if (restored) {
-        // Refresh before dropping protection. An older reader may finish
-        // after a newer one or after the source has been superseded.
-        const expiry = now() + RETENTION_MS;
-        try {
-          await retry((ms) => catalog.update({
-            TableName: table, Key: { pk: destination },
-            UpdateExpression: 'SET expiresAt = :expiry',
-            ConditionExpression: '#generation = :generation AND #snapshot = :snapshot AND expiresAt < :expiry',
-            ExpressionAttributeNames: { '#generation': 'generation', '#snapshot': 'snapshot' },
-            ExpressionAttributeValues: { ':generation': generation, ':snapshot': snapshot, ':expiry': expiry },
-          }, ms));
-        } catch (e) {
-          if (e.name !== 'ConditionalCheckFailedException') {
-            const current = await readVolume(catalog, table, destination, callMs());
-            if (current?.snapshot === snapshot && current.expiresAt < expiry) throw e;
-          }
-        }
-      }
-      await releaseReader(catalog, table, snapshot, name, retry);
+      if (restored) await refresh(row.source);
+      await releaseReader(catalog, table, row.source.snapshot, name, retry);
     },
     async startColdIfMissing() {
       const source = row.source;
