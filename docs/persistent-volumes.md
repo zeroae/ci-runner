@@ -1,9 +1,99 @@
-# Reuse a build directory on Fargate
+# A private workspace on Fargate
 
-**Proposed for v1.** The current launcher treats `zeroae/volume:v1` as an
-ordinary image. Use this guide once the stack and patched runner support
-the marker. The [proof results](persistent-volume-proof.md) cover private
-GitHub jobs on Fargate and identify the remaining integration checks.
+Use a volume marker when the checkout and build need their own disk.
+The [README workflow](../README.md#a-private-workspace-on-fargate)
+requests 100 GiB with no other services. Check the
+[rollout and proof status](persistent-volume-proof.md) before using it.
+Both the deployed launcher and the live patched runner need workspace support.
+
+- On `ci-fargate` or `ci-fargate-spot`, choose `x64` or `arm64` and include
+  `ci-services` with the other [required labels](../README.md#moving-a-private-repos-jobs-onto-it).
+  The marker can come anywhere under `services:`. Only the exact evaluated
+  image `zeroae/volume:v1` requests storage. Other nonempty images name service containers.
+- Set `env.SAVE` to `'false'`. Every job starts with an empty, writable
+  checkout directory, including a rerun of the same commit. The runner
+  leaves checkout inputs to you. A private checkout needs `contents: read`.
+  The disk needs no GitHub OIDC permission or AWS credentials.
+- The encrypted gp3 disk holds only `$GITHUB_WORKSPACE` and its contents.
+  Write large outputs there. Increasing `env.SIZE` leaves the space for
+  `/tmp`, `$RUNNER_TEMP` and the rest of the runner's home unchanged.
+  Omit it for 50 GiB. Otherwise use decimal digits without leading zeros,
+  from `'1'` to the stack's `WorkspaceMaxGiB` (initially `'200'`), without a
+  unit suffix. Allow room for the filesystem.
+- ECS deletes the disk when the task ends. To pass files to a later job
+  in this run, use the [artifact store](../README.md#saving-and-fetching-a-file-the-artifact-store).
+
+On EC2 or GitHub-hosted runners, omit the marker. If the
+[repository switch](../README.md#moving-a-private-repos-jobs-onto-it)
+routes a job to Fargate when enabled and to GitHub-hosted runners otherwise,
+use `image: ${{ vars.ZAE_CI_RUNNER && 'zeroae/volume:v1' || '' }}` on
+the marker. GitHub skips a service with an
+[empty image](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idservicesservice_idimage).
+
+## Use the default size alongside a service
+
+This workflow gives the runner 50 GiB. The web server has an ordinary
+[service volume](../README.md#services-on-fargate) named `workspace`.
+It can serve a file written through `/mnt/services/workspace` and cannot
+serve the file in the checkout. Try **Run workflow** twice on the same
+branch. Both checks should pass both times.
+
+```yaml
+name: Check separate disks
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: [self-hosted, ci-fargate-spot, ci-cpu-2, arm64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-test-${{ strategy.job-index }}"]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      web:
+        image: public.ecr.aws/nginx/nginx:stable-alpine
+        ports: ['80:80']
+        volumes: ['workspace:/usr/share/nginx/html']
+        options: >-
+          --health-cmd "touch /usr/share/nginx/html/ready && wget -q -O /dev/null http://127.0.0.1/ready"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      disk:
+        image: zeroae/volume:v1
+        env:
+          SAVE: 'false'
+    steps:
+      - name: Check the empty workspace before checkout
+        run: |
+          contents=$(ls -A)
+          test -z "$contents"
+          test -f /mnt/services/workspace/ready
+      - uses: actions/checkout@v6
+      - name: Only the file on the service volume is served
+        env:
+          PORT: ${{ job.services.web.ports['80'] }}
+        run: |
+          url="http://127.0.0.1:$PORT"
+          echo shared > /mnt/services/workspace/message
+          private=$(mktemp private-XXXXXXXX)
+          test "$(curl -fsS "$url/message")" = shared
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$url/$private")" = 404
+```
+
+## If setup fails
+
+Check for exactly one marker, `SAVE: 'false'` and a valid optional `SIZE`.
+Leave off all other settings, including `volumes:`, ports, health checks,
+credentials and other environment variables. A refusal names the setting.
+If setup reports a version, workspace or mount mismatch, ask the operator
+to [check the deployment](runbook.md#prove-a-private-workspace).
+Removing the marker returns the checkout to task storage. Keep
+`ci-services` for any remaining services.
+
+---
+
+## Proposed workspace reuse
+
+**The remaining examples are proposals.** They require saving, restoration
+or explicit mappings, which this release refuses. The [prototype](persistent-volume-proof.md#github-jobs-on-fargate)
+tested parts of this design with its own launcher.
 
 Use a persistent volume when a fresh checkout would throw away useful
 work, such as a compiler's incremental build directory. Each job gets
@@ -11,11 +101,11 @@ its own writable copy. It must still pass with an empty volume. To pass a
 required output to another job in the same run, use the
 [artifact store](../README.md#saving-and-fetching-a-file-the-artifact-store).
 
-## Try two builds
+### Try two builds
 
-In a private scratch repository enabled for ci-runner, put this workflow
-on the default branch. Dispatch it twice on that branch. The marker's
-service ID is `persistent`. With no `volumes:` list it keeps the entire
+**Proposed checkout reuse.** In a private scratch repository enabled for
+ci-runner, put this workflow on the default branch. Dispatch it twice on
+that branch. The marker's service ID is `persistent`. With no `volumes:` list it keeps the entire
 workspace, including the checkout.
 
 ```yaml
@@ -64,10 +154,10 @@ volume can read the entire snapshot, including files outside its current
 mappings. Same-repository branches and pull requests can inherit the
 default branch's files.
 
-## Choose the paths
+### Choose the paths
 
-Add an explicit list under the marker to keep just the directories you
-name. Include `workspace` in that list if you want the checkout too.
+**Proposed mappings.** Add an explicit list under the marker to keep just
+the directories you name. Include `workspace` in that list if you want the checkout too.
 
 ```yaml
 services:
@@ -100,10 +190,10 @@ subdirectory fails setup. Only the runner gets these directories. A database
 service declaring `registry:/data` would get a separate, empty or image-seeded
 [service volume](../README.md#services-on-fargate) lasting one job.
 
-### Keep only a build directory
+#### Keep only a build directory
 
-The runner sets up the paths once, before the first step. It does not
-repair links deleted by later steps.
+**Proposed layout.** The runner sets up the paths once, before the first
+step. It leaves links deleted by later steps alone.
 
 On a fresh workspace, checkout can delete a link to `target` even with
 `clean: false`. The [local checkout test](persistent-volume-proof.md#local-checkout-results)
@@ -112,8 +202,8 @@ reach them through `target`. A build that recreated that directory would
 write to the task's temporary storage.
 
 To avoid that, put the checkout in `src` and the saved directory beside it.
-Replace the first example's `services` and `steps` with the following job
-settings. The check fails if checkout removed the directory.
+Replace `services` and `steps` in the [proposed workflow](#try-two-builds)
+with the following settings. The check fails if checkout removed the directory.
 
 ```yaml
 services:
@@ -138,7 +228,9 @@ For a Rust project, keep your toolchain setup and run `cargo build` from
 `src` with `CARGO_TARGET_DIR: ${{ github.workspace }}/target` in the
 build step's `env`.
 
-## Choose which jobs share history
+### Choose which jobs share history
+
+**Proposed defaults.** This release requires explicit `SAVE: 'false'`.
 
 | Marker `env` setting | Default | When to change it |
 |---|---|---|
@@ -161,18 +253,12 @@ missing, setup fails. The volume itself needs no such permission when
 `SAVE: 'false'` or when policy forbids publication. Preserve any permissions
 needed by the rest of the job.
 
-Both Fargate capacities support the same history at any CPU size. Keep
-`ci-services` even if the marker is the only entry. When switching to EC2
-or GitHub-hosted runners, omit the marker or set its
-[`image` to an empty string](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idservicesservice_idimage).
-If using the [repository switch](../README.md#moving-a-private-repos-jobs-onto-it)
-with Fargate as the enabled destination, use
-`image: ${{ vars.ZAE_CI_RUNNER && 'zeroae/volume:v1' || '' }}`.
+In this proposal both Fargate capacities use the same history at any CPU size.
 
-## Waiting for a save
+### Waiting for a save
 
-Leave `WAIT_FOR_SNAPSHOT` off when an older snapshot or an empty volume
-is good enough. In the [Fargate build experiment](persistent-volume-proof.md#is-an-incremental-build-faster-after-waiting-for-ebs),
+**Proposed waiting policy.** Leave `WAIT_FOR_SNAPSHOT` off when an older
+snapshot or an empty volume is good enough. In the [Fargate build experiment](persistent-volume-proof.md#is-an-incremental-build-faster-after-waiting-for-ebs),
 even the fastest save took 35.8 seconds. A ready snapshot saved about
 5 seconds on arm64 and 17 seconds on x64 for that small project. Only
 the time left when the next job arrives counts against those savings.

@@ -553,18 +553,19 @@ and the security group. It also allows `CreateTags` only while creating
 (`ec2:CreateAction`), and `ssm:GetParameters` on the public AL2023 parameters,
 which the launch template's `resolve:ssm:` image needs. For Fargate it
 allows `ecs:RunTask` on the two task definitions in the stack's cluster
-(`ecs:cluster`), `iam:PassRole` on the execution role only and only to
+(`ecs:cluster`), `iam:PassRole` on the execution role only to
 `ecs-tasks.amazonaws.com`, `ecs:TagResource` only while creating
 (`ecs:CreateAction: RunTask`), and `ecs:ListTasks`/`ecs:DescribeTasks` on the
-cluster (for the budgets). It has no other `iam:PassRole`. All four conditions
-hold live (checked 2026-11-14 with one job on each Fargate capacity). What it
-may do for a service job is under "A service job".
+cluster (for the budgets). These conditions were checked on 2026-11-14
+with one ordinary job on each Fargate capacity. The second `iam:PassRole`
+is for [workspace disks](#private-workspace-disks).
 
 Its permissions boundary is the account's `ZAEPowerUserBoundary`, not
 `PowerUserAccess` like every other role: `RunTask` passes the task
 definition's execution role, and `PowerUserAccess` allows no `iam:PassRole`
 at all. `ZAEPowerUserBoundary` is `PowerUserAccess` plus `iam:PassRole` on
-`PowerUserPB*` roles; the policy above narrows that to the execution role.
+`PowerUserPB*` roles. The inline policy narrows that to the execution role
+and the ECS volume infrastructure role, each for its own service.
 `test/conventions.test.js` requires that boundary on a role that passes one,
 and `PowerUserAccess` on every other. `CreateFleet`'s check on the instances, volumes and network
 interfaces it creates carries no launch-template key, so those resources
@@ -769,7 +770,7 @@ What it does, in order:
    the version has an `arm64` archive. One that can't be looked for fails the launch too.
 2. Starts the patched runner in a private folder under `/tmp`, removed when the
    call ends, with an environment of `PATH`, `HOME`, `TMPDIR`, `CI_HANDOFF_DIR`,
-   `CI_TASK_ARCH` and one .NET setting: no AWS credentials.
+   `CI_TASK_ARCH`, `CI_WORKSPACE_VERSION` and one .NET setting, without AWS credentials.
 3. Reads the job's services as GitHub evaluated them. `refusal()` is the one place
    that decides what isn't supported: it returns the message the job is failed
    with, which names the service and the setting, never a value. A setting it
@@ -782,7 +783,8 @@ What it does, in order:
    the assignment (`job`, below). No other secret can get there: GitHub takes the
    `secrets` context only under `env:` and `credentials:`, and drops a job's output
    that holds a secret.
-4. Creates the **job stack** and waits for it, about 10 s.
+4. Creates the **job stack** and waits for it, about 10 s. A
+   [volume marker](#private-workspace-disks) alone makes a runner-only task.
 5. Writes the job's secret (below). The runner's entry holds the assignment, the
    runner's configuration, and a link to the task's archive, signed for 15 minutes.
 6. Checks that GitHub still has the job in progress on this runner, then calls
@@ -978,7 +980,7 @@ links don't fit, the message says instead where the logs are.
 word, because GitHub's runner passes it as `--entrypoint "<value>"`. ECS then
 drops the image's default command, as Docker does (seen on 2026-12-25).
 
-**Volumes.** `volumeOf()` reads each. A named volume is a volume of the task with no
+**Ordinary service volumes.** `volumeOf()` reads each. A named volume is a volume of the task with no
 host path: new for each task and gone with it. The runner's container has them all
 at `/mnt/services/<name>`, writable. Seen on Fargate on 2026-12-25, before any container
 starts, whichever container mounts the volume first:
@@ -1017,7 +1019,7 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
 
 - `Secret` is created empty and written after, so nothing secret is in the
   template, which anyone who can read the stack can read. It is a JSON object with
-  one entry for the runner, `runner`, and one for each value under a service's
+  one entry for the runner, `runner`, and one for each value under a sidecar's
   `env:`, `<service id>.<variable>`. Each container's `Secrets` name its own
   entries only (`<secret's ARN>:<entry>::`), so ECS gives a service neither
   another's values nor the runner's entry. That entry holds the assignment, so
@@ -1032,7 +1034,7 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
   second comes first with many variables: measured on 2026-12-25, ECS counts 262
   bytes for one with a name of 20 characters, so a task has room for about 240.
 - `TaskDefinition` has the runner's container, `runner`, and one container per
-  service, named after its id, with `0-volumes` before them if one has volumes (above).
+  actual service, named after its id, with `0-volumes` before them if one has volumes (above).
   `runner` is essential and the services are not: a
   service that stops doesn't stop the job, and the task ends with the runner.
   Everything logs to the Fargate runners' log group, a service in the stream
@@ -1042,8 +1044,9 @@ the same name, and the task's `startedBy` too. Its tags are five of the task's, 
 - A stack that fails is left as it is (`OnFailure: DO_NOTHING`): only the sweeper
   deletes job stacks.
 
-**The task** has the tags, size, network, disk and environment of an ordinary
-one, so the budgets, the sweeper and the reclaim report find it the same way.
+**The task** has the tags, size, network, ephemeral storage and environment
+of an ordinary one. A workspace disk is extra. The budgets, the sweeper
+and the reclaim report find the task the same way.
 Its `runner` container's first process is a short script (`START`) that caps
 cargo's jobs through the image's wrapper, downloads and unpacks the task's archive over
 the image's own runner, and turns into `start.py`. The secret is only ever in that
@@ -1460,7 +1463,7 @@ root. `CI_TASK_ARCH`, `x64` or `arm64`, tells it the architecture of the job's t
 | File | Written by | Meaning |
 |---|---|---|
 | `ready` | runner | the job is accepted and renewed once; `services` and `job` can be read |
-| `services` | runner | JSON: `{container, services: [{id, image, ports, settings, env, options, entrypoint, command, volumes}], error}`. The values can be secret |
+| `services` | runner | JSON: `{container, services: [{id, image, ports, settings, env, options, entrypoint, command, volumes, workspace}], error}`. Only a volume marker has `workspace`. The values can be secret |
 | `job` | runner | the assignment, for the task. It holds the job's secrets; the launcher reads the GitHub token in it (`variables`, `system.github.token`) |
 | `renewed` | runner | the time the assignment now lasts until, ISO 8601 in UTC; rewritten every minute |
 | `release` | launcher | the task's runner is about to start: close the GitHub session, keep renewing |
@@ -1515,7 +1518,8 @@ with two variables:
 
 - `WORKER_BOOTSTRAP`, the runner's entry of the job's secret: base64 of gzip of a JSON object with
   `job` (the file's text) and `.runner`, `.credentials` and
-  `.credentials_rsaparams` (each file's base64). Other keys are ignored. The
+  `.credentials_rsaparams` (each file's base64). A marked job adds
+  `workspace` with the checkout path and marker settings. The
   script removes it from the environment, so no step inherits it. Make the
   script the container's entry point: a wrapper that starts it would keep the
   secret in its own environment, which a step can read in `/proc`.
@@ -1566,21 +1570,65 @@ runbook says what they mean to the owner.
   from the record's last entry, and removes nothing unless that entry is for
   the live version.
 
+## Private workspace disks
+
+Both Fargate capacities and architectures use the same
+[service job handoff](#a-service-job), even for a [marker alone](persistent-volumes.md).
+Each launch starts cold. There is no snapshot, broker call or job OIDC
+permission for this disk.
+
+1. The launcher sets `CI_WORKSPACE_VERSION=1` for the listener. For the
+   exact evaluated image `zeroae/volume:v1` the listener reports
+   `github.workspace`. Each side refuses a marker if the other lacks this
+   support. Before creating a job stack, `refusal()` checks the path against
+   the repository, allows only one marker, requires `SAVE: 'false'` and
+   accepts only an optional `SIZE` in whole GiB from 1 to `WorkspaceMaxGiB`
+   (initial ceiling 200, default request 50). The token and template
+   checks still apply.
+2. `SERVICE_LAYOUT` keeps the entire declaration in order, including the
+   marker with its variable names. Its values travel in the runner's
+   bootstrap secret. Only real services count for ports, individual
+   secret entries, container limits, dependencies and health checks.
+   A marker alone produces no `DependsOn` or volume helper.
+3. The job stack declares `workspace` with `ConfiguredAtLaunch`. Only
+   `runner` mounts it, directly at `/home/runner/_work/<repo>/<repo>`.
+   Ordinary volumes get separate ECS names (`service-0`, `service-1`, …).
+   Even a service volume called `workspace` stays at
+   `/mnt/services/workspace` in the runner. The helper sees only ordinary
+   volumes.
+4. `RunTask` requests a fresh encrypted gp3 volume with
+   `deleteOnTermination: true`. The size goes to ECS outside the template.
+   Each capacity attempt keeps the settings and the same stack, purpose
+   and runner tags. After an uncertain response the launcher repeats the
+   same request with the same client token.
+5. Before resuming the job, `start.py` verifies the real mount, gives
+   the runner ownership, sets mode `0700` and checks for an empty, writable
+   directory. The runner configuration, assignment, temporary files and
+   siblings of the checkout stay on task storage. The hook compares the
+   worker's marker and `GITHUB_WORKSPACE` with the private settings in
+   `handoff/workspace.json`. A mismatch fails setup. The marker keeps an
+   empty port slot so subsequent services get their own ports.
+6. ECS detaches and deletes the disk on termination. The
+   [sweeper](#the-sweeper) checks detached disks independently of the
+   lifetime of the job stack.
+
+**Who manages the disk.** The launcher receives `WORKSPACE_MAX_GIB` and
+`VOLUME_ROLE_ARN`. It can pass `WorkspaceVolumeRole` only to
+`ecs.amazonaws.com`. That service can assume the role for this account
+(`aws:SourceAccount`) with `AmazonECSInfrastructureRolePolicyForVolumes`
+and the `PowerUserAccess` boundary. The existing execution role is still
+passed only to `ecs-tasks.amazonaws.com`. Neither role is available to
+the job. See the [rollout checks](runbook.md#prove-a-private-workspace).
+
 ## Proposed persistent volumes on Fargate
 
-The [workflow guide](persistent-volumes.md) describes a proposal. The
-current launcher would try to start the marker as a service container.
-The [integrated proof](persistent-volume-proof.md#can-the-completion-hook-register-a-pending-save-in-time)
-ran the service launcher locally and used real GitHub jobs, STS, a
-temporary Lambda broker, DynamoDB and EBS on Fargate. It verified the
-handoff and publication rules. Saving through the shared webhook, queue,
-publisher and broker invoker role still needs a deployment test.
+Saving and restoring files and explicit directory mappings remain
+[proposals](persistent-volumes.md#proposed-workspace-reuse). All four
+planning ADRs are Proposed. The [prototype](persistent-volume-proof.md#can-the-completion-hook-register-a-pending-save-in-time)
+used a local launcher and a temporary broker.
 
-1. During [the service job handoff](#a-service-job), recognize one
-   [volume marker](adr/0000-001-volume-marker-and-ebs-snapshots.md) in
-   the evaluated services. Extend `refusal()` to validate it. Exclude it
-   from sidecars, ordinary service volumes and health checks. Give the
-   runner alone one task-managed EBS volume, even for several mappings.
+1. Extend the [volume marker](adr/0000-001-volume-marker-and-ebs-snapshots.md)
+   to support multiple mappings on the single runner-only disk.
 2. Resolve the [volume key and inheritance](adr/0000-002-persistent-volume-inheritance.md)
    from the job and its GitHub event. Remember the generation at the
    **destination**, including an empty destination when restoring from

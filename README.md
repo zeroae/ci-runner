@@ -157,7 +157,49 @@ each built and smoke-tested on its own native runner.
   and sets `MAKEFLAGS=-j<n>` and `CI_RUNNER_VCPUS=<n>`. A tool that sizes
   itself by `nproc` some other way should be given `-j$CI_RUNNER_VCPUS`.
 
-`/tmp`, `$HOME` and `_work` are the container's own paths on its 50 GB disk.
+`/tmp`, `$HOME` and `_work` use the task's own disk. The checkout can have
+[a separate disk](#a-private-workspace-on-fargate).
+
+### A private workspace on Fargate
+
+For a checkout and build that need more space, request a fresh encrypted
+gp3 EBS disk at `$GITHUB_WORKSPACE`. Only the runner mounts it. This example
+asks for 100 GiB and checks out the selected commit in a private repo.
+Once the [launcher and patched runner](docs/persistent-volume-proof.md)
+both support the marker, put this workflow on the default branch and
+choose **Run workflow**.
+
+```yaml
+name: Check a large workspace
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, ci-services, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-build-${{ strategy.job-index }}"]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      disk:
+        image: zeroae/volume:v1
+        env:
+          SAVE: 'false'
+          SIZE: '100'
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          df -h "$GITHUB_WORKSPACE"
+```
+
+Keep `ci-services` even with just this **volume marker**. It starts no
+container. `SAVE: 'false'` is required. Every job starts empty and loses
+the disk when the task ends. Omit `SIZE` for 50 GiB or give a positive
+whole number of GiB up to the stack limit (initially 200). Checkout needs
+`contents: read`. The disk needs no `id-token: write`.
+
+Use either Fargate capacity on `x64` or `arm64`. Omit the marker on EC2
+and GitHub-hosted runners. The [workspace guide](docs/persistent-volumes.md)
+shows how to use it alongside a service.
 
 ### Services on Fargate
 
@@ -186,7 +228,9 @@ jobs:
   from the other services. Its name (`redis`) doesn't resolve.
 - **`ports:`** takes `6379:6379` or `6379`; both give 6379. The two numbers
   can't differ, and two services can't share a port.
-- **`image:`** is any public image. Prefer the copies of Docker's official
+- **`image:`** is any public image except the exact
+  [volume marker](#a-private-workspace-on-fargate) `zeroae/volume:v1`.
+  Prefer the copies of Docker's official
   images at `public.ecr.aws/docker/library/`: Docker Hub limits how many images
   an address may pull without an account. Image and ports take expressions, and a
   service whose image is empty is left out.
@@ -261,7 +305,8 @@ jobs:
     Use `sudo` in the steps for those.
   - A name can hold only letters, digits, `_` and `-`, and needs to be there: a path
     alone, a host folder and the Docker socket don't work.
-- **A job can have 9 services**, or 8 if one has `volumes:`.
+- **A job can have 9 services**, or 8 if one has `volumes:`. A volume
+  marker takes no service slot.
 - **The size label is shared**: the job and its services run on its vCPUs and
   memory.
 - **A service that stops doesn't stop the job** once its steps have started.
@@ -315,8 +360,9 @@ A page that a step writes and nginx serves:
 
 Not supported: any other option under `options`, host folders under `volumes`,
 `credentials` of a service, UDP, a service named `runner` and `container:`. A job that
-uses one fails before its first step; run it on `ci-spot` or `ci-ondemand`, where services run in Docker and
-`ci-services` changes nothing. Without the label, a Fargate job that declares
+uses one fails before its first step. To run it on `ci-spot` or `ci-ondemand`,
+remove any volume marker. Services there run in Docker and `ci-services`
+changes nothing. Without the label, a Fargate job that declares
 `services:` fails too, with a message that says to add it.
 
 **Deploy jobs** keep their AWS access as before (typically GitHub OIDC into the
@@ -366,8 +412,8 @@ artifact store" in [docs/stack.md](docs/stack.md#the-artifact-store).
 
 ## Docs
 
-- [Persistent volumes on Fargate](docs/persistent-volumes.md) is a **proposal**.
-  The current runner would try to pull the marker as an image.
+- [Private workspaces on Fargate](docs/persistent-volumes.md) covers disk
+  size and isolation. Saving and restoring files are proposals.
 - [docs/runbook.md](docs/runbook.md): deploy, create the App, turn repos on and
   off, read a lost job or the logs, prove a change live.
 - [docs/traps.md](docs/traps.md): symptoms and their causes.

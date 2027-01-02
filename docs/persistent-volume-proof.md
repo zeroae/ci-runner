@@ -1,18 +1,48 @@
-# Prove persistent volumes on Fargate
+# Fargate workspace proof record
 
-**The end-to-end proof passed on arm64 and x64.** A private GitHub job
-saved its workspace and registry together. Its successor in the same
-concurrency group restored both on a fresh Fargate task. The
+## Private workspace with saving disabled
+
+**Shared-stack proof pending.** The [README](../README.md#a-private-workspace-on-fargate)
+and [workflow guide](persistent-volumes.md) describe the implementation
+on this branch. Follow the [rollout procedure](runbook.md#prove-a-private-workspace)
+before enabling it.
+
+**Local checks.** With the implementation at `9cf0b28`, the example
+workflows passed actionlint 1.7.12. Their labels and declarations went
+through the webhook and launcher handlers with a fake listener and
+GitHub and AWS adapters. The runner-only example requested 100 GiB and
+the mixed example requested the default 50 GiB.
+
+On Linux arm64 in isolated Docker containers, the actual startup script
+and worker hook ran with synthetic worker input and a temporary filesystem
+mounted at the checkout. Checkout v6 (`d23441a`) fetched the requested
+commit from a local Git remote. The mixed example served a file from the
+ordinary `workspace` volume and returned HTTP 404 for the file in the
+checkout. This checks the scripts and file separation locally. The
+listener, worker and EBS mount still need to run together on Fargate.
+
+The handler and process tests cover setup refusals, version mismatches,
+capacity retries, cancellation and deferred cleanup, including stopping
+tasks and incomplete lookups. Template tests check IAM scope.
+
+**Still to verify live.** Run both examples and cold repeats on each
+capacity and architecture through the shared webhook and queue. Record
+the deployed revision and runner version, actual placement, mount and
+private checkout checks, disk properties, isolation, normal removal,
+scheduled recovery and handoff. Report gaps separately.
+
+---
+
+## Earlier prototype results
+
+The experiments below concern proposed persistence features. The
 [prototype](https://github.com/zeroae/ci-runner/blob/1a593d7db0f516204fe00b4124b3d433a613c787/scripts/prototype-volumes/README.md)
-on `prototype/fargate-persistent-volumes` used a local copy of the service
-launcher and a temporary AWS broker. The [workflow guide](persistent-volumes.md)
-is still a proposal. The shared stack is unchanged.
-
-Keep prototype code on a separate branch. Use a private scratch repository,
-disposable files and isolated storage. Follow the [live proof procedure](runbook.md#proving-a-change-live)
-for any shared-stack work. Record the prototype revision, runner and action
-versions, workload, observations and a verdict for each question. Leave
-out tokens, assignments, private repository names and build contents.
+on `prototype/fargate-persistent-volumes` used a local launcher and a
+temporary AWS broker. On arm64 and x64 a private job saved its workspace
+and registry together. Its successor restored both on a fresh task.
+These runs bypassed the shared webhook and queue. They mounted the
+workspace parent for a full checkout. The current implementation mounts
+the checkout itself and starts empty every time.
 
 ## Can a job reuse a checkout and selected directories?
 
@@ -214,9 +244,9 @@ accepted deletion. Keep cleanup separate from the decision to restore.
 See the [trial data](https://github.com/zeroae/ci-runner/blob/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes/live.csv)
 and [measurement procedure](https://github.com/zeroae/ci-runner/blob/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes/README.md#reading-the-measurements).
 
-### Remaining integration checks
+### Remaining integration checks for the proposal
 
-The production implementation needs lookup by destination, an independent
+Publishing snapshots would require lookup by destination, an independent
 publisher, and recovery after interruption between claiming the request,
 creating a snapshot and recording its ID. Test terminal EBS errors and
 expired waits, protecting a selected snapshot through a capacity retry,
@@ -224,7 +254,7 @@ and cleanup with active readers. Exercise invalid and overlapping paths
 through the deployed launcher. Repeat the canary through the shared
 webhook and queue during the [role migration](runbook.md#proposed-broker-role-migration).
 
-## Documentation deliverables
+## Documentation for later proposals
 
 Ship each change with its corresponding documentation. Keep the proposal
 warnings until the matching stack and runner support the examples.
