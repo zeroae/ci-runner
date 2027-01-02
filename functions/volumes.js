@@ -181,7 +181,7 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     const guard = await read('readers/' + head.snapshot);
     if (guard?.destination === destination && guard.generation === head.generation && guard.expiresAt > observedAt) {
       const change = refreshHistory(table, { ...guard, snapshot: head.snapshot }, guard.expiresAt);
-      await catalog.update(change, callMs()).catch((error) => {
+      await retry((ms) => catalog.update(change, ms)).catch((error) => {
         if (error.name !== 'ConditionalCheckFailedException') throw error;
       });
     }

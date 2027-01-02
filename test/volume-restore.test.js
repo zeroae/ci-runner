@@ -503,6 +503,30 @@ test('matrix contention retries selection, expiry refresh and reader release wit
   assert.equal(t.logs.find((l) => l.handoff)?.volumeCleanupPending, undefined);
 });
 
+test('a writer retries a busy restore replay twice before starting cold without save authority', async () => {
+  for (const conflicts of [1, 2, 3]) {
+    const t = await reader({ writer: true });
+    t.head.expiresAt = t.now();
+    t.catalog.items.set(guard, {
+      pk: guard, readers: new Set(['ci-runner-20261231115900-555']),
+      destination: t.head.pk, generation: t.head.generation, expiresAt: t.now() + 6 * 86400e3,
+    });
+    const { update } = t.catalog;
+    let remaining = conflicts;
+    t.catalog.update = async (input) => {
+      if (input.Key.pk === t.head.pk && remaining-- > 0) {
+        throw Object.assign(new Error('busy'), { name: 'TransactionConflictException' });
+      }
+      return update(input);
+    };
+    await t.launch();
+    const warm = conflicts < 3;
+    assert.equal(disk(t.ecs.requests[0]).snapshotId, warm ? snapshot : undefined);
+    assert.equal(bootstrap(t).workspace.save?.attempt, warm ? attempt : undefined);
+    assert.equal(t.logs.find((l) => l.handoff)?.volumeSaveSkipped, warm ? undefined : 'history_unavailable');
+  }
+});
+
 test('a refused restore explains how to leave unsafe history behind and never hands off a second task', async () => {
   const t = await reader();
   const { describeTasks } = t.ecs;
