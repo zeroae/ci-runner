@@ -2,41 +2,98 @@
 
 ## Private workspace with saving disabled
 
-**Shared-stack proof pending.** The [README](../README.md#a-private-workspace-on-fargate)
-and [workflow guide](persistent-volumes.md) describe the implementation
-on this branch. Follow the [rollout procedure](runbook.md#prove-a-private-workspace)
-before enabling it.
+**Shared-stack proof, 2027-01-02.** The reviewed build at `24638c1` ran
+on the shared stack with patched runner `2.339.1-9ef516219aa2` as the
+private canary's candidate. The existing runner proof passed on x64 and
+arm64. The [README](../README.md#a-private-workspace-on-fargate) and
+[workflow guide](persistent-volumes.md) require workspace support in
+both the deployed launcher and the live patched runner.
 
-**Local checks.** At `24638c1`, the patched runner files for upstream
-`2.339.1` give candidate `2.339.1-9ef516219aa2`. Recheck the release and
-version before deployment. The example workflows passed actionlint
-1.7.12. Their labels and declarations went through the webhook and
-launcher handlers with a fake listener and
-GitHub and AWS adapters. The runner-only example requested 100 GiB and
-the mixed example requested the default 50 GiB.
+### Deployment checks
 
-On Linux arm64 in isolated Docker containers, the actual startup script
-and worker hook ran with synthetic worker input and a temporary filesystem
-mounted at the checkout. Checkout v6 (`d23441a`) fetched the requested
-commit from a local Git remote. The mixed example served a file from the
-ordinary `workspace` volume and returned HTTP 404 for the file in the
-checkout. A stand-in listener saw the diagnostic stdout flag unset with
-a marker and preserved without one. Startup exited with code 78 for a
-missing or occupied mount or a layout mismatch. The actual listener, worker and
-EBS mount still need to run together on Fargate.
+The combined deployable changes passed review before the coordinator
+granted the live turn. With updates held, we compared the unexecuted
+change set to the deployed baseline at `f8d506d` and the reviewed build.
+Only the [five expected resources](runbook.md#prove-a-private-workspace)
+changed, with `WorkspaceMaxGiB` set to 200.
 
-The handler and process tests cover setup refusals, version mismatches,
-capacity retries, cancellation and deferred cleanup, including stopping
-tasks and incomplete lookups. With a synthetic disk and fake clock, the
-sweeper deferred deletion at 20 minutes after creation and requested it
-at 21 minutes with no attachments or live attempts. Template tests check
-IAM scope.
+The basic change set predicted a conditional replacement of the sweeper
+permission through the schedule's ARN. The detailed view of the same
+change set showed no change to the schedule, its permission or either
+function's role ARN. We traced the predictions to references between
+resources with unchanged names. We verified the physical IDs, role ARNs,
+schedule, target and permission before and after execution. None changed.
 
-**Still to verify live.** Run both examples and cold repeats on each
-capacity and architecture through the shared webhook and queue. Record
-the deployed revision and runner version, actual placement, mount and
-private checkout checks, disk properties, isolation, normal removal,
-scheduled recovery and handoff. Report gaps separately.
+Both deployed functions' `index.js` files matched the build. The ECS
+volume role trusted ECS for this account only. We checked the permissions
+boundaries, the launcher's two service-specific pass-role grants and
+the sweeper's three ownership conditions. The four vCPU budgets, artifact
+roles, broker and stack outputs stayed unchanged.
+
+### Private jobs
+
+With `SAVE: 'false'`, `contents: read` and no OIDC permission, the
+temporary workflow ran eight jobs, then repeated them on the same commit.
+
+| Fargate capacity | Architecture | Marker alone, 100 GiB requested | With a service, default 50 GiB |
+|---|---|---|---|
+| On-Demand | x64 | 2 passed | 2 passed |
+| On-Demand | arm64 | 2 passed | 2 passed |
+| Spot | x64 | 2 passed | 2 passed |
+| Spot | arm64 | 2 passed | 2 passed |
+
+For all 16 jobs we matched the webhook enqueue and queue launcher's
+handoff to the job, task and candidate version. We checked the actual
+capacity provider, task definition architecture, runner architecture
+and machine architecture. Only the runner mounted the workspace.
+The tasks had no task role.
+
+Before checkout, each job verified that its working directory was an
+empty, writable mount owned by the runner with mode `0700`, on a different
+device from its parent, temporary directory and home. Checkout v6 fetched
+the requested private commit. Each repeat started empty despite a file
+left by the first run. The mixed jobs shared a separate ordinary volume
+with the web server. It served a file on that volume and returned HTTP
+404 for the file in the private checkout.
+
+### Cleanup and handoff
+
+The ECS attachments matched 16 distinct encrypted gp3 disks in EC2, with
+the expected sizes and ownership tags and no source snapshot. All had
+deletion on termination enabled. Every runner exited successfully, every
+task reached `STOPPED`, and each disk disappeared. CloudTrail attributed
+all 16 deletions to the ECS volume role.
+
+We left one separate blank, encrypted 1 GiB gp3 disk detached. We checked
+for a naming collision and applied the three ownership tags and a unique
+test tag at creation. The scheduled sweeper deferred it at 41 seconds
+and 10 minutes 42 seconds after creation. It requested deletion at
+20 minutes 46 seconds. CloudTrail confirmed the sweeper role issued the
+delete, and EC2 confirmed the disk was gone. No manual sweep ran.
+
+After the two native proof jobs and 16 workspace jobs, we cleared the
+candidate, removed the temporary branch and restored the update workflow.
+The live pointer stayed unchanged. Scheduled cleanup finished with all
+18 job stacks, job secrets and runner registrations gone. We rechecked
+the deployment and returned the stack to the coordinator with the reviewed
+launcher and sweeper in place. The immutable runner version remains
+published. Promotion through the normal merge-triggered update is a
+separate [rollout step](runbook.md#keep-the-patched-runner-up-to-date).
+
+### Local and automated checks
+
+The two documented workflows passed actionlint and the webhook and
+launcher tests with fake GitHub and AWS adapters. On Linux arm64,
+isolated Docker tests ran startup, the hook, checkout v6 against a local
+Git remote and the file isolation checks. A stand-in listener observed
+the diagnostic stdout flag unset for marked jobs and preserved otherwise.
+
+Automated tests covered setup refusals, incompatible versions, exit 78
+for missing or occupied mounts and layout mismatches, capacity retries,
+cancellation and cleanup deferrals for active or stopping tasks,
+incomplete lookups and ambiguous ownership. Policy tests covered
+exclusion of root disks and other stacks. We did not induce these
+failures or attempt to delete protected resources on the shared stack.
 
 ---
 

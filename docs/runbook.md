@@ -1234,8 +1234,11 @@ $AWS cloudformation deploy --stack-name ci-runner \
   --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset
 ```
 
-Inspect the returned change set with `describe-change-set`. From a stack
-with both artifact roles, expect the following workspace changes only.
+Inspect all pages of `describe-change-set` for the returned change set ARN,
+then repeat with `--include-property-values` for that same ARN. Keep the
+property values private. Compare the before and after values with the
+captured baseline and the reviewed build. From a stack with both artifact
+roles, expect the following workspace changes only.
 
 | Resource | Check before and after deployment |
 |---|---|
@@ -1243,7 +1246,14 @@ with both artifact roles, expect the following workspace changes only.
 | Update `LauncherRole`, `LauncherFunction` in place | Pass the volume role only to ECS, the execution role only to `ecs-tasks.amazonaws.com`. Check `VOLUME_ROLE_ARN` and `WORKSPACE_MAX_GIB` against the role and new `WorkspaceMaxGiB` parameter (default 200). |
 | Update `SweeperRole`, `SweeperFunction` in place | Allow `DescribeVolumes` and restrict `DeleteVolume` to account and region volumes with all three [ownership conditions](#check-a-fargate-workspace-disk). Verify that root disks and other stacks are excluded by policy. |
 
-Stop on replacements, removals or unrelated changes. Keep both
+Investigate every conditional replacement before execution. During the
+[workspace proof](persistent-volume-proof.md#deployment-checks), the basic
+view predicted a change to the sweeper permission's `SourceArn` through
+the schedule's ARN. Check the cause of each prediction against the actual
+resource IDs, role ARNs, schedule target and permission. Confirm the same
+identities again after the update, before starting any proof jobs.
+
+Stop on unresolved predictions, replacements, removals or unrelated changes. Keep both
 [artifact roles and outputs](#try-the-broker-invoker-role-and-roll-back)
 and the broker unchanged. Execute only the reviewed change set by its ID.
 Wait for the stack update, compare both deployed functions' `index.js`
