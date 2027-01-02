@@ -89,6 +89,9 @@ test('the current running task must have exactly one attached workspace disk own
     [attachment, { type: 'ElasticNetworkInterface' }], [attachment.details[0], { value: 'other' }],
     [attachment.details[1], { value: 'vol-99999999999999999' }], [attachment, { details: [...attachment.details, attachment.details[1]] }],
     [disk, { State: 'available' }], [disk, { Encrypted: false }], [disk, { VolumeId: 'vol-99999999999999999' }],
+    [disk, { Tags: [...disk.Tags, { Key: 'CI-Runner:purpose', Value: 'other' }] }],
+    [task, { tags: [...task.tags, { key: 'CI-Runner:runner', value: 'other' }] }],
+    [disk.Tags[0], { Key: disk.Tags[0].Key.toUpperCase() }],
     ...disk.Tags.map(tag => [tag, { Value: 'other' }]),
     ...task.tags.filter(tag => /:(stack|runner|runner-id|job-id)$/.test(tag.key)).map(tag => [tag, { value: 'other' }]),
   ]) {

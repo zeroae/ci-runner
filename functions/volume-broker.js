@@ -10,8 +10,8 @@ function eligible(row, claims, attempt) {
 }
 
 function unique(entries, key, value, name) {
-  const found = entries?.filter((e) => e[key] === name);
-  if (found?.length === 1) return found[0][value];
+  const found = entries?.filter((e) => e[key]?.toLowerCase() === name.toLowerCase());
+  if (found?.length === 1 && found[0][key] === name) return found[0][value];
 }
 
 // Get the disk id from the bound task. Two capacity attempts can have
