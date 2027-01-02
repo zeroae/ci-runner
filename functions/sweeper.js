@@ -87,11 +87,13 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     return strays;
   }
 
+  const jobPrefix = `${env.STACK_NAME}-job-`;
+  const stackRunner = (name) => `${env.STACK_NAME}-${name.slice(jobPrefix.length)}`;
+
   // List desired STOPPED after RUNNING so a task told to stop in between
   // is in at least one list. StopTask doesn't mean it has finished.
   async function liveLaunches(tasks, checkStopping) {
     const stopping = checkStopping ? (await listTasks('STOPPED')).filter((t) => t.lastStatus !== 'STOPPED') : [];
-    const prefix = `${env.STACK_NAME}-job-`;
     const live = new Set();
     let uncertain = false;
     for (const t of [...tasks, ...stopping]) {
@@ -100,7 +102,7 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
       for (const tag of names) live.add(tag.value);
       // A service task also names its launch in startedBy. Protect both
       // launches if someone has changed the task's tag.
-      if (t.startedBy?.startsWith(prefix)) live.add(`${env.STACK_NAME}-${t.startedBy.slice(prefix.length)}`);
+      if (t.startedBy?.startsWith(jobPrefix)) live.add(stackRunner(t.startedBy));
     }
     return { live, uncertain };
   }
@@ -112,7 +114,7 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     let NextToken;
     do {
       const r = await cloudformation.describeStacks({ NextToken });
-      out.push(...(r.Stacks || []).filter((s) => s.StackName.startsWith(`${env.STACK_NAME}-job-`) && tagOf(s, STACK_TAG) === env.STACK_NAME));
+      out.push(...(r.Stacks || []).filter((s) => s.StackName.startsWith(jobPrefix) && tagOf(s, STACK_TAG) === env.STACK_NAME));
       NextToken = r.NextToken;
     } while (NextToken);
     return out;
@@ -190,7 +192,8 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
   async function sweepJobStacks(stacks, live) {
     const deleted = [];
     let failure;
-    for (const s of stacks.filter((x) => !live.has(tagOf(x, RUNNER_TAG)))) {
+    for (const s of stacks) {
+      if (live.has(tagOf(s, RUNNER_TAG)) || live.has(stackRunner(s.StackName))) continue;
       // CloudFormation only starts the deletion here. One that fails later is
       // seen on the next run, and tried again.
       const again = s.StackStatus === 'DELETE_FAILED' ? ` again, its last deletion failed: ${s.StackStatusReason || 'no reason given'}` : '';

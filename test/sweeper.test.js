@@ -397,6 +397,17 @@ test('keeps the stack of a service job whose task has not stopped yet', async ()
   assert.deepEqual(cloudformation.deleted, [stackOf(5)]);
 });
 
+test('a live task keeps its named job stack even if the stack lost or changed its runner tag', async () => {
+  const cloudformation = fakeCloudFormation([
+    jobStack(1, 60, { tags: { 'ci-runner:stack': 'ci-runner' } }),
+    jobStack(2, 60, { tags: { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': 'changed' } }),
+    jobStack(3, 60),
+  ]);
+  const ecs = fakeEcs([jobTask(1, 59), { ...jobTask(4, 59), startedBy: stackOf(2) }]);
+  await sweepStacks({ cloudformation, ecs });
+  assert.deepEqual(cloudformation.deleted, [stackOf(3)]);
+});
+
 test('keeps a job stack for as long as the launch that made it can take', async () => {
   // The launcher's time limit, in template.yaml.
   const limit = Number(resource('LauncherFunction').match(/^ {6}Timeout: (\d+)$/m)[1]) / 60;
