@@ -174,12 +174,12 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
   // A confirmed restore can outlive the old expiry before the next sweep.
   // Apply only its original deadline. A sweep can already have applied it
   // and removed the guard between reads, so check history again either way.
-  async function history() {
+  async function history(observedAt) {
     const read = (key) => readVolume(catalog, table, key, callMs());
     const head = await read(destination);
-    if (!head?.snapshot || !(head.expiresAt <= now())) return head;
+    if (!head?.snapshot || !(head.expiresAt <= observedAt)) return head;
     const guard = await read('readers/' + head.snapshot);
-    if (guard?.destination === destination && guard.generation === head.generation && guard.expiresAt > now()) {
+    if (guard?.destination === destination && guard.generation === head.generation && guard.expiresAt > observedAt) {
       const change = refreshHistory(table, { ...guard, snapshot: head.snapshot }, guard.expiresAt);
       await catalog.update(change, callMs()).catch((error) => {
         if (error.name !== 'ConditionalCheckFailedException') throw error;
@@ -196,11 +196,12 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
   // Selection is the transaction, not the earlier read. If a publisher or
   // cleanup got there first, try the current publication once, then go cold.
   for (let tries = 0; ; tries++) {
+    const observedAt = now();
     let head;
     if (eligible) {
       // An unreadable destination is not the empty generation. Without a
       // binding the job gets a fresh disk and cannot request a save.
-      try { head = await history(); } catch {
+      try { head = await history(observedAt); } catch {
         disableSave('history_unavailable');
         return;
       }
@@ -211,12 +212,12 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     // Withhold the broker's authority as well as the worker's save hook.
     if (tries >= 2 || (head && !positive(row.generation))) {
       disableSave(tries >= 2 ? 'selection_exhausted' : 'history_unavailable');
-    } else if (head?.snapshot && head.expiresAt <= now()) {
+    } else if (head?.snapshot && head.expiresAt <= observedAt) {
       // A reader selected before expiry may still be restoring. Publication
       // must check for confirmation on either record, even at this generation.
-      if (save) row.expired = { snapshot: head.snapshot, at: now() };
+      if (save) row.expired = { snapshot: head.snapshot, at: observedAt };
     } else if (head?.snapshot) {
-      const state = positive(head.sizeInGiB) && head.expiresAt > now() && await snapshotState(ec2, head, callMs());
+      const state = positive(head.sizeInGiB) && head.expiresAt > observedAt && await snapshotState(ec2, head, callMs());
       if (state === 'ready') {
         row.source = { destination, generation: row.generation, snapshot: head.snapshot, sizeInGiB: head.sizeInGiB };
         if (head.repo && head.repo !== row.repo) row.source.rename = { from: head.repo, to: row.repo };

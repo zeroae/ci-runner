@@ -212,13 +212,13 @@ function fakeCatalog() {
 }
 
 function volumeJob({ catalog = fakeCatalog(), writer = false, repo = 'zeroae/app', id = 123, branch = 'main', arch = 'x64',
-  s3, canary = '',
+  s3, canary = '', ticking = false,
   capacity = 'ci-fargate', cpu = 2, workflow = 'build.yml', jobId = 'compile', markerId = 'disk',
   start = Date.parse('2027-01-01T12:00:00Z'), runId = 444, attempt = 2, job = 555, check = 987, runner = 77, sha = 'a'.repeat(40) } = {}) {
   const tmp = temp('volume-');
   const seen = path.join(tmp, 'seen');
   let clock = start;
-  const now = () => clock;
+  const now = () => ticking ? clock++ : clock;
   const logs = [], sent = [], requests = [], templates = [], secrets = [];
   const log = (line) => logs.push(JSON.parse(line));
   const secret = { get: async () => ({ app_id: 42, private_key: key, webhook_secret: 'signed' }) };

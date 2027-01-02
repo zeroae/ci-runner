@@ -624,6 +624,23 @@ test('a writer before the next sweep inherits a confirmed restore even after the
   assert.equal(disks.size, 0);
 });
 
+test('a writer crossing the old expiry during selection inherits the recorded restore', async () => {
+  const { launch, first } = await recordedRestore(65000);
+  const expiry = first.head().expiresAt;
+  const next = await launch(true, { ticking: true }, (t) => {
+    // Finish assignment verification one millisecond before expiry.
+    const { fetch } = t.github;
+    t.github.fetch = async (url, init) => {
+      const reply = await fetch(url, init);
+      if (url.endsWith('/attempts/2')) t.setTime(expiry - 1);
+      return reply;
+    };
+  });
+  const disk = next.job.ecs.requests[0].volumeConfigurations[0].managedEBSVolume;
+  assert.deepEqual([disk.snapshotId, disk.sizeInGiB], ['snap-1', 100]);
+  assert.equal((await next.save()).state, 'pending');
+});
+
 test('a cold receipt loses to a restore confirmed between observing expiry and publication', async () => {
   for (const refresh of ['direct', 'recorded', 'swept']) {
     const { launch, catalog, advance, snapshots, disks } = lifecycle();
