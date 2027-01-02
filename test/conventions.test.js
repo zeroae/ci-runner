@@ -11,10 +11,10 @@ const root = path.join(__dirname, '..');
 const read = (f) => fs.readFileSync(path.join(root, f), 'utf8');
 const template = read('template.yaml');
 
-// Top-level resources: [{ name, type, body }].
+// A resource's Type can follow Condition or other attributes.
 const resources = template.split(/^Resources:$/m)[1].split(/^\w/m)[0]
-  .split(/\n(?=  \w+:\n    Type: )/).slice(1)
-  .map((b) => ({ name: b.match(/^ {2}(\w+):/)[1], type: b.match(/Type: (\S+)/)[1], body: b }));
+  .split(/\n(?=  \w+:)/).slice(1)
+  .map((b) => ({ name: b.match(/^ {2}(\w+):/)[1], type: b.match(/^ {4}Type: +(\S+)/m)[1], body: b }));
 
 test('every IAM role and policy is PowerUserPB-${AWS::StackName}-*, and every role has the boundary', () => {
   // GitHub's OIDC provider is named by its URL, and has no policy.
