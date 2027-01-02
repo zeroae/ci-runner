@@ -231,7 +231,7 @@ test('a download goes through the same token, org, visibility and name gates as 
 
 test('a missing request, or one whose op is not upload or download (Object.prototype names included), is a bad request', async () => {
   const { handler } = broker();
-  for (const op of [undefined, 'delete', 'list', 'toString', 'constructor', '__proto__', 'Download']) {
+  for (const op of [undefined, 'delete', 'list', 'toString', 'constructor', '__proto__', 'Download', ['upload'], ['download']]) {
     await refused(handler, download({ op }), 'bad_request', /"upload" or "download"/);
   }
   await refused(handler, undefined, 'bad_request', /"upload" or "download"/);

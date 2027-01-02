@@ -64,7 +64,7 @@ function createHandler({ fetch, s3, now, env, log }) {
   const ops = { upload, download };
 
   return async (req) => {
-    if (!req || !Object.hasOwn(ops, req.op)) return refuse({}, 'bad_request', 'op must be "upload" or "download"', { op: req && req.op });
+    if (!req || typeof req.op !== 'string' || !Object.hasOwn(ops, req.op)) return refuse({}, 'bad_request', 'op must be "upload" or "download"', { op: req && req.op });
     const { job, refusal } = await verify(req.token);
     if (refusal) return refuse(job, refusal.error, refusal.message);
     if (typeof req.name !== 'string' || !NAME.test(req.name)) {
