@@ -105,7 +105,9 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
   // A new runner cannot take over an attempt. Once active, the broker
   // claims it by changing state with the same runner, revision and task.
   // Retrying the launch may never overwrite that claim.
+  let recording = true;
   async function write(Item, condition, selecting = false) {
+    if (!recording) return true;
     try {
       const put = { TableName: table, Item, ...condition };
       if (selecting) {
@@ -125,7 +127,16 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     } catch (error) {
       // The SDK might have repeated a successful conditional write after
       // losing its reply. Only the exact intended record proves success.
-      const current = await readVolume(catalog, table, pk, callMs());
+      const optional = !eligible && error.name !== 'ConditionalCheckFailedException';
+      const current = await readVolume(catalog, table, pk, callMs()).catch((e) => {
+        if (!optional) throw e;
+      });
+      // An ineligible launch needs no catalog authority. Keep checking
+      // GitHub even when we cannot record it. Never ignore a competing row.
+      if (optional && (!current || (Item !== row && isDeepStrictEqual(current, row)))) {
+        recording = false;
+        return true;
+      }
       if (!current && selecting && error.name === 'TransactionCanceledException') return false;
       if (!isDeepStrictEqual(current, Item)) throw new Error('The volume launch could not be confirmed.');
     }

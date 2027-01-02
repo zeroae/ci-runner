@@ -317,3 +317,37 @@ test('a corrupt private assignment cannot put a JSON excerpt in the launch failu
   assert.equal(t.logs.find((l) => l.handoff)?.handoff, 'failed');
   assert.doesNotMatch(JSON.stringify(t.logs), /private|invalid|ghs_/);
 });
+
+test('a pull request can run cold through a catalog outage but still has to own the assignment', async () => {
+  for (const outage of ['initial', 'binding', 'superseded', 'duplicate']) {
+    const t = volumeJob({ writer: true });
+    t.assignment.event_name = t.github.run.event = 'pull_request';
+    t.marker.oidc = false;
+    const offline = async () => { throw new Error('private outage'); };
+    const { put } = t.catalog;
+    if (outage === 'duplicate') {
+      t.catalog.items.set(attempt, { pk: attempt, runner_id: 22 });
+    } else {
+      t.catalog.put = (i) => outage === 'binding' && i.Item.state === 'launching' ? put(i) : offline();
+    }
+    t.catalog.get = offline;
+    if (outage === 'superseded') {
+      const { runTask } = t.ecs;
+      t.ecs.runTask = (i) => {
+        t.github.job.run_attempt++;
+        return runTask(i);
+      };
+    }
+    await t.launch();
+    const expected = ['duplicate', 'superseded'].includes(outage) ? 'failed' : 'taken over';
+    assert.equal(t.logs.find((l) => l.handoff)?.handoff, expected, outage);
+    if (outage === 'duplicate') assert.equal(t.ecs.requests.length, 0);
+    else {
+      const { workspace } = require('./volume-worker.js').bootstrap(t);
+      assert.equal(workspace.restore, false);
+      assert.equal(workspace.save, false);
+      assert.ok(!t.catalog.items.get(attempt)?.save);
+    }
+    assert.doesNotMatch(JSON.stringify(t.logs), /private outage/);
+  }
+});
