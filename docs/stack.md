@@ -1573,8 +1573,8 @@ current launcher would try to start the marker as a service container.
 The [integrated proof](persistent-volume-proof.md#can-the-completion-hook-register-a-pending-save-in-time)
 ran the service launcher locally and used real GitHub jobs, STS, a
 temporary Lambda broker, DynamoDB and EBS on Fargate. It verified the
-handoff and publication rules. The shared webhook, queue, publisher and
-IAM migration still need a deployment test.
+handoff and publication rules. Saving through the shared webhook, queue,
+publisher and broker invoker role still needs a deployment test.
 
 1. During [the service job handoff](#a-service-job), recognize one
    [volume marker](adr/0000-001-volume-marker-and-ebs-snapshots.md) in
@@ -1605,8 +1605,9 @@ IAM migration still need a deployment test.
    expired and abandoned snapshots once no launch depends on them, and
    remove orphaned volumes.
 
-The [broker invoker role](adr/0000-004-shared-broker-invoker-role.md)
-lets a job call either broker. Share the OIDC verification code with
+The broker invoker role currently allows only artifact broker calls.
+The [proposal](adr/0000-004-shared-broker-invoker-role.md) would let a
+job invoke the volume broker through that role too. Share the OIDC verification code with
 [the artifact broker](#the-artifact-store), keeping separate audiences,
 authorization rules and Lambda execution roles. The launch record binds
 the GitHub job attempt to the task and volume. Neither a task role nor a
@@ -1624,7 +1625,8 @@ Nothing of ours is reachable from the internet for it:
 the only public step is AWS STS.
 
 1. The job requests a GitHub OIDC token for `sts.amazonaws.com` and trades
-   it with `sts:AssumeRoleWithWebIdentity` for the artifact role.
+   it with `sts:AssumeRoleWithWebIdentity` for the artifact role or the
+   broker invoker role.
 2. With those credentials it invokes the artifact broker, passing a second
    token whose audience is `<stack>-artifacts`.
 3. The broker answers with a presigned URL, and the job moves the bytes
@@ -1632,16 +1634,18 @@ the only public step is AWS STS.
 
 The template's resources:
 
-- **`ArtifactRole`**, `PowerUserPB-${stack}-artifact`, trusted only for
+- **`ArtifactRole`**, `PowerUserPB-${stack}-artifact`, and **`BrokerInvokerRole`**,
+  `PowerUserPB-${stack}-broker-invoker`, are trusted only for
   `sts:AssumeRoleWithWebIdentity` from GitHub's provider (`GitHubOidcProvider`,
   or `ExistingOidcProviderArn`), with `aud` `sts.amazonaws.com` and `sub`
   `StringLike` `repo:<GitHubOrg>/*` or `repo:<GitHubOrg>@<GitHubOrgId>/*`
-  (GitHub's two subject formats). Its sessions last at most an hour. It
-  allows `lambda:InvokeFunction` on the broker and nothing else, and no
-  runner carries it.
+  (GitHub's two subject formats). Each has the `PowerUserAccess` boundary,
+  a one-hour session limit and just `lambda:InvokeFunction` on the artifact
+  broker. No runner carries either role. The [temporary overlap](../CODING_STANDARDS.md#iam)
+  keeps pinned actions, queued jobs and reruns working during migration.
 - **`ArtifactBrokerFunction`**, `${stack}-artifact-broker`
-  (`functions/broker.js`), with no Function URL and no resource policy: the
-  artifact role's identity policy is what lets a job invoke it. Its role,
+  (`functions/broker.js`), with no Function URL and no resource policy.
+  Either role's identity policy lets the job invoke it. Its execution role,
   `PowerUserPB-${stack}-artifact-broker`, allows `s3:PutObject` and
   `s3:GetObject` on the bucket's objects (a presigned URL carries its signer's
   rights) and `s3:ListBucket` on the bucket, and writes its log group.
@@ -1663,14 +1667,24 @@ The template's resources:
 - **`GitHubOrgId`**, a parameter beside `GitHubOrg`: the org's numeric id
   (`gh api orgs/<org> --jq .id`).
 
-The outputs `ArtifactRoleArn` and `ArtifactBrokerFunctionName` are the
-`role-arn` and `function-name` inputs of the
-[`zeroae/actions`](https://github.com/zeroae/actions) upload and download
-actions, which default to the live `ci-runner` stack's values. Renaming the
-stack, the role or the function breaks every workflow that uses the actions
-with their defaults, until a new release of the actions changes them.
-`ArtifactBucketName` is for finding an artifact (the runbook's "Find an
-artifact").
+Run `make outputs` to find the values for both
+[`upload-artifact`](https://github.com/zeroae/actions/blob/v1.0.0/upload-artifact/action.yml)
+and [`download-artifact`](https://github.com/zeroae/actions/blob/v1.0.0/download-artifact/action.yml).
+
+| Stack output | Input on both actions |
+|---|---|
+| `ArtifactRoleArn` | `role-arn` for rollback. Both actions at v1.0.0 default to this ARN on the live `ci-runner` stack. |
+| `BrokerInvokerRoleArn` | `role-arn` to opt in. |
+| `ArtifactBrokerFunctionName` | `function-name` for either role. Both actions default to `ci-runner-artifact-broker`. |
+
+Give both jobs `id-token: write` and set
+`role-arn: ${{ env.ARTIFACT_ROLE_ARN }}` under `with` on both actions. Set the workflow's
+`ARTIFACT_ROLE_ARN` to the value of `BrokerInvokerRoleArn` to try it,
+or to the value of `ArtifactRoleArn` to switch both back. Keep the file,
+artifact name and broker the same. Follow the
+[runbook example](runbook.md#try-the-broker-invoker-role-and-roll-back)
+and record the role choice, run ID, attempt and checksum result for each run.
+`ArtifactBucketName` lets an operator [find an artifact](runbook.md#find-an-artifact).
 
 The stack name must be lowercase and at most 36 characters. The bucket name
 `${stack}-artifacts-<account id>` must be lowercase and caps it at 40 (S3's

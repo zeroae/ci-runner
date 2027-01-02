@@ -1158,9 +1158,9 @@ Resources:
             "action": {"type": "expire"}}]}
 
   # --- artifacts: the stack's own artifact store (ADR-0005) -----------------
-  # A job trades its GitHub OIDC token at STS for the artifact role, which may
-  # only invoke the broker. The broker checks a second token of the job's and
-  # presigns a PUT; the bytes go to S3 through the VPC's gateway endpoint.
+  # A job assumes either role through GitHub OIDC at STS. The broker checks
+  # a second token before signing a PUT or GET. The bytes go to S3 through
+  # the VPC's gateway endpoint.
   # Gateway endpoints are free. Its policy stays the default full access: ECR
   # layer pulls (S3-backed) and any job's own S3 use go through it too.
   S3GatewayEndpoint:
@@ -1250,7 +1250,7 @@ Resources:
                 Action: s3:ListBucket
                 Resource: !GetAtt ArtifactBucket.Arn
 
-  # No Function URL and no resource policy: only the artifact role invokes it.
+  # Jobs invoke the broker through their role. No Function URL or resource policy.
   ArtifactBrokerFunction:
     Type: AWS::Lambda::Function
     Properties:
@@ -1272,9 +1272,8 @@ Resources:
         ZipFile: |
           //@inline functions/broker.js
 
-  # The one role a job can reach (CODING_STANDARDS.md, IAM): through STS, from
-  # any repo of the org, and it may only invoke the broker, which checks the
-  # rest (private repo, run, attempt). It is attached to no runner.
+  # Keep this role for pinned actions, queued jobs and reruns during the
+  # migration to BrokerInvokerRole (CODING_STANDARDS.md, IAM).
   ArtifactRole:
     Type: AWS::IAM::Role
     Properties:
@@ -1299,6 +1298,36 @@ Resources:
                   - !Sub "repo:${GitHubOrg}@${GitHubOrgId}/*"
       Policies:
         - PolicyName: !Sub "PowerUserPB-${AWS::StackName}-artifact"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt ArtifactBrokerFunction.Arn
+
+  # Same trust as ArtifactRole. The broker checks the private repo, run and attempt.
+  BrokerInvokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "PowerUserPB-${AWS::StackName}-broker-invoker"
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub:
+                  - !Sub "repo:${GitHubOrg}/*"
+                  - !Sub "repo:${GitHubOrg}@${GitHubOrgId}/*"
+      Policies:
+        - PolicyName: !Sub "PowerUserPB-${AWS::StackName}-broker-invoker"
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
@@ -1385,6 +1414,9 @@ Outputs:
   ArtifactRoleArn:
     Description: The role a job assumes (AssumeRoleWithWebIdentity) to invoke the artifact broker.
     Value: !GetAtt ArtifactRole.Arn
+  BrokerInvokerRoleArn:
+    Description: The role a job can opt into for artifact uploads and downloads.
+    Value: !GetAtt BrokerInvokerRole.Arn
   ArtifactBrokerFunctionName:
     Description: The artifact broker, which a job invokes for a presigned URL.
     Value: !Ref ArtifactBrokerFunction

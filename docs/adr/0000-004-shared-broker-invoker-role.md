@@ -2,7 +2,7 @@
 
 Status: Proposed
 
-This extends [ADR-0005](0005-artifacts-go-through-a-role-a-job-can-reach.md). The artifact and volume brokers both accept calls from jobs in the same GitHub organization. Two invocation roles with the same trust policy would let the same jobs assume either one, so we generalize the artifact role to `BrokerInvokerRole`.
+This proposal extends [ADR-0005](0005-artifacts-go-through-a-role-a-job-can-reach.md). The artifact and volume brokers would both accept calls from jobs in the same GitHub organization. Separate invocation roles with the same trust policy would let the same jobs assume either one. Use `BrokerInvokerRole` for both brokers once the volume broker ships.
 
 ## What the role grants
 
@@ -18,12 +18,12 @@ The completion hook requests a snapshot of the job's own volume. The broker matc
 
 Any step with the permission can request a token. The token identifies the job but cannot prove the job has finished. [Publication](0000-003-publishing-volume-generations.md) requires both a completed snapshot and GitHub's confirmation that the same job attempt succeeded.
 
-The [integrated proof](../persistent-volume-proof.md#can-the-completion-hook-register-a-pending-save-in-time) used the artifact broker's verifier in a temporary volume Lambda. A role scoped to the canary branch allowed only that invocation. The proof exercised both token audiences and the job-to-task binding. The shared role and artifact migration still need a deployment test.
+The [integrated proof](../persistent-volume-proof.md#can-the-completion-hook-register-a-pending-save-in-time) used the artifact broker's verifier in a temporary volume Lambda. A role scoped to the canary branch allowed only that invocation. The proof exercised both token audiences and the job-to-task binding. Volume saves through `BrokerInvokerRole` still need a deployment test.
 
 ## Migration
 
-The [current IAM rule](../../CODING_STANDARDS.md#iam) and its tests allow a job to invoke only the artifact broker. They must change with the role. Keep the artifact broker's execution role and function name unchanged.
+The stack now exposes both `ArtifactRoleArn` and `BrokerInvokerRoleArn`. The [artifact canary](https://github.com/zeroae/ci-runner/pull/137) verified uploads and downloads with the released defaults, the new ARN and the original ARN for rollback. The [current IAM rule](../../CODING_STANDARDS.md#iam) and its tests limit both roles to the artifact broker.
 
 [CloudFormation replaces a role when its name changes](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-iam-role.html#cfn-iam-role-rolename). The [upload](https://github.com/zeroae/actions/blob/v1.0.0/upload-artifact/action.yml#L15-L17) and [download](https://github.com/zeroae/actions/blob/v1.0.0/download-artifact/action.yml#L16-L18) actions in `zeroae/actions` v1.0.0 default to the old role ARN. Changing the stack output alone leaves those callers using the old ARN.
 
-The [three-stage migration](../runbook.md#proposed-broker-role-migration) temporarily allows two roles a job can assume. Add `BrokerInvokerRole` alongside the existing artifact-only role, migrate the actions and their consumers, then retire the old role after accounting for queued jobs and reruns. This exception ends with the migration. Neither role attaches to a runner.
+The [remaining migration](../runbook.md#proposed-broker-role-migration) would extend only `BrokerInvokerRole` to invoke the volume broker, migrate the actions and their consumers, then retire the old role after accounting for queued jobs and reruns. Keep the artifact broker's execution role and function name unchanged. Neither role attaches to a runner.

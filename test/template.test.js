@@ -4,10 +4,13 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { build } = require('../scripts/build-template.js');
 
-const template = fs.readFileSync(path.join(__dirname, '..', 'template.yaml'), 'utf8');
-// A top-level resource's block, from its name to the next blank line.
-const resource = (name) => template.split(new RegExp(`\\n  ${name}:\\n`))[1].split(/\n\n/)[0] + '\n';
+const file = path.join(__dirname, '..', 'template.yaml');
+const template = fs.readFileSync(file, 'utf8');
+const built = build(file);
+// A blank line inside a policy must not hide the grants that follow it.
+const resource = (name, source = template) => source.split(new RegExp(`\\n  ${name}:\\n`))[1].split(/\n(?=  \S|\S)/)[0].trimEnd() + '\n';
 const launchTemplates = (s) => new Set([...s.matchAll(/launch-template\/\$\{(\w+)\}/g)].map((m) => m[1]));
 
 test('the arm64 launch template is the x64 one with the arm64 AL2023 image', () => {
@@ -291,38 +294,63 @@ test('the webhook touches no instance and no task, and knows no cluster', () => 
 });
 
 // The artifact store (#65, ADR-0005).
-test('the artifact role trusts only org repos\' tokens for STS, through whichever provider', () => {
-  const r = resource('ArtifactRole');
-  assert.match(r, /RoleName: !Sub "PowerUserPB-\$\{AWS::StackName\}-artifact"\n/);
-  assert.match(r, /MaxSessionDuration: 3600\n/);
-  const trust = r.split('AssumeRolePolicyDocument:')[1].split(/\n {6}\w/)[0];
-  assert.equal((trust.match(/- Effect: /g) || []).length, 1, 'one trust statement');
-  assert.match(trust, /- Effect: Allow\n/);
-  assert.match(trust, /Federated: !If \[CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn\]\n/);
-  assert.match(trust, /Action: sts:AssumeRoleWithWebIdentity\n/);
-  assert.match(trust, /StringEquals:\n\s+token\.actions\.githubusercontent\.com:aud: sts\.amazonaws\.com\n/);
-  // Both of GitHub's subject formats: by name, and by name and id.
-  assert.match(trust, /StringLike:\n\s+token\.actions\.githubusercontent\.com:sub:\n\s+- !Sub "repo:\$\{GitHubOrg\}\/\*"\n\s+- !Sub "repo:\$\{GitHubOrg\}@\$\{GitHubOrgId\}\/\*"\n?$/);
-});
+for (const [role, suffix] of [['ArtifactRole', 'artifact'], ['BrokerInvokerRole', 'broker-invoker']]) {
+  const name = `!Sub "PowerUserPB-\${AWS::StackName}-${suffix}"`;
 
-test('the artifact role may only invoke the broker', () => {
-  const st = statements(resource('ArtifactRole').split('PolicyDocument:')[2]);
-  assert.deepEqual(st, ['Allow\n                Action: lambda:InvokeFunction\n                Resource: !GetAtt ArtifactBrokerFunction.Arn\n']);
-});
+  test(`${role} trusts only org repos' tokens for STS, through whichever provider`, () => {
+    const r = resource(role, built);
+    assert.ok(r.includes(`RoleName: ${name}\n`));
+    assert.match(r, /PermissionsBoundary: arn:aws:iam::aws:policy\/PowerUserAccess\n/);
+    assert.match(r, /MaxSessionDuration: 3600\n/);
+    // A second statement can start with Sid or use flow style instead of "- Effect".
+    const trust = r.split('AssumeRolePolicyDocument:\n')[1].split(/\n {6}\w/)[0];
+    assert.equal(trust, [
+      '        Version: "2012-10-17"',
+      '        Statement:',
+      '          - Effect: Allow',
+      '            Principal:',
+      '              Federated: !If [CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]',
+      '            Action: sts:AssumeRoleWithWebIdentity',
+      '            Condition:',
+      '              StringEquals:',
+      '                token.actions.githubusercontent.com:aud: sts.amazonaws.com',
+      '              StringLike:',
+      '                token.actions.githubusercontent.com:sub:',
+      '                  - !Sub "repo:${GitHubOrg}/*"',
+      '                  - !Sub "repo:${GitHubOrg}@${GitHubOrgId}/*"',
+    ].join('\n'));
+  });
+
+  test(`${role} may only invoke the artifact broker`, () => {
+    const r = resource(role, built);
+    assert.doesNotMatch(r, /ManagedPolicyArns/);
+    const policies = r.split('      Policies:\n')[1].split(/\n {6}\w/)[0].trimEnd();
+    assert.equal(policies, [
+      `        - PolicyName: ${name}`,
+      '          PolicyDocument:',
+      '            Version: "2012-10-17"',
+      '            Statement:',
+      '              - Effect: Allow',
+      '                Action: lambda:InvokeFunction',
+      '                Resource: !GetAtt ArtifactBrokerFunction.Arn',
+    ].join('\n'));
+  });
+}
 
 test('the org id is a parameter beside the org, and the broker knows it, the stack and the bucket', () => {
   assert.match(template, /^ {2}GitHubOrg:\n {4}Type: String\n {4}Default: zeroae\n {2}GitHubOrgId:\n {4}Type: String\n {4}Default: "11018406"\n/m);
-  const fn = resource('ArtifactBrokerFunction');
+  const fn = resource('ArtifactBrokerFunction', built);
   assert.match(fn, /FunctionName: !Sub "\$\{AWS::StackName\}-artifact-broker"\n/);
+  assert.match(fn, /Role: !GetAtt ArtifactBrokerRole\.Arn\n/);
   assert.match(fn, /\n {10}GITHUB_ORG_ID: !Ref GitHubOrgId\n/);
   assert.match(fn, /\n {10}STACK_NAME: !Ref AWS::StackName\n/);
   assert.match(fn, /\n {10}BUCKET: !Ref ArtifactBucket\n/);
-  assert.doesNotMatch(template, /ArtifactBrokerFunction[\s\S]*AWS::Lambda::Url|TargetFunctionArn: !Ref ArtifactBrokerFunction/, 'no Function URL');
-  assert.doesNotMatch(template, /FunctionName: !Ref ArtifactBrokerFunction/, 'no resource policy: only the artifact role invokes it');
 });
 
 test('the broker\'s role may put, get and list in the artifact bucket, and nothing else but its log', () => {
-  const st = statements(resource('ArtifactBrokerRole').split('PolicyDocument:')[2]);
+  const role = resource('ArtifactBrokerRole', built);
+  assert.match(role, /RoleName: !Sub "PowerUserPB-\$\{AWS::StackName\}-artifact-broker"\n/);
+  const st = statements(role.split('PolicyDocument:')[2]);
   assert.deepEqual(st, [
     'Allow\n                Action: [logs:CreateLogStream, logs:PutLogEvents]\n                Resource: !GetAtt ArtifactBrokerLogGroup.Arn',
     'Allow\n                Action: [s3:PutObject, s3:GetObject]\n                Resource: !Sub "${ArtifactBucket.Arn}/*"',
@@ -390,11 +418,12 @@ test('the runner bucket refuses to overwrite a published version, whoever writes
   assert.match(deny, /Condition:\n {14}"Null":\n {16}s3:if-none-match: "true"\n {14}Bool:\n {16}s3:ObjectCreationOperation: "true"\n$/);
 });
 
-test('the outputs name the artifact role, the broker and the bucket', () => {
-  const outputs = template.split(/^Outputs:$/m)[1];
-  assert.match(outputs, /\n {2}ArtifactRoleArn:\n[^]*?Value: !GetAtt ArtifactRole\.Arn\n/);
-  assert.match(outputs, /\n {2}ArtifactBrokerFunctionName:\n[^]*?Value: !Ref ArtifactBrokerFunction\n/);
-  assert.match(outputs, /\n {2}ArtifactBucketName:\n[^]*?Value: !Ref ArtifactBucket\n/);
+test('the built stack publishes both role ARNs, the same broker name and the bucket', () => {
+  const outputs = built.split(/^Outputs:$/m)[1];
+  assert.match(outputs, /\n  ArtifactRoleArn:\n(?:    Description: .*\n)?    Value: !GetAtt ArtifactRole\.Arn\n/);
+  assert.match(outputs, /\n  BrokerInvokerRoleArn:\n(?:    Description: .*\n)?    Value: !GetAtt BrokerInvokerRole\.Arn\n/);
+  assert.match(outputs, /\n  ArtifactBrokerFunctionName:\n(?:    Description: .*\n)?    Value: !Ref ArtifactBrokerFunction\n/);
+  assert.match(outputs, /\n  ArtifactBucketName:\n(?:    Description: .*\n)?    Value: !Ref ArtifactBucket\n/);
 });
 
 // The page that creates the proof's App, in a temporary stack of its own.

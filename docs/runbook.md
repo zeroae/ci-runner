@@ -583,24 +583,103 @@ The bucket isn't versioned, so that empties it. A stack created again with
 the same name and account would try to create the same bucket name and fail
 while the old one remains.
 
+## Try the broker invoker role and roll back
+
+Confirm your turn and scope with the milestone coordinator and follow
+[Proving a change live](#proving-a-change-live). If the stack already has
+`BrokerInvokerRole`, skip to reading the outputs below.
+
+For the initial rollout, `make deploy` executes the change set immediately.
+To review it first, run `make test build` and use
+the `$AWS cloudformation deploy` command in
+[Deploy and update the stack](#deploy-and-update-the-stack) with
+[`--no-execute-changeset`](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/deploy.html)
+in place of the entire `--parameter-overrides` line.
+
+Execute the reviewed change set only if it adds just `BrokerInvokerRole`.
+Stop if it changes `ArtifactRole`, the [artifact broker](stack.md#the-artifact-store)
+or its execution role. After deployment, read the two ARNs and the broker
+name locally.
+
+```bash
+make -s outputs | awk '$1 == "ArtifactRoleArn" || $1 == "BrokerInvokerRoleArn" || $1 == "ArtifactBrokerFunctionName"'
+```
+
+Both actions at v1.0.0 default to the original `ArtifactRoleArn` and
+`ArtifactBrokerFunctionName` of the live `ci-runner` stack. Leave the broker
+name and region at their defaults throughout. In the private canary repo,
+put the workflow below in `.github/workflows/` on a throwaway branch named
+`prove-broker-role`. Push once per row, in order, so each transfer has a
+fresh run ID and can use the same file name.
+
+| Run | What to put in the workflow below |
+|---|---|
+| Defaults | Omit the top-level `env` and both `role-arn` lines. |
+| Opt in | Include both `role-arn` lines and set `ARTIFACT_ROLE_ARN` to the value of `BrokerInvokerRoleArn`. |
+| Roll back | Set `ARTIFACT_ROLE_ARN` to the value of `ArtifactRoleArn` so both actions explicitly use the old ARN, even if the opt-in failed. |
+
+```yaml
+on:
+  push:
+    branches: [prove-broker-role]
+permissions:
+  id-token: write
+env:
+  ARTIFACT_ROLE_ARN: "<paste the selected ARN here>"
+jobs:
+  upload:
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-upload-${{ strategy.job-index }}"]
+    outputs:
+      sha256: ${{ steps.file.outputs.sha256 }}
+    steps:
+      - id: file
+        run: |
+          echo 'broker migration' > scratch.txt
+          echo "sha256=$(sha256sum scratch.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: zeroae/actions/upload-artifact@v1.0.0
+        with:
+          name: scratch.txt
+          path: scratch.txt
+          role-arn: ${{ env.ARTIFACT_ROLE_ARN }}
+  download:
+    needs: upload
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-download-${{ strategy.job-index }}"]
+    steps:
+      - uses: zeroae/actions/download-artifact@v1.0.0
+        with:
+          name: scratch.txt
+          role-arn: ${{ env.ARTIFACT_ROLE_ARN }}
+      - env:
+          EXPECTED: ${{ needs.upload.outputs.sha256 }}
+        run: printf '%s  scratch.txt\n' "$EXPECTED" | sha256sum --check
+```
+
+For each run, record the role selection from the table, numeric run ID,
+attempt and checksum result (`scratch.txt: OK` on success). All three must
+match. Keep private repo names, run links, credentials, tokens and presigned
+URLs out of the record. Clean up the temporary branch, restore any settings
+you changed and report the deployed revision and stack handoff to the
+coordinator. Keep the original role and output for pinned callers, queued
+jobs and reruns.
+
 ## Proposed broker role migration
 
-**Plan for persistent volumes.** The live artifact actions still use
-`ArtifactRole`. The [shared role](adr/0000-004-shared-broker-invoker-role.md)
-and the volume broker are proposals. Follow [Proving a change live](#proving-a-change-live)
-for any shared-stack test. A branch proof must leave the old role in place.
+The stack now exposes both role ARNs. The
+[artifact canary](https://github.com/zeroae/ci-runner/pull/137)
+verified the defaults, opt-in and rollback. Both roles can invoke only
+the artifact broker. The [shared role proposal](adr/0000-004-shared-broker-invoker-role.md)
+has three steps left. Follow [Proving a change live](#proving-a-change-live)
+for each rollout.
 
-1. **Add the new role.** Keep `ArtifactRole` and `ArtifactRoleArn` working
-   for artifact calls only. Add `BrokerInvokerRole` and expose its ARN as
-   `BrokerInvokerRoleArn`. Leave `ArtifactBrokerFunctionName` unchanged.
-   Update the [IAM rule](../CODING_STANDARDS.md#iam) and
-   [template tests](../test/template.test.js) together to cover just this
-   overlap. Check that the new role can invoke only the two brokers, has
-   no storage permissions and is absent from runner tasks and instances.
-2. **Migrate callers.** In a private canary workflow, upload a scratch
-   file and download it in a second job of the same run. Compare its
-   checksum. Repeat with the new ARN in both actions' `role-arn` input.
-   Use a fresh run or artifact name each time. Release both actions in
+1. **Add the volume broker.** With owner review, extend only
+   `BrokerInvokerRole` to invoke the two named brokers. Keep `ArtifactRole`
+   limited to the artifact broker. Leave both ARN outputs and
+   `ArtifactBrokerFunctionName` unchanged. Update the
+   [IAM rule](../CODING_STANDARDS.md#iam) and [template tests](../test/template.test.js)
+   together. Check that neither role grants storage access or attaches
+   to runner tasks or instances.
+2. **Migrate callers.** Repeat the [checksum and rollback checks](#try-the-broker-invoker-role-and-roll-back).
+   Release both actions in
    [zeroae/actions](https://github.com/zeroae/actions) with the new default,
    test the moving v1 tag and update consumers pinned to versions, commits
    or explicit old ARNs. Include reusable workflows. During the overlap,
