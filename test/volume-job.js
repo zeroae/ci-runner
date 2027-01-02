@@ -107,7 +107,9 @@ function fakeCatalog() {
         const head = items.get(expiry.Key.pk);
         const v = expiry.ExpressionAttributeValues;
         if (v[':expiry']) {
-          if (head?.generation !== v[':generation'] || head.snapshot !== v[':snapshot'] || head.expiresAt >= v[':expiry']) throw conflict();
+          if (head?.generation !== v[':generation'] || head.snapshot !== v[':snapshot'] || head.expiresAt >= v[':expiry']) {
+            throw Object.assign(conflict(), { CancellationReasons: [{ Code: 'ConditionalCheckFailed' }] });
+          }
           head.expiresAt = v[':expiry'];
           return;
         }

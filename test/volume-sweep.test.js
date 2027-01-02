@@ -581,14 +581,14 @@ test('a delayed restore refresh cannot roll back a newer expiry or revive a repl
   }
 });
 
-async function recordedRestore() {
+async function recordedRestore(untilExpiry = 60000) {
   const fixture = lifecycle();
   const { launch, catalog, advance } = fixture;
   const first = await launch(true, {}, (t) => { t.marker.env = { SIZE: '100' }; });
   await first.save();
   await first.finish();
   const before = first.head().expiresAt;
-  advance(week - 60000);
+  advance(week - untilExpiry);
   const { update } = catalog;
   catalog.update = async () => { throw new Error('history unavailable'); };
   const reader = await launch(false);
@@ -675,4 +675,84 @@ test('a sweep can apply a restore and remove its guard during the next selection
   assert.equal(reader.row().source?.snapshot, 'snap-1');
   assert.equal(reader.row().save, false);
   assert.equal(catalog.items.get('readers/snap-1').expiresAt, undefined);
+});
+
+test('an ordinary refresh or publication after the scan can win replay without failing the sweep', async () => {
+  for (const publish of [false, true]) {
+    const { launch, catalog, advance, first, snapshots } = await recordedRestore(86400e3);
+    advance(3 * 3600e3);
+    const { scan } = catalog;
+    let latest;
+    catalog.scan = async (input) => {
+      const page = await scan(input);
+      if (!page.LastEvaluatedKey) {
+        catalog.scan = scan;
+        const next = await launch(publish);
+        if (publish) await next.save();
+        await next.finish();
+        latest = structuredClone(next.head());
+      }
+      return page;
+    };
+    await first.sweep();
+    assert.equal(catalog.items.get('readers/snap-1')?.readers, undefined);
+    assert.equal(latest.snapshot, publish ? 'snap-2' : 'snap-1');
+    await first.sweep();
+    assert.deepEqual(first.head(), latest);
+    assert.deepEqual(snapshots.map((s) => s.SnapshotId), [latest.snapshot]);
+  }
+});
+
+test('an uncertain replay protects its reader while unrelated stale readers are released', async () => {
+  for (const code of ['TransactionConflict', undefined]) {
+    const { catalog, advance, first } = await recordedRestore();
+    const guard = 'readers/snap-1';
+    const expiry = catalog.items.get(guard).expiresAt;
+    const other = 'readers/snap-2';
+    const old = 'ci-runner-20270101120000-999';
+    const young = 'ci-runner-20270108145900-998';
+    const live = 'ci-runner-20270101120000-997';
+    catalog.items.set(other, { pk: other, readers: new Set([old, young, live]) });
+    advance(3 * 3600e3);
+    first.job.ecs.listTasks = async ({ startedBy }) => ({ taskArns: startedBy?.endsWith('-997') ? ['active'] : [] });
+    const { transactWrite } = catalog;
+    catalog.transactWrite = async (input) => {
+      if (input.TransactItems[0].Update?.ExpressionAttributeValues[':expiry']) {
+        throw Object.assign(new Error('private service details'), {
+          name: 'TransactionCanceledException', CancellationReasons: code && [{ Code: code }],
+        });
+      }
+      return transactWrite(input);
+    };
+    await assert.rejects(first.sweep(), /^Error: Could not refresh the restored workspace\.$/);
+    assert.equal(catalog.items.get(guard).readers.size, 1);
+    assert.deepEqual(catalog.items.get(other).readers, new Set([young, live]));
+    assert.ok(first.head().expiresAt < expiry);
+    catalog.transactWrite = transactWrite;
+    first.job.ecs.listTasks = async () => ({ taskArns: [] });
+    advance(3 * 3600e3);
+    await first.sweep();
+    await first.sweep();
+    assert.equal(first.head().expiresAt, expiry);
+    assert.equal(catalog.items.has(guard), false);
+    assert.equal(catalog.items.has(other), false);
+  }
+});
+
+test('a missing history in the scan still requires a fenced refresh before reader release', async () => {
+  const { catalog, advance, first } = await recordedRestore();
+  advance(3 * 3600e3);
+  const guard = 'readers/snap-1';
+  const expiry = catalog.items.get(guard).expiresAt;
+  const { scan } = catalog;
+  catalog.scan = async (input) => {
+    const page = await scan(input);
+    return { ...page, Items: page.Items.filter((row) => row.pk !== first.destination) };
+  };
+  await first.sweep();
+  assert.equal(first.head().expiresAt, expiry);
+  assert.equal(catalog.items.get(guard)?.readers, undefined);
+  await first.sweep();
+  assert.equal(catalog.items.has(guard), false);
+  assert.equal(first.head().snapshot, 'snap-1');
 });

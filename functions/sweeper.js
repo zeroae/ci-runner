@@ -199,26 +199,32 @@ function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, 
     return Array.isArray(found.taskArns) && !found.taskArns.length && !found.nextToken;
   }
 
-  async function sweepReaders(rows, live) {
-    for (const guard of rows.values()) {
-      const snapshot = /^readers\/(snap-[a-f0-9]+)$/.exec(guard.pk)?.[1];
-      if (!snapshot || !(guard.readers instanceof Set)) continue;
-      // Retry the original expiry before any stale release. A failed or
-      // ambiguous launch never records one. The scan alone cannot extend it.
-      if (guard.expiresAt > now()) {
-        const head = rows.get(guard.destination);
-        if (!head) continue;
-        if (head.snapshot === snapshot && head.generation === guard.generation && head.expiresAt < guard.expiresAt) {
-          const refresh = refreshHistory(env.VOLUME_TABLE, { ...guard, snapshot }, guard.expiresAt);
-          await catalog.transactWrite({ TransactItems: [{ Update: refresh }] })
-            .catch(() => { throw new Error('Could not refresh the restored workspace.'); });
+  async function sweepReaders(guard, snapshot, rows, live) {
+    // Retry the original expiry before any stale release. A failed or
+    // ambiguous launch never records one. The scan alone cannot extend it.
+    if (guard.expiresAt > now()) {
+      const head = rows.get(guard.destination);
+      // A paginated scan can miss the publication altogether. Only a
+      // newer generation or an equal or later deadline settles it here.
+      const settled = head && (head.generation > guard.generation || (head.generation === guard.generation
+        && head.snapshot === snapshot && head.expiresAt >= guard.expiresAt));
+      if (!settled) {
+        const refresh = refreshHistory(env.VOLUME_TABLE, { ...guard, snapshot }, guard.expiresAt);
+        try {
+          await catalog.transactWrite({ TransactItems: [{ Update: refresh }] });
+        } catch (error) {
+          // A concurrent refresh or replacement already settled this
+          // deadline. A conflict or missing reason proves nothing.
+          const reasons = error.CancellationReasons;
+          if (error.name !== 'TransactionCanceledException' || reasons?.length !== 1
+            || reasons[0]?.Code !== 'ConditionalCheckFailed') throw new Error('Could not refresh the restored workspace.');
         }
       }
-      for (const runner of guard.readers) {
-        if (!await launchGone(runner, live)) continue;
-        await releaseReader(catalog, env.VOLUME_TABLE, snapshot, runner);
-        log(`sweeper: released workspace reader ${runner}`);
-      }
+    }
+    for (const runner of guard.readers) {
+      if (!await launchGone(runner, live)) continue;
+      await releaseReader(catalog, env.VOLUME_TABLE, snapshot, runner);
+      log(`sweeper: released workspace reader ${runner}`);
     }
   }
 
@@ -378,7 +384,10 @@ function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, 
     const deleted = await attempt(() => sweepJobStacks(over, live));
     const reclaimed = await attempt(() => sweepWorkspaces(volumes, live, uncertain));
     if (rows && !uncertain) {
-      await attempt(() => sweepReaders(rows, live));
+      for (const guard of rows.values()) {
+        const snapshot = /^readers\/(snap-[a-f0-9]+)$/.exec(guard.pk)?.[1];
+        if (snapshot && guard.readers instanceof Set) await attempt(() => sweepReaders(guard, snapshot, rows, live));
+      }
       await attempt(() => sweepCatalog({ catalog, ec2, env, now, log, launchTime, live, launchGone }, rows)
         .catch(() => { throw new Error('Could not clean up the volume catalog.'); }));
     }

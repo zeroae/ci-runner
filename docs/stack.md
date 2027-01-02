@@ -1839,6 +1839,13 @@ or reviving a cleared publication. A reader alone cannot prove success.
 If an outage prevents both writes, the reader still protects the snapshot
 during launch, but there is no durable evidence to extend retention.
 
+Before releasing a stale reader, the sweeper checks any recorded
+refresh. Even if the scan missed the history, a conditional update can
+apply the deadline or confirm that a newer refresh or replacement won.
+An ambiguous cancellation, a transaction conflict or a failed check
+keeps that reader protected. The sweep processes other snapshots before
+reporting the failure.
+
 A pending replacement leaves the previous snapshot readable until it
 expires. The sweeper checks expiry, generation and snapshot again and
 requires an empty reader set. It clears
