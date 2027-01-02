@@ -1241,8 +1241,9 @@ even after the job stack is gone.
    the disk is over 20 minutes old, `available` with zero attachments, and
    every matching task has reached `lastStatus=STOPPED` or no attempt is
    listed. A stop request alone leaves a task running or deprovisioning.
-   Any live task in the cluster with a missing or ambiguous runner tag defers
-   all disk deletions. For uncertain ownership or an incomplete task lookup,
+   Any live task in the cluster with a missing, malformed or ambiguous runner
+   tag or a conflicting `startedBy` defers all disk deletions.
+   For uncertain ownership or an incomplete task lookup,
    leave the disk alone and check the launch tags and ECS lookup errors.
    Never retag a disk to make it eligible.
 4. `deleting workspace disk` and `reclaimed` mean EC2 accepted the request.
