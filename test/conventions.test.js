@@ -26,8 +26,9 @@ test('every IAM role and policy is PowerUserPB-${AWS::StackName}-*, and every ro
     assert.ok(names.length > 0, `${r.name} has no explicit name`);
     for (const n of names) assert.match(n, /^!Sub "PowerUserPB-\$\{AWS::StackName\}-[\w-]+"$/, `${r.name}: ${n}`);
     if (r.type === 'AWS::IAM::ManagedPolicy') {
-      // A managed policy can attach itself from outside the role's own resource.
-      assert.doesNotMatch(r.body, /\b(ArtifactRole|BrokerInvokerRole)\b/, 'keep grants to the broker callers inline');
+      // Roles can name a caller by logical ID or by its physical name.
+      const caller = /\b(ArtifactRole|BrokerInvokerRole)\b|\bPowerUserPB-(\$\{AWS::StackName\}|[\w-]+)-(artifact|broker-invoker)(?![\w-])/;
+      assert.doesNotMatch(r.body, caller, 'keep grants to the broker callers inline');
     } else {
       // PowerUserAccess allows no iam:PassRole, so a role that passes one has
       // the account's ZAEPowerUserBoundary: PowerUserAccess plus PassRole on

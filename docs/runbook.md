@@ -584,10 +584,17 @@ while the old one remains.
 ## Try the broker invoker role and roll back
 
 Confirm your turn and scope with the milestone coordinator and follow
-[Proving a change live](#proving-a-change-live). For this rollout the change
-set should add only `BrokerInvokerRole`. Stop if it changes `ArtifactRole`,
-the [artifact broker](stack.md#the-artifact-store) or its execution role.
-After deployment, read the two ARNs and the broker name locally.
+[Proving a change live](#proving-a-change-live). `make deploy` executes the
+change set immediately. To review it first, run `make test build` and use
+the `$AWS cloudformation deploy` command in
+[Deploy and update the stack](#deploy-and-update-the-stack) with
+[`--no-execute-changeset`](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/deploy.html)
+in place of the entire `--parameter-overrides` line.
+
+Execute the reviewed change set only if it adds just `BrokerInvokerRole`.
+Stop if it changes `ArtifactRole`, the [artifact broker](stack.md#the-artifact-store)
+or its execution role. After deployment, read the two ARNs and the broker
+name locally.
 
 ```bash
 make -s outputs | awk '$1 == "ArtifactRoleArn" || $1 == "BrokerInvokerRoleArn" || $1 == "ArtifactBrokerFunctionName"'

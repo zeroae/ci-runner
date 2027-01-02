@@ -293,23 +293,45 @@ test('the webhook touches no instance and no task, and knows no cluster', () => 
 
 // The artifact store (#65, ADR-0005).
 for (const [role, suffix] of [['ArtifactRole', 'artifact'], ['BrokerInvokerRole', 'broker-invoker']]) {
+  const name = `!Sub "PowerUserPB-\${AWS::StackName}-${suffix}"`;
+
   test(`${role} trusts only org repos' tokens for STS, through whichever provider`, () => {
     const r = resource(role, built);
-    assert.ok(r.includes(`RoleName: !Sub "PowerUserPB-\${AWS::StackName}-${suffix}"\n`));
+    assert.ok(r.includes(`RoleName: ${name}\n`));
     assert.match(r, /PermissionsBoundary: arn:aws:iam::aws:policy\/PowerUserAccess\n/);
     assert.match(r, /MaxSessionDuration: 3600\n/);
-    const trust = r.split('AssumeRolePolicyDocument:')[1].split(/\n {6}\w/)[0];
-    assert.equal((trust.match(/- Effect: /g) || []).length, 1, 'one trust statement');
-    assert.match(trust, /- Effect: Allow\n\s+Principal:\n\s+Federated: !If \[CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn\]\n\s+Action: sts:AssumeRoleWithWebIdentity\n/);
-    assert.match(trust, /StringEquals:\n\s+token\.actions\.githubusercontent\.com:aud: sts\.amazonaws\.com\n/);
-    // Both of GitHub's subject formats: by name, and by name and id.
-    assert.match(trust, /StringLike:\n\s+token\.actions\.githubusercontent\.com:sub:\n\s+- !Sub "repo:\$\{GitHubOrg\}\/\*"\n\s+- !Sub "repo:\$\{GitHubOrg\}@\$\{GitHubOrgId\}\/\*"\n?$/);
+    // A second statement can start with Sid or use flow style instead of "- Effect".
+    const trust = r.split('AssumeRolePolicyDocument:\n')[1].split(/\n {6}\w/)[0];
+    assert.equal(trust, [
+      '        Version: "2012-10-17"',
+      '        Statement:',
+      '          - Effect: Allow',
+      '            Principal:',
+      '              Federated: !If [CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]',
+      '            Action: sts:AssumeRoleWithWebIdentity',
+      '            Condition:',
+      '              StringEquals:',
+      '                token.actions.githubusercontent.com:aud: sts.amazonaws.com',
+      '              StringLike:',
+      '                token.actions.githubusercontent.com:sub:',
+      '                  - !Sub "repo:${GitHubOrg}/*"',
+      '                  - !Sub "repo:${GitHubOrg}@${GitHubOrgId}/*"',
+    ].join('\n'));
   });
 
   test(`${role} may only invoke the artifact broker`, () => {
     const r = resource(role, built);
     assert.doesNotMatch(r, /ManagedPolicyArns/);
-    assert.deepEqual(statements(r), ['Allow\n                Action: lambda:InvokeFunction\n                Resource: !GetAtt ArtifactBrokerFunction.Arn\n']);
+    const policies = r.split('      Policies:\n')[1].split(/\n {6}\w/)[0].trimEnd();
+    assert.equal(policies, [
+      `        - PolicyName: ${name}`,
+      '          PolicyDocument:',
+      '            Version: "2012-10-17"',
+      '            Statement:',
+      '              - Effect: Allow',
+      '                Action: lambda:InvokeFunction',
+      '                Resource: !GetAtt ArtifactBrokerFunction.Arn',
+    ].join('\n'));
   });
 }
 

@@ -1604,7 +1604,7 @@ and [`download-artifact`](https://github.com/zeroae/actions/blob/v1.0.0/download
 |---|---|
 | `ArtifactRoleArn` | `role-arn` for rollback. Both actions at v1.0.0 default to this ARN on the live `ci-runner` stack. |
 | `BrokerInvokerRoleArn` | `role-arn` to opt in. |
-| `ArtifactBrokerFunctionName` | `function-name` for either role. Both default to `ci-runner-artifact-broker`. |
+| `ArtifactBrokerFunctionName` | `function-name` for either role. Both actions default to `ci-runner-artifact-broker`. |
 
 Give both jobs `id-token: write` and set
 `role-arn: ${{ env.ARTIFACT_ROLE_ARN }}` under `with` on both actions. Set the workflow's

@@ -1,9 +1,9 @@
 'use strict';
-// broker: the artifact broker. A job of a private org repo invokes it (through
-// the artifact role) with its own GitHub OIDC token, and gets back a presigned
-// S3 URL: a PUT for its run attempt's artifact, or a GET for one its run
-// saved. Inlined into the template by scripts/build-template.js; keep it one
-// dependency-free CommonJS file.
+// A job of a private org repo invokes the artifact broker through the
+// artifact role or the broker invoker role. It presents a second GitHub OIDC
+// token and gets a presigned S3 URL for a PUT in this attempt or a GET of
+// an artifact saved by this run. The build inlines this file, so keep it
+// one dependency-free CommonJS module.
 const crypto = require('node:crypto');
 
 const ISSUER = 'https://token.actions.githubusercontent.com';
