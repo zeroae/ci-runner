@@ -267,9 +267,9 @@ function layoutOf({ services: declaration, container, error }) {
 
 // The workspace path comes from the patched listener's github.workspace. A version
 // that omits it also lacks the task-side checks, so never guess a path for it.
-function markerProblem({ id, image, ports, settings, env: values = {}, workspace, ...other }, repo, sizeInGiB, limit) {
+function markerProblem({ id, image, ports, settings, env: values = {}, workspaceVersion, workspace, ...other }, repo, sizeInGiB, limit) {
   const name = repo.split('/')[1];
-  if (!/^[\w.-]+$/.test(name) || name === '.' || name === '..' || workspace !== `/home/runner/_work/${name}/${name}`) {
+  if (workspaceVersion !== 2 || !/^[\w.-]+$/.test(name) || name === '.' || name === '..' || workspace !== `/home/runner/_work/${name}/${name}`) {
     return 'The patched runner did not report the expected workspace. Check that the launcher and patched runner both support workspace disks.';
   }
   if (!/^[A-Za-z_][\w-]*$/.test(id)) return 'The volume marker has an invalid name.';
@@ -722,9 +722,10 @@ const tooLarge = (what) => new Error(`This job's services are too large for one 
 
 // Match every disk of this launch to its task by the unique runner name,
 // even after the job stack is gone. No repository or job contents on the disk tags.
-function workspaceVolume(name, sizeInGiB, env) {
+function workspaceVolume(name, sizeInGiB, env, source) {
   return { name: WORKSPACE, managedEBSVolume: {
     roleArn: env.VOLUME_ROLE_ARN, volumeType: 'gp3', sizeInGiB, encrypted: true,
+    ...(source && { snapshotId: source.snapshot, filesystemType: 'xfs' }),
     terminationPolicy: { deleteOnTermination: true },
     tagSpecifications: [{ resourceType: 'volume', tags: [
       { key: 'ci-runner:stack', value: env.STACK_NAME }, { key: 'ci-runner:purpose', value: 'workspace' },
@@ -811,7 +812,7 @@ function jobTemplate(name, version, { declaration, services, marker }, { arch, r
   };
 }
 
-function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp }) {
+function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp }) {
   const work = path.join(tmp, 'ci-runner-services');
   // The version each pointer named when this copy of the launcher last read it,
   // and the versions unpacked in the copy.
@@ -882,7 +883,7 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
     // the services' env:, whose runner.arch is that of the task, not of the launcher.
     const child = spawn(path.join(root, 'bin/Runner.Listener'), ['run', '--jitconfig', jitConfig], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch, CI_WORKSPACE_VERSION: '1', DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
+      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch, CI_WORKSPACE_VERSION: '2', DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
     });
     let output = '';
     let exited = false;
@@ -916,9 +917,12 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
       // from. If the assignment has none, that is empty for them too.
       token: () => readReport('job').variables?.['system.github.token']?.value,
       // The runner's entry of the job's secret, as start.py reads it, with the task's archive.
-      bootstrap: (archive, marker) => gzipSync(JSON.stringify({
+      bootstrap: (archive, { marker, sizeInGiB }, source) => gzipSync(JSON.stringify({
         job: fs.readFileSync(path.join(files, 'job'), 'utf8'), archive,
-        workspace: marker && { path: marker.workspace, env: marker.env },
+        workspace: marker && {
+          version: marker.workspaceVersion, path: marker.workspace, env: marker.env, restore: !!source,
+          ...(source && { sizeInGiB, rename: source.rename }),
+        },
         ...Object.fromEntries(CONFIGURATION.map((f) => [f, fs.readFileSync(path.join(root, f), 'base64')])),
       })).toString('base64'),
       release: () => tell('release'),
@@ -1012,7 +1016,8 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
   // If ECS stops the task because it has no capacity for it, answers { lack }, its reason,
   // once the task has ended: no part of it can run any more. `lastly` is when no new task
   // would be started for the job; from then on this throws what `unplaced` makes.
-  async function takeover(held, task, { services, sizeInGiB }, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
+  async function takeover(held, attempt, { services, sizeInGiB }, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced, restoring }) {
+    const { task } = attempt;
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
     const about = { arch, checked, services, sizeInGiB, group: env.RUNNER_LOG_GROUP, task };
@@ -1035,8 +1040,13 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
     const timeLeft = () => released || now() < (placed ? placed + SERVICES_MS : Math.max(lastly, began + LATE_MS));
     while (remaining() > WATCH_MARGIN_MS && timeLeft()) {
       // The task is read first: a job with no step after its task's end gets none.
-      const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }, callMs()).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
+      const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }, callMs()).then((r) => {
+        // Only the current task can prove a restore has ended.
+        if (restoring && (r.failures?.length || r.tasks?.length !== 1 || r.tasks[0]?.taskArn !== task)) return;
+        return r.tasks?.[0];
+      }, () => undefined);
       seen = shown || seen;
+      if (shown?.taskArn === task && ['STOPPED', 'DELETED'].includes(shown.lastStatus)) attempt.stopped = true;
       if (shown && hadMachine(shown)) placed ??= now();
       const lack = shown && !placed && lackOf(shown);
       if (!lack) end = endOf(shown, about) || end;
@@ -1044,8 +1054,13 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
       if (health.length) waiting = health.filter((c) => c.healthStatus !== 'HEALTHY').map((c) => c.name);
       // ECS shows a service's health up to 10 s late, but not that it started the
       // runner, for which all of them were healthy.
-      if (shown && (shown.containers || []).some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING')) waiting = [];
-      release();
+      const running = shown?.containers?.some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING');
+      if (running) waiting = [];
+      // A network interface can be attached while EBS is still trying
+      // to create the disk. Retain the session for a possible cold retry.
+      if (!restoring || running || shown?.lastStatus === 'RUNNING') release();
+      const failedRestore = restoring && !released && seen?.stopCode === 'TaskFailedToStart'
+        && !seen.startedAt && !(seen.containers || []).some(hasRun);
       unopened ||= lack ? undefined : notOpened(shown, about);
       const job = await readJob().catch(() => null);
       if (cancelled(job)) return { handoff: 'cancelled' };
@@ -1058,7 +1073,10 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
       if (lack && now() >= lastly) break;
       // ECS documents STOPPED as the end; before it, the task's network is taken down.
       if (lack && ['STOPPED', 'DELETED'].includes(shown.lastStatus)) return { lack };
-      if (end && job !== null) throw new Error(end);
+      if (end && job !== null) {
+        if (!failedRestore) throw new Error(end);
+        if (attempt.stopped) return { refused: end };
+      }
       if (health.some((c) => c.healthStatus === 'UNHEALTHY') && job !== null) {
         const failures = failuresIn(shown, about);
         const several = failures.filter((f) => f.blamed).length > 1;
@@ -1107,19 +1125,26 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
       let error;
       try {
         const answer = await ecs.runTask(input, callMs());
+        // An incomplete workspace launch can still own a task. Replay the
+        // same token until ECS supplies its ARN or a definite refusal.
+        if (layout.marker && !answer.tasks?.[0]?.taskArn && (answer.tasks?.length || !answer.failures?.length)) {
+          throw new Error('Incomplete ECS workspace task response.');
+        }
         attempt.unsure = undefined;
         if (answer.tasks && answer.tasks[0]) return { task: answer.tasks[0].taskArn };
         const why = refusalsIn(answer);
         if (kindOf(why) === 'capacity') return { lack: why };
-        throw Object.assign(new Error(`no task launched: ${explained(why, ecsReason(why, layout))}`), { answered: true });
+        return { refused: `no task launched: ${explained(why, ecsReason(why, layout))}` };
       } catch (e) {
-        if (e.answered) throw e;
         const text = String(e.message || e);
         const kind = kindOf(text);
         error = explained(text, ecsReason(text, layout));
         if (!isRefusal(e)) attempt.unsure = `ECS did not say whether it started the job's task: ${error}`;
         else if (kind === 'capacity' && !attempt.unsure) return { lack: text };
-        else if (kind === 'limit' || (kind !== 'capacity' && !isThrottle(e))) throw new Error(error);
+        else if (kind === 'limit' || (kind !== 'capacity' && !isThrottle(e))) {
+          if (attempt.unsure) throw new Error(error);
+          return { refused: error };
+        }
       }
       await pause(wait);
       const end = attempt.unsure ? lastRepeat : last;
@@ -1240,10 +1265,19 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
     let attempt = {};
     let volume;
     const ended = async (outcome) => {
-      if (['taken over', 'not seen'].includes(outcome.handoff)) return { ...outcome, task: attempt.task, version };
-      // A failed catalog write must not keep us from stopping the task.
-      const pending = await volume?.end().catch(() => true);
-      return { ...outcome, ...await cleanUp(attempt, stackName, timed), version, ...(pending && { volumeCleanupPending: true }) };
+      const handed = ['taken over', 'not seen'].includes(outcome.handoff);
+      // A stop request or a failed search after a lost reply proves nothing
+      // about a disk still being provisioned. Let the sweeper reconcile it.
+      const finished = !attempt.unsure && (!attempt.task || attempt.stopped);
+      let pending;
+      try {
+        if (!handed) await volume?.end();
+        if (volume?.source && (outcome.handoff === 'taken over' || finished)) await volume.release();
+      } catch {
+        pending = true;
+      }
+      const cleanup = handed ? { task: attempt.task } : await cleanUp(attempt, stackName, timed);
+      return { ...outcome, ...cleanup, version, ...(pending && { volumeCleanupPending: true }) };
     };
     try {
       const runner = await patchedRunner(repo, arch);
@@ -1264,7 +1298,7 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
 
       const report = held.services();
       const layout = layoutOf(report);
-      const { services, marker, sizeInGiB } = layout;
+      const { services, marker } = layout;
       const refused = refusal(layout, held.token(), env, repo);
       if (refused) throw new Error(refused);
       if (!runner.archive) throw new Error(noArchive(arch, version));
@@ -1272,16 +1306,28 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
         const job = await readAssignment(launch, held);
         confirm(job);
         volume = await volumeLaunch({
-          catalog, table: env.VOLUME_TABLE, launch: timed, assignment: report.assignment, marker, job,
-          family: stackName, created: now(),
+          catalog, table: env.VOLUME_TABLE, ec2, launch: timed, assignment: report.assignment, marker, job,
+          family: stackName, now,
         });
       }
+      const coldSize = layout.sizeInGiB;
+      if (volume?.source) {
+        if (marker.env?.SIZE === undefined) layout.sizeInGiB = volume.source.sizeInGiB;
+        if (layout.sizeInGiB < volume.source.sizeInGiB || layout.sizeInGiB > Number(env.WORKSPACE_MAX_GIB)) {
+          throw new Error('SIZE cannot shrink a saved workspace or exceed the stack limit. For a fresh history, change the marker service ID.');
+        }
+      }
       // Before the stack is made: it may be too large.
-      const secret = secretOf(held.bootstrap(await s3.link(runner.archive, LINK_SECONDS), marker), services);
+      const link = await s3.link(runner.archive, LINK_SECONDS);
+      const bootstrap = () => secretOf(held.bootstrap(link, layout, volume?.source), services);
+      const secret = bootstrap();
       const stack = await createJobStack(stackName, version, layout, timed);
-      await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
       const taskRequest = { ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName };
-      if (marker) taskRequest.volumeConfigurations = [workspaceVolume(name, sizeInGiB, env)];
+      const configure = async (SecretString) => {
+        await jobSecret.put({ SecretId: stack.Secret, SecretString }, callMs());
+        if (marker) taskRequest.volumeConfigurations = [workspaceVolume(name, layout.sizeInGiB, env, volume?.source)];
+      };
+      await configure(secret);
 
       // Before each request: a job cancelled or lost meanwhile gets no task, so this throws.
       // While the job waits for ECS, until `end`, a read that fails costs only time: there
@@ -1325,6 +1371,7 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
         const input = { ...taskRequest, clientToken: `${launchId}-${tries}` };
         const answer = await requestTask(attempt, input, layout, { check, pause, last: lastly, lastRepeat: Math.max(lastly, began + LATE_MS), remaining, callMs });
         if (answer.ending) throw lack ? short(answer.ending) : new Error(answer.ending);
+        let { refused: failure } = answer;
         ({ task: attempt.task, lack } = answer);
         if (attempt.task) {
           if (volume) {
@@ -1332,11 +1379,17 @@ function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now,
             confirm(await readAssignment(launch, held));
             await volume.bind(attempt.task);
           }
-          const outcome = await takeover(held, attempt.task, layout, { ...timed, lastly, unplaced: short });
-          if (!outcome.lack) return await ended(outcome);
-          lack = outcome.lack;
+          const outcome = await takeover(held, attempt, layout, { ...timed, lastly, unplaced: short, restoring: !!volume?.source });
+          if (outcome.handoff) return await ended(outcome);
+          ({ refused: failure, lack } = outcome);
           attempt = {};
-          await volume?.bind(null);
+          if (lack) await volume?.bind(null);
+        }
+        if (failure) {
+          if (!await volume?.startColdIfMissing()) throw new Error(failure);
+          layout.sizeInGiB = coldSize;
+          await configure(bootstrap());
+          continue;
         }
         await pause(ATTEMPT_MS);
       }

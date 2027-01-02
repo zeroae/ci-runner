@@ -5,6 +5,7 @@
 // job stacks and detached workspace disks of finished launches. Inlined into
 // the template by scripts/build-template.js as one dependency-free file.
 const crypto = require('node:crypto');
+const { releaseReader } = require('./readers.js');
 
 const MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const MAX_AGE = `${MAX_AGE_MS / 3600e3} hours`;
@@ -36,7 +37,7 @@ function appJwt(appId, pem, nowMs) {
 const tagOf = (inst, key) => ((inst.Tags || []).find((t) => t.Key === key) || {}).Value;
 const taskTag = (task, key) => ((task.tags || []).find((t) => t.key === key) || {}).value;
 
-function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log = console.log }) {
+function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, env, log = console.log }) {
   const org = env.GITHUB_ORG;
   // Instances that can still be (or become) a runner: everything not terminated.
   const alive = (i) => i.State.Name !== 'terminated';
@@ -180,6 +181,45 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     if (tag(STACK_TAG) !== env.STACK_NAME || tag(PURPOSE_TAG) !== 'workspace') return;
     const runner = tag(RUNNER_TAG);
     if (launchTime(runner) <= new Date(volume.CreateTime).getTime()) return runner;
+  }
+
+  // A launcher can disappear before it knows the task ARN, even before
+  // RunTask answers. Give it its whole launch window AND the maximum task
+  // lifetime before trusting an empty cluster listing. Still check every
+  // running and stopping task: a timeout is not evidence that one ended.
+  async function listReaders() {
+    const readers = [];
+    let ExclusiveStartKey;
+    do {
+      const page = await catalog.scan({
+        TableName: env.VOLUME_TABLE, ConsistentRead: true, ExclusiveStartKey,
+        Select: 'SPECIFIC_ATTRIBUTES', ProjectionExpression: 'pk, readers',
+        FilterExpression: 'attribute_exists(readers)',
+      }).catch(() => { throw new Error('Cannot list volume readers.'); });
+      if (!Array.isArray(page.Items)) throw new Error('Incomplete volume reader list.');
+      for (const { pk, readers: names } of page.Items) {
+        const snapshot = /^readers\/(snap-[a-f0-9]+)$/.exec(pk)?.[1];
+        if (!snapshot || !(names instanceof Set)) continue;
+        for (const runner of names) {
+          if (now() - launchTime(runner) > MAX_AGE_MS + GRACE_MS) readers.push({ snapshot, runner });
+        }
+      }
+      ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    return readers;
+  }
+
+  async function sweepReaders(readers, live) {
+    for (const { snapshot, runner } of readers) {
+      if (live.has(runner)) continue;
+      // Check once more by the launch itself. A task can appear late,
+      // after the cluster inventory. Either view protects its reader.
+      const startedBy = jobPrefix + runner.slice(runnerPrefix.length);
+      const found = await ecs.listTasks({ cluster: env.CLUSTER, startedBy });
+      if (!Array.isArray(found.taskArns) || found.taskArns.length || found.nextToken) continue;
+      await releaseReader(catalog, env.VOLUME_TABLE, snapshot, runner);
+      log(`sweeper: released workspace reader ${runner}`);
+    }
   }
 
   async function sweepWorkspaces(volumes, live, uncertain) {
@@ -329,12 +369,14 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     const terminated = await sweepInstances(instances);
     const stacks = await attempt(listJobStacks, []);
     const volumes = await attempt(listWorkspaces, []);
+    const readers = catalog ? await attempt(listReaders, []) : [];
     const { tasks, stopped } = await checkTasks('RUNNING');
     const removed = runners ? await attempt(() => sweepRunners(token, runners, instances, tasks, removalsEnd)) : [];
     const over = stacks.filter((s) => s.StackStatus !== 'DELETE_IN_PROGRESS' && now() - new Date(s.CreationTime).getTime() > GRACE_MS);
-    const { live, uncertain } = await liveLaunches(tasks, over.length || volumes.length);
+    const { live, uncertain } = await liveLaunches(tasks, over.length || volumes.length || readers.length);
     const deleted = await attempt(() => sweepJobStacks(over, live));
     const reclaimed = await attempt(() => sweepWorkspaces(volumes, live, uncertain));
+    if (!uncertain) await attempt(() => sweepReaders(readers, live));
     if (failures.length) throw failures[0];
     return { terminated, stopped, removed, deleted, reclaimed };
   };
@@ -348,6 +390,8 @@ let live;
 exports.handler = async (event) => {
   if (!live) {
     const sm = require('@aws-sdk/client-secrets-manager');
+    const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
+    const { DynamoDBDocument } = require('@aws-sdk/lib-dynamodb');
     const ec2sdk = require('@aws-sdk/client-ec2');
     const ECS = require('@aws-sdk/client-ecs');
     const CF = require('@aws-sdk/client-cloudformation');
@@ -357,6 +401,7 @@ exports.handler = async (event) => {
     const cfc = new CF.CloudFormationClient({});
     const SecretId = process.env.SECRET_ARN;
     live = createHandler({
+      catalog: DynamoDBDocument.from(new DynamoDBClient({})),
       secret: {
         get: async () => JSON.parse((await smc.send(new sm.GetSecretValueCommand({ SecretId }))).SecretString),
       },

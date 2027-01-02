@@ -237,14 +237,20 @@ test('the launcher keeps the waiting line in its own table, whose lapsed places 
   assert.match(resource('WaitingTable'), /\n {6}TimeToLiveSpecification: \{ AttributeName: until, Enabled: true \}\n/);
 });
 
-test('the launcher can read histories and attempts but may write only attempt records in its own catalog', () => {
+test('the launcher can check histories and write only attempts and reader protection in its own catalog', () => {
   const grants = statements(resource('LauncherRole', built)).filter((s) => /dynamodb:/.test(s) && !/WaitingTable/.test(s));
   assert.deepEqual(grants.map((s) => s.trim().split(/\n +/)), [
     ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*", "attempt/*"]'],
     ['Allow', 'Action: dynamodb:PutItem', 'Resource: !GetAtt VolumeTable.Arn',
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*"]'],
+    ['Allow', 'Action: dynamodb:ConditionCheckItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["readers/*"]'],
   ]);
+  assert.match(resource('LauncherRole', built), /Action: ec2:DescribeSnapshots\n +Resource: "\*"/);
+  assert.doesNotMatch(resource('LauncherRole', built), /ec2:(Create|Delete|Modify)Snapshot/);
   const table = resource('VolumeTable', built);
   assert.match(table, /Type: AWS::DynamoDB::Table/);
   assert.match(table, /BillingMode: PAY_PER_REQUEST/);
@@ -252,7 +258,15 @@ test('the launcher can read histories and attempts but may write only attempt re
   assert.match(table, /AttributeName: pk, KeyType: HASH/);
   assert.doesNotMatch(table, /TimeToLiveSpecification|KeyType: RANGE/);
   assert.match(resource('LauncherFunction', built), /VOLUME_TABLE: !Ref VolumeTable\n/);
-  assert.equal(built.match(/!GetAtt VolumeTable\.Arn/g).length, 2);
+  assert.match(resource('SweeperFunction', built), /VOLUME_TABLE: !Ref VolumeTable\n/);
+  const sweeper = statements(resource('SweeperRole', built)).filter((s) => /dynamodb:/.test(s));
+  assert.deepEqual(sweeper.map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: dynamodb:Scan', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringEquals:', 'dynamodb:Attributes: [pk, readers]',
+      'StringEquals:', 'dynamodb:Select: SPECIFIC_ATTRIBUTES'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["readers/*"]'],
+  ]);
 });
 
 // Service jobs (#78).

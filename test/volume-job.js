@@ -31,6 +31,34 @@ function fakeCatalog() {
       reads.push(Key.pk);
       return { Item: structuredClone(items.get(Key.pk)) };
     },
+    async scan({ TableName, ExclusiveStartKey }) {
+      assert.equal(TableName, env.VOLUME_TABLE);
+      const rows = [...items.values()];
+      const start = ExclusiveStartKey ? rows.findIndex((r) => r.pk === ExclusiveStartKey.pk) + 1 : 0;
+      const page = rows.slice(start, start + 2);
+      const Items = page.filter((r) => r.readers).map(({ pk, readers }) => ({ pk, readers: new Set(readers) }));
+      return { Items, ...(start + 2 < rows.length && { LastEvaluatedKey: { pk: page[1].pk } }) };
+    },
+    async transactWrite({ TransactItems }) {
+      const [{ ConditionCheck: check }, { Put: put }, { Update: update }] = TransactItems;
+      const head = items.get(check.Key.pk);
+      const values = check.ExpressionAttributeValues;
+      const guard = items.get(update.Key.pk);
+      if (!head || head.generation !== values[':generation'] || head.snapshot !== values[':snapshot']
+        || head.sizeInGiB !== values[':size'] || head.expiresAt <= values[':now']
+        || items.has(put.Item.pk) || (guard && Object.hasOwn(guard, 'retiring'))) {
+        throw Object.assign(new Error('condition failed'), { name: 'TransactionCanceledException' });
+      }
+      const readers = new Set([...(guard?.readers || []), ...update.ExpressionAttributeValues[':reader']]);
+      items.set(update.Key.pk, { ...guard, ...update.Key, readers });
+      items.set(put.Item.pk, structuredClone(put.Item));
+    },
+    async update({ Key, ExpressionAttributeValues: values }) {
+      const guard = items.get(Key.pk);
+      if (!guard?.readers) throw Object.assign(new Error('gone'), { name: 'ConditionalCheckFailedException' });
+      for (const reader of values[':reader']) guard.readers.delete(reader);
+      if (!guard.readers.size) delete guard.readers;
+    },
     async put({ TableName, Item, ExpressionAttributeValues: values }) {
       assert.equal(TableName, env.VOLUME_TABLE);
       const old = items.get(Item.pk);
@@ -45,7 +73,7 @@ function fakeCatalog() {
 
 function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, branch = 'main', arch = 'x64',
   capacity = 'ci-fargate', cpu = 2, workflow = 'build.yml', jobId = 'compile', markerId = 'disk',
-  runId = 444, attempt = 2, job = 555, check = 987, runner = 77 } = {}) {
+  runId = 444, attempt = 2, job = 555, check = 987, runner = 77, sha = 'a'.repeat(40) } = {}) {
   const tmp = temp('volume-');
   const seen = path.join(tmp, 'seen');
   let clock = Date.parse('2027-01-01T12:00:00Z');
@@ -53,7 +81,6 @@ function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, bra
   const logs = [], sent = [], requests = [], templates = [], secrets = [];
   const log = (line) => logs.push(JSON.parse(line));
   const secret = { get: async () => ({ app_id: 42, private_key: key, webhook_secret: 'signed' }) };
-  const sha = 'a'.repeat(40);
   const repository = { id, full_name: repo, owner: { login: 'zeroae' }, visibility: 'private', private: true, default_branch: branch };
   const run = { id: runId, run_attempt: attempt, head_sha: sha, head_branch: branch, event: 'push',
     path: '.github/workflows/' + workflow, repository: { id, full_name: repo, private: true } };
@@ -71,7 +98,7 @@ function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, bra
     event_ref: ref, after: sha, default_branch: branch,
   };
   const name = repo.split('/')[1];
-  const marker = { id: markerId, image: 'zeroae/volume:v1', settings: [], ports: [], env: { SAVE: 'false' },
+  const marker = { id: markerId, image: 'zeroae/volume:v1', workspaceVersion: 2, settings: [], ports: [], env: { SAVE: 'false' },
     workspace: `/home/runner/_work/${name}/${name}` };
   const plan = { seen, report: { assignment, services: [marker] }, job: JSON.stringify({
     variables: { 'system.github.token': { value: 'ghs_assignment' } }, other: 'raw-assignment',
@@ -117,8 +144,18 @@ function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, bra
     async describeTasks(i) { return { tasks: i.tasks.map((arn) => structuredClone(tasks.get(arn))) }; },
     async stopTask(i) { tasks.get(i.task).desiredStatus = 'STOPPED'; return {}; },
   };
+  const snapshots = new Map();
+  const ec2 = {
+    snapshots,
+    async describeSnapshots({ SnapshotIds, OwnerIds }) {
+      assert.deepEqual(OwnerIds, ['self']);
+      const snapshot = snapshots.get(SnapshotIds[0]);
+      if (!snapshot) throw Object.assign(new Error('missing'), { name: 'InvalidSnapshot.NotFound' });
+      return { Snapshots: [structuredClone(snapshot)] };
+    },
+  };
   const launchServiceJob = createServices({
-    catalog, ecs, env, tmp, now,
+    catalog, ec2, ecs, env, tmp, now,
     sleep: async (ms) => {
       const events = saw();
       if (!events || !fs.existsSync(file('ready')) || (fs.existsSync(file('failed')) && !events.includes('failed '))) {
@@ -154,7 +191,7 @@ function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, bra
     const result = await handle({ Records: [{ body, messageId: '1' }] }, { getRemainingTimeInMillis: () => 900e3 });
     assert.deepEqual(result.batchItemFailures, [], JSON.stringify(logs));
   };
-  return { launch, enqueue, github, ecs, catalog, now, plan, delivery, assignment, marker, logs, templates, secrets, sent };
+  return { launch, enqueue, github, ec2, ecs, catalog, now, plan, delivery, assignment, marker, logs, templates, secrets, sent };
 }
 
 module.exports = { fakeCatalog, volumeJob };

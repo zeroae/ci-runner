@@ -1,9 +1,9 @@
 diff --git a/src/Runner.Listener/Handoff.cs b/src/Runner.Listener/Handoff.cs
 new file mode 100644
-index 0000000..bee0544
+index 0000000..0903906
 --- /dev/null
 +++ b/src/Runner.Listener/Handoff.cs
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,288 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -180,13 +180,14 @@ index 0000000..bee0544
 +                ["settings"] = service.Credentials != null ? new[] { "credentials" } : Array.Empty<string>(),
 +            };
 +            // A launcher from before workspace disks would try to pull the marker.
-+            // The path also tells a newer launcher this version's task can check the mount.
++            // Only a task from this version can check a restored checkout.
 +            if (service.Image == "zeroae/volume:v1")
 +            {
-+                if (Environment.GetEnvironmentVariable("CI_WORKSPACE_VERSION") != "1")
++                if (Environment.GetEnvironmentVariable("CI_WORKSPACE_VERSION") != "2")
 +                {
 +                    throw new InvalidOperationException("The CI launcher does not support this volume marker. Update the launcher before retrying.");
 +                }
++                result["workspaceVersion"] = 2;
 +                result["workspace"] = workspace;
 +            }
 +            if (service.Environment?.Count > 0) { result["env"] = service.Environment; }
@@ -486,10 +487,10 @@ index a3693f8..9d33314 100644
                                      runOnceJobCompleted = true;
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..5534fc5
+index 0000000..4dc567b
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,750 @@
+@@ -0,0 +1,752 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -554,6 +555,7 @@ index 0000000..5534fc5
 +        [Theory]
 +        [InlineData(null)]
 +        [InlineData("1")]
++        [InlineData("2")]
 +        [Trait("Level", "L0")]
 +        [Trait("Category", "Runner")]
 +        public async Task OnlyACompatibleLauncherGetsTheEvaluatedWorkspace(string version)
@@ -562,7 +564,7 @@ index 0000000..5534fc5
 +            var report = await ReportAsync(Map(("disk", Map(
 +                ("image", Expr("format('zeroae/volume:v{0}', 1)")),
 +                ("env", Map(("SAVE", Text("false"))))))));
-+            if (version == null)
++            if (version != "2")
 +            {
 +                Assert.Contains("launcher", (string)report["error"]);
 +                Assert.Empty(report["services"]);
@@ -570,6 +572,7 @@ index 0000000..5534fc5
 +            else
 +            {
 +                var marker = Assert.Single(report["services"]);
++                Assert.Equal(2, (int)marker["workspaceVersion"]);
 +                Assert.Equal("/home/runner/_work/example/example", (string)marker["workspace"]);
 +                Assert.Equal("false", (string)marker["env"]["SAVE"]);
 +            }
@@ -580,7 +583,7 @@ index 0000000..5534fc5
 +        [Trait("Category", "Runner")]
 +        public async Task AVolumeReportsTheCallerAndTheExecutingJobWithoutTheRestOfTheEvent()
 +        {
-+            Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", "1");
++            Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", "2");
 +            var message = JobMessage(Map(("disk", Map(("image", Text("zeroae/volume:v1"))))));
 +            message.Variables["system.github.job"] = "compile";
 +            message.ContextData["job"] = Context(

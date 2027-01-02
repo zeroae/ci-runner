@@ -527,7 +527,7 @@ module.exports = { createHandler };
 
 // The service path's own adapters, made at the first service job of this copy,
 // so that ordinary jobs never wait for their SDK clients to load.
-function liveServices(ecs, ddbc, within) {
+function liveServices(ecs, ddbc, within, describeSnapshots) {
   const ECS = require('@aws-sdk/client-ecs');
   const S3 = require('@aws-sdk/client-s3');
   const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
@@ -543,9 +543,12 @@ function liveServices(ecs, ddbc, within) {
   const once = new ECS.ECSClient({ maxAttempts: 1 });
   const object = (Key) => new S3.GetObjectCommand({ Bucket: process.env.RUNNER_BUCKET, Key });
   return createServices({
+    ec2: { describeSnapshots },
     catalog: {
       get: (i, ms) => catalog.get(i, within(ms)),
       put: (i, ms) => catalog.put(i, within(ms)),
+      transactWrite: (i, ms) => catalog.transactWrite(i, within(ms)),
+      update: (i, ms) => catalog.update(i, within(ms)),
     },
     s3: {
       // The time is for the body too, which the SDK's signal may not cover.
@@ -591,6 +594,7 @@ module.exports.handler = async (event, context) => {
     const ddbc = new DDB.DynamoDBClient({});
     // Its tries included; without a time, the SDK waits for as long as it takes.
     const within = (ms) => (ms ? { abortSignal: AbortSignal.timeout(ms) } : {});
+    const describeSnapshots = (i, ms) => ec2c.send(new EC2.DescribeSnapshotsCommand(i), within(ms));
     const ecs = {
       runTask: (i) => ecsc.send(new ECS.RunTaskCommand(i)),
       listTasks: (i, ms) => ecsc.send(new ECS.ListTasksCommand(i), within(ms)),
@@ -616,7 +620,7 @@ module.exports.handler = async (event, context) => {
         sendMessage: (i) => sqsc.send(new SQS.SendMessageCommand(i)),
         changeMessageVisibility: (i) => sqsc.send(new SQS.ChangeMessageVisibilityCommand(i)),
       },
-      launchServiceJob: (i) => (services ??= liveServices(ecs, ddbc, within))(i),
+      launchServiceJob: (i) => (services ??= liveServices(ecs, ddbc, within, describeSnapshots))(i),
       now: Date.now,
       env: process.env,
     });

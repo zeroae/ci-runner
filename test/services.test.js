@@ -51,7 +51,7 @@ const running = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING', containers: [
 // Where a service's own log opens in the CloudWatch console, which writes / as $252F.
 const logOf = (id) => `https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#logsV2:log-groups/log-group/$252Fecs$252Fci-runner-runner/log-events/runner$252F${id}$252Fnew1`;
 const redis = { id: 'cache', image: 'redis', ports: ['6379'], settings: [] };
-const marker = { id: 'disk', image: 'zeroae/volume:v1', ports: [], settings: [], env: { SAVE: 'false' }, workspace: '/home/runner/_work/app/app' };
+const marker = { id: 'disk', image: 'zeroae/volume:v1', workspaceVersion: 2, ports: [], settings: [], env: { SAVE: 'false' }, workspace: '/home/runner/_work/app/app' };
 const withDisk = { report: { services: [marker] } };
 const withCache = { report: { services: [redis] } };
 const MSG = {
@@ -390,7 +390,7 @@ test('the launcher asks for workspace support and refuses a missing or different
   for (const workspace of [undefined, '/home/runner/_work/other/other', '/home/runner/_work/app', '/home/runner/_work/app/../.credentials']) {
     const t = setup({ plan: { report: { services: [{ ...marker, workspace }] } } });
     await t.deliver();
-    assert.equal(JSON.parse(t.saw()[0].slice('started '.length)).env.CI_WORKSPACE_VERSION, '1');
+    assert.equal(JSON.parse(t.saw()[0].slice('started '.length)).env.CI_WORKSPACE_VERSION, '2');
     assert.match(t.failed(), /patched runner.*workspace/i);
     assert.doesNotMatch(t.failed(), /_work/);
     assert.deepEqual([t.of('createStack'), t.of('runTask')], [[], []]);
@@ -410,7 +410,7 @@ test('SIZE chooses whole GiB up to the stack ceiling and stays out of the templa
     } else {
       assert.equal(t.failed(), '');
       assert.equal(t.of('runTask')[0].volumeConfigurations[0].managedEBSVolume.sizeInGiB, size);
-      assert.deepEqual(runnerEntry(t.of('putSecret')[0]).workspace, { path: marker.workspace, env });
+      assert.deepEqual(runnerEntry(t.of('putSecret')[0]).workspace, { version: 2, path: marker.workspace, env, restore: false });
       assert.deepEqual(JSON.parse(environment(t, 'runner').SERVICE_LAYOUT)[0].env, ['SAVE', 'SIZE']);
       assert.ok(!JSON.stringify([t.template(), t.logs]).includes(`"${size}"`));
     }
@@ -1092,7 +1092,7 @@ test('a service volume named workspace stays separate from the runner disk, even
   for (const id of ['cache', 'web']) assert.deepEqual(container(d, id).DependsOn, [{ ContainerName: OPENER, Condition: 'SUCCESS' }]);
   const [put] = t.of('putSecret');
   assert.deepEqual(Object.keys(JSON.parse(put.SecretString)).sort(), ['cache.PASSWORD', 'runner']);
-  assert.deepEqual(runnerEntry(put).workspace, { path: marker.workspace, env: disk.env });
+  assert.deepEqual(runnerEntry(put).workspace, { version: 2, path: marker.workspace, env: disk.env, restore: false });
   assert.deepEqual(environment(t, 'cache'), { CI: 'true', GITHUB_ACTIONS: 'true', PASSWORD: 'hidden' });
   assert.deepEqual(environment(t, 'web'), { CI: 'true', GITHUB_ACTIONS: 'true' });
   assert.equal(container(d, OPENER).Environment, undefined);

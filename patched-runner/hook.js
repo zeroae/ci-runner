@@ -44,9 +44,12 @@ function check(expected, { image, portMappings, environmentVariables, createOpti
 function checkMarker(expected, worker) {
   try {
     check(expected, worker);
-    const { path: dir, env } = JSON.parse(fs.readFileSync(path.join(__dirname, 'workspace.json'), 'utf8'));
+    const { path: dir, env, version, restore, device, inode } = JSON.parse(fs.readFileSync(path.join(__dirname, 'workspace.json'), 'utf8'));
+    const mounted = fs.lstatSync(dir, { bigint: true });
+    if (version !== 2 || typeof restore !== 'boolean' || !mounted.isDirectory()
+      || String(mounted.dev) !== device || String(mounted.ino) !== inode) throw new Error();
     // The launcher refuses credentials on a marker. The worker must agree.
-    if (!worker.registry && dir === process.env.GITHUB_WORKSPACE && fs.realpathSync(dir) === dir && fs.statSync(dir).uid === process.getuid()
+    if (!worker.registry && dir === process.env.GITHUB_WORKSPACE && fs.realpathSync(dir) === dir && Number(mounted.uid) === process.getuid()
         && Object.entries(env).every(([name, value]) => worker.environmentVariables[name] === value)) {
       fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
       return;

@@ -35,7 +35,7 @@ const asEcs = (x) => {
 
 const tags = { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': 'ci-runner-20261224120000-555', 'ci-runner:job-id': '555', 'ci-runner:job-name': 'build _x64_ a_' };
 
-const marker = { id: 'disk', image: 'zeroae/volume:v1', ports: [], settings: [], env: { SAVE: 'false' }, workspace: '/home/runner/_work/app/app' };
+const marker = { id: 'disk', image: 'zeroae/volume:v1', workspaceVersion: 2, ports: [], settings: [], env: { SAVE: 'false' }, workspace: '/home/runner/_work/app/app' };
 
 // Launches one job; `steps` are its steps on GitHub, and
 // `running` is called with the task once it is started, and answers what GitHub
@@ -172,4 +172,42 @@ test('the task of a job cancelled before its first step is stopped, with a reaso
   assert.deepEqual([r.handoff, r.unstopped], ['cancelled', undefined]);
   const [task] = (await aws.ecs('DescribeTasks', { cluster: 'ci-runner', tasks: [r.task] })).tasks;
   assert.deepEqual([task.desiredStatus, task.stoppedReason], ['STOPPED', 'ci-runner launcher: the job ended before its first step']);
+});
+
+test('ECS takes the managed restore request for a larger private copy of a completed EC2 snapshot', { skip }, async () => {
+  const { volumeJob } = require('./volume-job.js');
+  const writer = volumeJob();
+  await writer.launch();
+  const { catalog } = writer;
+  const { destination } = catalog.items.get('attempt/123/444/2/987');
+  const volume = await aws.ec2({ Action: 'CreateVolume', AvailabilityZone: 'us-east-1a', Size: 73, Encrypted: true, VolumeType: 'gp3' });
+  const pending = await aws.ec2({ Action: 'CreateSnapshot', VolumeId: volume.match(/<volumeId>([^<]+)/)[1] });
+  const snapshot = pending.match(/<snapshotId>([^<]+)/)[1];
+  catalog.items.set(destination, { pk: destination, generation: 1, snapshot, sizeInGiB: 73, expiresAt: writer.now() + 3600e3 });
+  const reader = volumeJob({ catalog, job: 567, check: 988 });
+  reader.marker.env.SIZE = '100';
+  reader.ec2.describeSnapshots = async ({ OwnerIds, SnapshotIds }) => {
+    const xml = await aws.ec2({ Action: 'DescribeSnapshots', 'Owner.1': OwnerIds[0], 'SnapshotId.1': SnapshotIds[0] });
+    return { Snapshots: [{
+      SnapshotId: xml.match(/<snapshotId>([^<]+)/)[1], State: xml.match(/<status>([^<]+)/)[1],
+      Encrypted: xml.includes('<encrypted>true</encrypted>'), VolumeSize: Number(xml.match(/<volumeSize>([^<]+)/)[1]),
+    }] };
+  };
+  // Seed a ready publication before the launcher is called. It never waits.
+  for (let i = 0; i < 50; i++) {
+    const { Snapshots } = await reader.ec2.describeSnapshots({ OwnerIds: ['self'], SnapshotIds: [snapshot] });
+    if (Snapshots[0].State === 'completed') break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  await reader.launch();
+  const [request] = reader.ecs.requests;
+  assert.equal(request.volumeConfigurations[0].managedEBSVolume.snapshotId, snapshot);
+  assert.equal(request.volumeConfigurations[0].managedEBSVolume.sizeInGiB, 100);
+  const definition = JSON.parse(reader.templates[0]).Resources.TaskDefinition.Properties;
+  const { taskDefinition } = await aws.ecs('RegisterTaskDefinition', asEcs(definition));
+  const result = await aws.ecs('RunTask', {
+    ...request, taskDefinition: taskDefinition.taskDefinitionArn,
+    networkConfiguration: { awsvpcConfiguration: { subnets: net.subnets, securityGroups: [net.sg], assignPublicIp: 'ENABLED' } },
+  });
+  assert.equal(result.tasks.length, 1);
 });

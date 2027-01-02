@@ -157,8 +157,9 @@ test('an eligible launch remembers the observed generation and selected source s
   await first.launch();
   const { catalog } = first;
   const { destination } = catalog.items.get(attempt);
-  catalog.items.set(destination, { pk: destination, generation: 42, snapshot: 'snap-42', sizeInGiB: 60 });
+  catalog.items.set(destination, { pk: destination, generation: 42, snapshot: 'snap-42', sizeInGiB: 60, expiresAt: first.now() + 60e3 });
   const t = volumeJob({ catalog, job: 556, check: 988 });
+  t.ec2.snapshots.set('snap-42', { SnapshotId: 'snap-42', State: 'completed', Encrypted: true, VolumeSize: 60 });
   await t.launch();
   const row = catalog.items.get('attempt/123/444/2/988');
   assert.equal(row.generation, 42);

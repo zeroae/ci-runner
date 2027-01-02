@@ -339,6 +339,21 @@ Resources:
                 Condition:
                   ForAllValues:StringLike:
                     dynamodb:LeadingKeys: ["attempt/*"]
+              - Effect: Allow
+                Action: dynamodb:ConditionCheckItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*"]
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["readers/*"]
+              - Effect: Allow
+                Action: ec2:DescribeSnapshots
+                Resource: "*"
               # The budgets count instances' vCPUs; no resource-level permissions.
               - Effect: Allow
                 Action: ec2:DescribeInstances
@@ -567,6 +582,20 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !Ref AppSecret
+              - Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes: [pk, readers]
+                  StringEquals:
+                    dynamodb:Select: SPECIFIC_ATTRIBUTES
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["readers/*"]
               # Neither describe action supports resource-level permissions.
               - Effect: Allow
                 Action: [ec2:DescribeInstances, ec2:DescribeVolumes]
@@ -647,6 +676,7 @@ Resources:
           GITHUB_ORG: !Ref GitHubOrg
           RUNNER_GROUP: !Ref RunnerGroup
           CLUSTER: !Ref RunnerCluster
+          VOLUME_TABLE: !Ref VolumeTable
       Code:
         ZipFile: |
           //@inline functions/sweeper.js

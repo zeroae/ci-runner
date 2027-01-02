@@ -25,3 +25,11 @@ jobs:
         env:
           REQUIRE_AWS_EMULATOR: "1"
       - run: make build
+      # Exercise the released action using a local Git remote and fake task.
+      - uses: actions/checkout@v4
+        with:
+          repository: actions/checkout
+          ref: d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+          path: build/checkout
+          persist-credentials: false
+      - run: node --test test/volume-checkout.js

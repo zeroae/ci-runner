@@ -4,6 +4,8 @@
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 
+const { readerChange, releaseReader } = require('./readers.js');
+
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 
 function attemptKey({ repository_id, run_id, run_attempt, check_run_id }) {
@@ -55,7 +57,21 @@ async function readVolume(catalog, table, pk, ms) {
   }
 }
 
-async function volumeLaunch({ catalog, table, launch, assignment, marker, job, family, created }) {
+// The published pointer and a pending save are different records. A failed
+// lookup is never authority to remove either one.
+async function snapshotState(ec2, { snapshot, sizeInGiB }, ms) {
+  try {
+    const { Snapshots } = await ec2.describeSnapshots({ OwnerIds: ['self'], SnapshotIds: [snapshot] }, ms);
+    const disk = Snapshots?.[0];
+    if (Snapshots?.length === 1 && disk.SnapshotId === snapshot && disk.State === 'completed'
+      && disk.Encrypted === true && disk.VolumeSize === sizeInGiB && disk.StorageTier !== 'archive') return 'ready';
+  } catch (error) {
+    if (error.name === 'InvalidSnapshot.NotFound') return 'missing';
+  }
+  return 'unavailable';
+}
+
+async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, job, family, now }) {
   const { queued, runnerId, name, arch, request, callMs } = launch;
   const evidence = queued.volume;
   const pk = attemptKey(assignment);
@@ -70,38 +86,67 @@ async function volumeLaunch({ catalog, table, launch, assignment, marker, job, f
     pk, repository_id: assignment.repository_id, repo: queued.repo, installation_id: queued.installation_id,
     run_id: assignment.run_id, run_attempt: assignment.run_attempt, job_id: queued.job_id,
     check_run_id: assignment.check_run_id, head_sha: assignment.sha, arch,
-    runner_id: runnerId, runner_name: name, cluster: request.cluster, family, created,
+    runner_id: runnerId, runner_name: name, cluster: request.cluster, family, created: now(),
   };
   if (!matchesJob(row, job)) return;
   const github = await launch.readWorkflow(callMs()).catch(() => ({}));
   const destination = job.head_branch === evidence.default_branch ? destinationOf(row, evidence, assignment, marker, github) : null;
   const eligible = !!destination;
-  const head = eligible && await readVolume(catalog, table, destination, callMs());
-  const generation = head?.generation ?? null;
-  const source = generation !== null && head.snapshot && positive(head.sizeInGiB)
-    ? { destination, generation, snapshot: head.snapshot, sizeInGiB: head.sizeInGiB } : null;
   Object.assign(row, {
     eligible, save: eligible && marker.env?.SAVE !== 'false', destination,
     ...(eligible && { event_name: 'push', ref: assignment.ref, default_branch: evidence.default_branch }),
-    generation, source,
     task: null, state: 'launching', revision: 0,
   });
   // A new runner cannot take over an attempt. Once active, the broker
   // claims it by changing state with the same runner, revision and task.
   // Retrying the launch may never overwrite that claim.
-  async function write(Item, condition) {
+  async function write(Item, condition, selecting = false) {
     try {
-      await catalog.put({ TableName: table, Item, ...condition }, callMs());
-    } catch {
+      const put = { TableName: table, Item, ...condition };
+      if (selecting) {
+        const { generation, source } = Item;
+        const check = {
+          TableName: table, Key: { pk: destination },
+          ConditionExpression: '#generation = :generation AND #snapshot = :snapshot AND sizeInGiB = :size AND expiresAt > :now',
+          ExpressionAttributeNames: { '#generation': 'generation', '#snapshot': 'snapshot' },
+          ExpressionAttributeValues: { ':generation': generation, ':snapshot': source.snapshot, ':size': source.sizeInGiB, ':now': now() },
+        };
+        await catalog.transactWrite({ TransactItems: [
+          { ConditionCheck: check }, { Put: put }, { Update: readerChange(table, source.snapshot, name, true) },
+        ] }, callMs());
+      } else {
+        await catalog.put(put, callMs());
+      }
+    } catch (error) {
       // The SDK might have repeated a successful conditional write after
       // losing its reply. Only the exact intended record proves success.
       const current = await readVolume(catalog, table, pk, callMs());
+      if (!current && selecting && error.name === 'TransactionCanceledException') return false;
       if (!isDeepStrictEqual(current, Item)) throw new Error('The volume launch could not be confirmed.');
     }
+    return true;
   }
-  await write(row, { ConditionExpression: 'attribute_not_exists(pk)' });
-  async function move(state, task) {
-    const bound = { ...row, task, state, revision: row.revision + 1 };
+
+  // Selection is the transaction, not the earlier read. If a publisher or
+  // cleanup got there first, try the current publication once, then go cold.
+  for (let tries = 0; ; tries++) {
+    let head;
+    if (eligible) {
+      // An unreadable destination is not the empty generation. Without a
+      // binding the job gets a fresh disk and cannot request a save.
+      try { head = await readVolume(catalog, table, destination, callMs()); } catch { return; }
+    }
+    row.generation = head?.generation ?? null;
+    row.source = null;
+    if (tries < 2 && row.generation !== null && head.snapshot && positive(head.sizeInGiB)
+      && head.expiresAt > now() && await snapshotState(ec2, head, callMs()) === 'ready') {
+      row.source = { destination, generation: row.generation, snapshot: head.snapshot, sizeInGiB: head.sizeInGiB };
+      if (head.repo && head.repo !== row.repo) row.source.rename = { from: head.repo, to: row.repo };
+    }
+    if (await write(row, { ConditionExpression: 'attribute_not_exists(pk)' }, !!row.source)) break;
+  }
+  async function move(state, task, source = row.source) {
+    const bound = { ...row, task, state, source, revision: row.revision + 1 };
     await write(bound, {
       ConditionExpression: 'runner_id = :runner AND #state = :state AND #revision = :revision AND #task = :task',
       ExpressionAttributeNames: { '#state': 'state', '#revision': 'revision', '#task': 'task' },
@@ -110,6 +155,17 @@ async function volumeLaunch({ catalog, table, launch, assignment, marker, job, f
     Object.assign(row, bound);
   }
   return {
+    get source() { return row.source; },
+    release: () => releaseReader(catalog, table, row.source.snapshot, name, callMs()),
+    async startColdIfMissing() {
+      const source = row.source;
+      if (!source || await snapshotState(ec2, source, callMs()) !== 'missing') return false;
+      // There is no task left to read this snapshot. Keep generation for
+      // conditional publication, even if another job has already replaced it.
+      await move('launching', null, null);
+      await releaseReader(catalog, table, source.snapshot, name, callMs());
+      return true;
+    },
     matches: (current) => matchesJob(row, current) && (!eligible || current.head_branch === row.default_branch),
     bind: (task) => move(task ? 'active' : 'launching', task),
     end: () => move('ended', null),
