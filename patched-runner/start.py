@@ -56,6 +56,8 @@ except (KeyError, ValueError, TypeError, OSError, RuntimeError, subprocess.Calle
 files = {name: base64.b64decode(bootstrap[name]) for name in CONFIGURATION}
 files['.assigned-job'] = bootstrap['job'].encode()
 if bootstrap.get('workspace'):
+    # The worker traces the whole assignment, including plain marker values.
+    os.environ.pop('ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT', None)
     # The hook can compare marker values without exposing them in SERVICE_LAYOUT.
     files[here / 'workspace.json'] = json.dumps(bootstrap['workspace']).encode()
 mask = os.umask(0o077)
