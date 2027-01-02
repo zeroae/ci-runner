@@ -18,7 +18,7 @@ const env = {
   FARGATE_VCPU_CAP: '24', FARGATE_SPOT_VCPU_CAP: '24', SUBNET_IDS: 'subnet-a', SUBNET_AZ_IDS: 'use1-az1',
   VOLUME_TABLE: 'ci-runner-volumes', WORKSPACE_MAX_GIB: '200', VOLUME_ROLE_ARN: 'arn:volume-role',
   BROKER_INVOKER_ROLE_ARN: 'arn:aws:iam::123456789012:role/PowerUserPB-ci-runner-broker-invoker', BROKER_REGION: 'us-east-1',
-  RUNNER_IMAGE: 'runner:latest', RUNNER_LOG_GROUP: '/ecs/runner', EXECUTION_ROLE_ARN: 'arn:exec', PATH: process.env.PATH,
+  RUNNER_IMAGE: 'runner:latest', RUNNER_LOG_GROUP: '/ecs/runner', EXECUTION_ROLE_ARN: 'arn:aws:iam::000000000000:role/PowerUserPB-ci-runner-runner-exec', PATH: process.env.PATH,
 };
 
 function fakeCatalog() {
