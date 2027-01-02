@@ -1350,7 +1350,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
         volume = await volumeLaunch({
           catalog, table: env.VOLUME_TABLE, ec2, launch: timed, assignment: report.assignment, marker, job,
           family: stackName, now, sleep, canRetry: () => remaining() > WATCH_MARGIN_MS,
-          skipSave: (attempt, reason) => { skipped = { attempt, volumeSaveSkipped: reason }; },
+          skipSave: (attemptKey, reason) => { skipped = { attempt: attemptKey, volumeSaveSkipped: reason }; },
         });
       }
       const coldSize = layout.sizeInGiB;

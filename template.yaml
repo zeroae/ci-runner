@@ -362,7 +362,7 @@ Resources:
                 Condition:
                   ForAllValues:StringLike:
                     dynamodb:LeadingKeys: ["readers/*"]
-              # Refresh only after takeover, conditional on the selected source.
+              # Refresh only after takeover or on replay of a recorded takeover, conditional on the selected source.
               - Effect: Allow
                 Action: dynamodb:UpdateItem
                 Resource: !GetAtt VolumeTable.Arn
