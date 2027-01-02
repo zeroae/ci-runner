@@ -47,9 +47,9 @@ function createHandler({ fetch, s3, now, env, log }) {
     const prefix = runPrefix(job);
     let newest;
     for (const key of await s3.list(prefix)) {
-      const [attemptPart, keyName] = key.slice(prefix.length).split('/');
+      const [attemptPart, keyName, extra] = key.slice(prefix.length).split('/');
       const attempt = Number(attemptPart);
-      if (keyName !== name || !/^\d+$/.test(attemptPart) || attempt > Number(job.run_attempt)) continue;
+      if (extra !== undefined || keyName !== name || !/^[1-9]\d*$/.test(attemptPart) || attempt > Number(job.run_attempt)) continue;
       if (!newest || attempt > newest.attempt) newest = { key, attempt };
     }
     if (!newest) {

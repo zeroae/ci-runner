@@ -243,3 +243,11 @@ test('a broker requires numeric lifetime claims even when the signature verifies
     await refused(handler, upload({ token: sign(claims(times)) }), 'bad_token', /token/);
   }
 });
+
+test('a download ignores nested paths and noncanonical attempts', async () => {
+  const { handler, s3 } = broker({ s3: fakeS3([
+    '777/42/2/dist.zip/more', '777/42/2/dist.zip/', '777/42/02/dist.zip', '777/42/0/dist.zip',
+  ]) });
+  await refused(handler, download(), 'not_found', /no artifact/);
+  assert.deepEqual(s3.presigned, []);
+});
