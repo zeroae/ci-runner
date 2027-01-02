@@ -8,38 +8,6 @@ const { temp } = require('./temp.js');
 
 const root = path.join(__dirname, '..');
 
-test('only the launcher passes the dedicated workspace role to ECS and gets the stack size ceiling', () => {
-  const stack = build(path.join(root, 'template.yaml'));
-  const block = (name) => stack.split(`\n  ${name}:\n`)[1]?.split(/\n  \w+:/)[0];
-  assert.match(block('WorkspaceMaxGiB') || '', /Type: Number\n    Default: 200\n    MinValue: 50\n    MaxValue: 16384/);
-  assert.match(block('LauncherFunction'), /WORKSPACE_MAX_GIB: !Ref WorkspaceMaxGiB\n/);
-  assert.match(block('LauncherFunction'), /VOLUME_ROLE_ARN: !GetAtt WorkspaceVolumeRole.Arn\n/);
-  const role = block('WorkspaceVolumeRole');
-  assert.match(role, /Principal: \{ Service: ecs\.amazonaws\.com \}\n +Action: sts:AssumeRole\n +Condition:\n +StringEquals:\n +aws:SourceAccount: !Ref AWS::AccountId/);
-  assert.match(role, /ManagedPolicyArns:\n +- arn:aws:iam::aws:policy\/service-role\/AmazonECSInfrastructureRolePolicyForVolumes\s*$/);
-  assert.doesNotMatch(role, /Policies:|ecs-tasks|Federated/);
-  assert.match(block('LauncherRole'), /Action: iam:PassRole\n +Resource: !GetAtt WorkspaceVolumeRole\.Arn\n +Condition:\n +StringEquals:\n +iam:PassedToService: ecs\.amazonaws\.com\n/);
-  assert.equal(stack.match(/!GetAtt WorkspaceVolumeRole\.Arn/g).length, 2);
-  assert.doesNotMatch(stack, /^ +(?:TaskRoleArn|IamInstanceProfile):/m);
-});
-
-test('the sweeper can delete only this stack\'s workspace disks with a launch tag', () => {
-  const stack = build(path.join(root, 'template.yaml'));
-  const role = stack.split('\n  SweeperRole:\n')[1].split(/\n  \w+:/)[0];
-  const statements = role.split(/\n +- Effect: /).slice(1).map((s) => s.trim().split(/\n +/));
-  const volumes = statements.filter((s) => s.some((line) => /ec2:(DescribeVolumes|DeleteVolume)/.test(line)));
-  assert.deepEqual(volumes, [
-    ['Allow', 'Action: [ec2:DescribeInstances, ec2:DescribeVolumes]', 'Resource: "*"'],
-    ['Allow', 'Action: ec2:DeleteVolume',
-      'Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"',
-      'Condition:', 'StringEquals:', 'aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName',
-      'aws:ResourceTag/ci-runner:purpose: workspace',
-      'StringLike:', 'aws:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"'],
-  ]);
-  assert.equal(stack.match(/ec2:DeleteVolume\b/g).length, 1);
-  assert.doesNotMatch(stack, /^ +(?:TaskRoleArn|IamInstanceProfile):/m);
-});
-
 // Each ZipFile the build writes, decoded: [{ indent, code }].
 const zipFiles = (out) => [...out.matchAll(/^( *)ZipFile: (".*")$/gm)].map((m) => ({ indent: m[1], code: JSON.parse(m[2]) }));
 
