@@ -49,6 +49,10 @@ function createHandler(deps) {
       log(JSON.stringify({ refused: error, attempt }));
       return { error };
     }
+    function skip(reason) {
+      log(JSON.stringify({ attempt, state: 'skipped', reason }));
+      return { error: reason };
+    }
     try {
       if (!request || !Object.hasOwn(request, 'token') || Object.keys(request).length !== 1) return refuse('bad_request');
       const { claims, refusal } = await verify(request.token);
@@ -66,15 +70,14 @@ function createHandler(deps) {
       if (!eligible(row, claims, attempt)) return refuse('ineligible');
       let saved;
       if (row.state === 'active') {
+        // Existing claims still need recovery and pending receipts must replay.
+        if (env.VOLUME_SAVES !== 'enabled') return skip('paused');
         const job = await readJob(row);
         if (job?.status !== 'in_progress' || job.conclusion != null) return refuse('job');
         const disk = await workspace(row, env.STACK_NAME, ecs, ec2);
         if (!disk) return refuse('workspace');
         saved = await save(row, disk);
-        if (saved?.skipped === 'quota') {
-          log(JSON.stringify({ attempt, state: 'skipped', reason: 'quota' }));
-          return { error: 'quota' };
-        }
+        if (saved?.skipped === 'quota') return skip('quota');
         if (!saved || !['pending', 'claiming'].includes(saved.state) || !eligible(saved, claims, attempt)) return refuse('superseded');
       } else if (row.state === 'claiming' || row.state === 'pending') {
         saved = await follow(row);

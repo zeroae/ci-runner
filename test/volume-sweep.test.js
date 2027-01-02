@@ -52,6 +52,58 @@ function lifecycle() {
   return { launch, catalog, snapshots, disks, advance: (ms) => { now += ms; } };
 }
 
+test('a pause after the first push drains pending and uncertain saves, then resumes from the surviving generation', async () => {
+  const { launch, advance, snapshots, catalog } = lifecycle();
+  const x64 = await launch();
+  const arm = await launch(true, { arch: 'arm64' });
+  const receipt = await x64.save();
+  assert.equal(receipt.state, 'pending');
+  // EC2 accepted the other request, but the reply was lost before the
+  // snapshot became visible. The broker must never repeat the creation.
+  const { createSnapshot, describeSnapshots } = arm.deps.ec2;
+  arm.deps.ec2.createSnapshot = async (input) => {
+    await createSnapshot(input);
+    throw new Error('lost response');
+  };
+  arm.deps.ec2.describeSnapshots = async () => ({ Snapshots: [] });
+  assert.deepEqual(await arm.save(), { error: 'uncertain' });
+  const claim = arm.row().claim;
+
+  x64.deps.env.VOLUME_SAVES = arm.deps.env.VOLUME_SAVES = 'paused';
+  assert.deepEqual(await x64.save(), receipt);
+  arm.deps.ec2.describeSnapshots = describeSnapshots;
+  assert.deepEqual(await arm.save(), { state: 'pending', receipt: claim });
+  assert.equal(snapshots.length, 2);
+  await x64.finish();
+  await arm.finish('cancelled');
+  await x64.sweep();
+  assert.deepEqual(snapshots.map((s) => s.SnapshotId), ['snap-1']);
+  assert.equal(arm.head(), undefined);
+  assert.equal(x64.head().generation, 1);
+  assert.deepEqual(catalog.items.get(quota).histories, new Set([x64.destination]));
+
+  const job = await launch();
+  assert.equal(job.row().source.snapshot, 'snap-1');
+  const before = structuredClone(catalog.items);
+  for (const mode of ['paused', undefined]) {
+    job.deps.env.VOLUME_SAVES = mode;
+    assert.deepEqual(await job.save(), { error: 'paused' });
+    assert.deepEqual(catalog.items, before);
+    assert.equal(snapshots.length, 1);
+  }
+  await job.finish();
+  const resumed = await launch();
+  assert.equal(resumed.row().source.snapshot, 'snap-1');
+  assert.equal((await resumed.save()).state, 'pending');
+  await resumed.finish();
+  assert.equal(resumed.head().generation, 2);
+  advance(week);
+  await resumed.sweep();
+  await resumed.sweep();
+  assert.deepEqual(snapshots, []);
+  assert.deepEqual([...catalog.items.values()], [{ pk: x64.destination, generation: 3 }]);
+});
+
 test('expiry fences late writers from both the empty and published generations through recreation', async () => {
   const { launch, advance, catalog } = lifecycle();
   const empty = await launch();
@@ -170,7 +222,7 @@ test('interrupted launches and abandoned claims without snapshots need quiet tas
   assert.deepEqual([...catalog.items.keys()], []);
 });
 
-test('a publication and sweep during capacity retry preserve the selected disk until takeover or cancellation', async () => {
+test('a pause, publication and sweep during capacity retry preserve the selected disk until takeover or cancellation', async () => {
   for (const cancel of [false, true]) {
     const { launch, catalog, snapshots, advance } = lifecycle();
     const first = await launch();
@@ -178,15 +230,19 @@ test('a publication and sweep during capacity retry preserve the selected disk u
     await first.finish();
     const replacement = await launch();
     await replacement.save();
+    const late = await launch();
     const reader = volumeJob({ catalog, job: 888, check: 888, runner: 888 });
     reader.ec2.snapshots.set('snap-1', snapshots[0]);
     const { runTask } = reader.ecs;
     const requests = [];
     const guard = 'readers/snap-1';
-    let during, nextExpiry;
+    let during, nextExpiry, skipped;
     reader.ecs.runTask = async (i) => {
       requests.push(i.volumeConfigurations[0].managedEBSVolume.snapshotId);
       if (requests.length > 1) return runTask(i);
+      late.deps.env.VOLUME_SAVES = 'paused';
+      skipped = await late.save();
+      await late.finish();
       await replacement.finish();
       nextExpiry = first.head().expiresAt;
       await first.sweep();
@@ -195,6 +251,7 @@ test('a publication and sweep during capacity retry preserve the selected disk u
       return { tasks: [], failures: [{ reason: 'Capacity is unavailable at this time' }] };
     };
     await reader.launch();
+    assert.deepEqual(skipped, { error: 'paused' });
     assert.deepEqual(during, ['snap-2', ['snap-1', 'snap-2'], 1]);
     assert.deepEqual(requests, cancel ? ['snap-1'] : ['snap-1', 'snap-1']);
     assert.equal(reader.logs.find((l) => l.handoff)?.handoff, cancel ? 'cancelled' : 'taken over');

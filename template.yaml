@@ -50,6 +50,11 @@ Parameters:
     MinValue: 50
     MaxValue: 16384
     Description: Largest gp3 workspace a Fargate job can request in GiB. The default workspace needs 50 GiB.
+  VolumeSaves:
+    Type: String
+    Default: enabled
+    AllowedValues: [enabled, paused]
+    Description: Pause new workspace save claims while existing claims, restores and scheduled cleanup continue.
   ExistingOidcProviderArn:
     Type: String
     Default: ""
@@ -1493,6 +1498,7 @@ Resources:
           ACCOUNT_ID: !Ref AWS::AccountId
           SECRET_ARN: !Ref AppSecret
           VOLUME_TABLE: !Ref VolumeTable
+          VOLUME_SAVES: !Ref VolumeSaves
       Code:
         ZipFile: |
           //@inline functions/volume-broker.js

@@ -11,7 +11,10 @@ const sequences = new WeakMap();
 
 function volumeBroker(t, { snapshots = [], diskId = 'vol-0123456789abcdef0' } = {}) {
   const { assignment, secret, now, github, catalog, ecs } = t;
-  const env = { STACK_NAME: 'ci-runner', GITHUB_ORG_ID: '11018406', VOLUME_TABLE: 'ci-runner-volumes', ACCOUNT_ID: '123456789012' };
+  const env = {
+    STACK_NAME: 'ci-runner', GITHUB_ORG_ID: '11018406', ACCOUNT_ID: '123456789012',
+    VOLUME_TABLE: 'ci-runner-volumes', VOLUME_SAVES: 'enabled',
+  };
   const request = (over) => {
     const seconds = Math.floor(now() / 1000);
     const { repository, repository_id, run_id, run_attempt, check_run_id, sha, ref, event_name } = assignment;

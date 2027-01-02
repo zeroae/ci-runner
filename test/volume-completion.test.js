@@ -161,6 +161,17 @@ async function writer() {
   return { t, task, broker, save: completion(task, broker) };
 }
 
+test('pausing new saves after launch warns at completion without claiming quota or taking a snapshot', async () => {
+  const { t, task, broker, save } = await writer();
+  task.cleanup(task.prepare(permission).response);
+  const before = structuredClone(t.catalog.items);
+  broker.deps.env.VOLUME_SAVES = 'paused';
+  assert.match(await save.run(), /^::warning::.*refused by the volume broker/);
+  assert.deepEqual(broker.logs, [{ attempt, state: 'skipped', reason: 'paused' }]);
+  assert.deepEqual(t.catalog.items, before);
+  assert.deepEqual(broker.snapshots, []);
+});
+
 test('an always() completion hook without successful setup and cleanup cannot request a snapshot', async () => {
   const { task, save, broker } = await writer();
   task.cleanup({});

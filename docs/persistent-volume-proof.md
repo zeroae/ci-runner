@@ -58,6 +58,36 @@ copies without changing the published generation.
   published, reader and missing rows. Live log delivery and filtering
   remain to be checked.
 
+### Local recovery check
+
+The [in-place rollback](runbook.md#pause-and-resume-workspace-saves)
+was tested locally on Linux arm64 on 2027-01-02. Compared with the
+build at `296a21e`, the only changes were the `VolumeSaves` parameter
+and the volume broker's code and environment. Against `565089e` the
+resource and output changes above still apply, plus that one parameter.
+The recovery build was 321,569 bytes. With the emulator required,
+`make test` passed 1,354 tests and `make runner-test RELEASE=2.339.1`
+passed 178 script and 1,204 native arm64 tests without skips. The local
+checkout test also passed.
+
+- The [completion hook](../test/volume-completion.test.js) warned for a
+  writer paused after launch. The broker logged `skipped paused` and left
+  the catalog and snapshots untouched.
+- The [first-push interruption test](../test/volume-sweep.test.js) replayed
+  a pending receipt and recovered a lost snapshot reply on the other
+  architecture while paused. One writer published. The cancelled writer's
+  snapshot was reclaimed. A later job restored the winner without saving.
+  On resume a new writer advanced that history once. Expiry and repeated
+  sweeps left only its generation counter.
+- During a capacity retry, a pause blocked a late writer while an earlier
+  claim published. A sweep preserved the reader's selected snapshot until
+  takeover or cancellation.
+- Ran the inspection and execution blocks separately with simulated CLI
+  responses in both directions. Other parameters kept their previous
+  values. The drain query against emulated DynamoDB found just the two
+  unfinished attempts among five, then zero after they were removed.
+  No shared change set was created or executed.
+
 ### Required live evidence
 
 Follow [Prove workspace reuse](runbook.md#prove-workspace-reuse). Record
@@ -76,6 +106,9 @@ observations only.
 Both artifact role routes and checksums, scoped canary reversion, resource
 inventory, cleanup, settings restoration and coordinator handoff remain
 pending. Record counts, outcomes, retained counters and unresolved gaps.
+If interrupted, record the effective save mode, drain and recovery outcome
+and follow-up for each proof history. Keep the original role proof's
+initial UTC time in the private #130 handoff.
 Keep private evidence and raw output out of this record.
 
 ---

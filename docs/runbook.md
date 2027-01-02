@@ -659,7 +659,11 @@ revisions, effective role, upload and downstream download grants,
 and checksum result. Match both STS assumptions to the jobs and step
 times in CloudTrail. The broker grant alone does not identify the
 invoking role. If a transfer fails, preserve the failure evidence and
-still check the rollback route. Delete only verified proof objects by
+still check the rollback route. For every proof using the original ARN,
+even a failed one, record the **initial run's UTC creation time** privately
+(GitHub run `created_at`, including the run ID and attempt). Hand it to
+the #130 owner to recheck the 30-day cutoff. Rerunning an attempt keeps
+the original start of that window. Delete only verified proof objects by
 exact key when authorized, otherwise track their seven-day expiry.
 Remove any standalone proof branch and workflow you created. Report
 gaps to the coordinator without private names, links or credentials.
@@ -748,6 +752,7 @@ attempt key and cannot be attributed from these logs.
 | Outcome | Meaning and next check |
 |---|---|
 | Broker `pending` | The snapshot ID and pending membership were committed before acknowledgement. Replays can log the same receipt. A hook timeout may still leave one. |
+| Broker `skipped paused` | [New saves are paused](#pause-and-resume-workspace-saves). The hook warns of a refusal. This request made no claim. Check for an earlier invocation still in flight. |
 | Broker `skipped quota` | The repository already has 100 histories reserved or retained. An existing history can still be replaced. |
 | Broker `refused` | Check `ineligible`, `job`, `workspace` or `superseded` against the binding. For `uncertain` or `unavailable` look for recovery. Never create a second snapshot by hand. |
 | Publisher `retry` | Check job, claim and snapshot evidence again. Recovery runs every minute for up to 30 minutes from the claim. |
@@ -1436,8 +1441,9 @@ cannot establish reuse through this deployment.
 2. Obtain the milestone coordinator's exclusive turn and explicit scope
    for the stack, update hold, publication and candidate, existing runner
    proof, canary paths and pushes, checks, cleanup, recovery on interruption
-   and rollback. Include who can finish delayed cleanup. No consumer edits,
-   action releases, promotion, role retirement or new proof infrastructure.
+   and rollback. Agree who can pause and resume saves across **all** repos
+   and who will verify delayed cleanup. No consumer edits, action releases,
+   promotion, role retirement or new proof infrastructure.
 3. In a restricted record capture account, region, stack ID, status,
    deployed revision and actual template, parameters, outputs, role
    identities, policies, boundaries, schedule targets and permissions.
@@ -1498,13 +1504,14 @@ these changes.
 
 | Action | Logical resources and properties |
 |---|---|
+| Add parameter | `VolumeSaves` defaults to `enabled`. Only `VolumeBrokerFunction` receives `VOLUME_SAVES`. Preserve all existing parameters. |
 | Add catalog | `VolumeTable` with `pk` and keys-only `by-state` index |
 | Add private broker | `VolumeBrokerFunction`, `VolumeBrokerRole`, `VolumeBrokerLogGroup` |
 | Add publisher | `VolumePublisherFunction`, `VolumePublisherRole`, `VolumePublisherLogGroup`, `VolumePublisherSchedule` and `VolumePublisherPermission` |
 | Update code in place | `WebhookFunction` and `ArtifactBrokerFunction` (shared token verification) |
 | Update code and environment in place | `LauncherFunction` and `SweeperFunction`, also the sweeper description |
 | Update inline policies in place | `LauncherRole`, `SweeperRole`, `BrokerInvokerRole` |
-| Update output description only | `BrokerInvokerRoleArn` retains its value. No parameter or other output changes. |
+| Update output description only | `BrokerInvokerRoleArn` retains its value. No other output changes. |
 
 Resolve indirect predictions against actual physical IDs, unchanged
 references, role ARNs, queue mapping, targets and permissions, including
@@ -1517,7 +1524,10 @@ their decoded `ZipFile` values as in [Proving a change live](#proving-a-change-l
 Check environment values and actual identities, including the unchanged
 artifact broker role, against the build. Verify the table and index are
 active, the one-minute publisher and ten-minute sweeper schedules enabled,
-and targets, invoke permissions, logs and queue mapping correct.
+and targets, invoke permissions, logs and queue mapping correct. Record
+this deployed state privately as the recovery baseline. Confirm
+`VolumeSaves` and `VOLUME_SAVES` are both `enabled` before the writer proof.
+An existing pause needs [separate review to resume](#pause-and-resume-workspace-saves).
 
 **Check actual permissions before running jobs.** Compare deployed trust,
 inline and attached policies, boundaries, Lambda resource policies and
@@ -1596,12 +1606,120 @@ run a check. Stop for unresolved permissions.
    snapshot, no pending entry and unchanged published snapshot and
    generation. A refreshed expiry is expected.
 
+### Pause and resume workspace saves
+
+Use this **in-place rollback** if the combined rollout must stop, including
+an interruption after push one. Stay within the agreed recovery turn.
+Stop new proof pushes and reruns, keep updates held and leave `live`
+alone. Reconcile any interrupted stack operation by ID against the
+recorded deployment before proceeding. Never deploy `565089e` over
+Spec #123. It would remove the catalog, including its generation counters,
+and the services that reconcile saves and clean up snapshots.
+
+**Inspect first.** Confirm the deployed stack has the reviewed
+[broker switch](stack.md#pausing-new-saves). Check the account, region,
+stack ID, code, settings and resource identities against the recovery
+baseline. Stop on drift. If already paused, verify the effective setting
+and continue with the drain. Otherwise, in a private Bash session set
+`STACK_ID` to the captured stack ARN and use [the stack's AWS command](#runbook).
+[Create a change set](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/create-change-set.html)
+using the deployed template and every other parameter's previous value.
+These commands do **not** execute it.
+
+```bash
+set -euo pipefail
+MODE=paused
+PARAMS=$($AWS cloudformation describe-stacks --stack-name "$STACK_ID" --output json |
+  jq -ce --arg mode "$MODE" '
+    .Stacks[0].Parameters
+    | select(any(.[]; .ParameterKey == "VolumeSaves" and .ParameterValue != $mode))
+    | map(if .ParameterKey == "VolumeSaves" then {ParameterKey, ParameterValue:$mode}
+          else {ParameterKey, UsePreviousValue:true} end)')
+CHANGE=$($AWS cloudformation create-change-set --stack-name "$STACK_ID" \
+  --change-set-name "volume-saves-$MODE-$(date -u +%Y%m%d%H%M%S)" \
+  --change-set-type UPDATE --use-previous-template --parameters "$PARAMS" \
+  --capabilities CAPABILITY_NAMED_IAM --query Id --output text)
+$AWS cloudformation wait change-set-create-complete --change-set-name "$CHANGE"
+$AWS cloudformation describe-change-set --change-set-name "$CHANGE" --output json
+$AWS cloudformation describe-change-set --change-set-name "$CHANGE" --include-property-values --output json
+```
+
+Review all pages of [both views](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/describe-change-set.html)
+of this ARN. Require only an in-place `Modify` of `VolumeBrokerFunction`
+changing `Environment.Variables.VOLUME_SAVES`. Trace indirect predictions
+as in the [combined inspection](#inspect-and-deploy-the-combined-change).
+Stop for any removal, replacement, unresolved prediction or other effective
+change, including code, IAM grants or trust. Keep the catalog and index,
+both schedules and targets, queues, roles, outputs and budgets intact.
+
+**Execute separately** only after review and authorization of that ARN.
+
+```bash
+$AWS cloudformation execute-change-set --change-set-name "$CHANGE"
+$AWS cloudformation wait stack-update-complete --stack-name "$STACK_ID"
+$AWS lambda get-function-configuration --function-name ci-runner-volume-broker \
+  --query '[State,LastUpdateStatus,Environment.Variables.VOLUME_SAVES,Timeout]'
+```
+
+Require `UPDATE_COMPLETE`, the requested stack parameter, and Lambda
+`Active`, `Successful`, the same mode and 20 s timeout. Recheck identities
+and code against the baseline. [During an update](https://docs.aws.amazon.com/lambda/latest/dg/functions-states.html)
+invocations can use the previous configuration. On failure or a lost
+reply check actual state before retrying. Never assume saves stopped.
+
+**Drain.** Allow at least a full broker timeout after the verified pause
+for old invocations. Account for delayed writes and lost replies. Leave
+service jobs and readers running. An eligible writer reaching the paused
+broker without a claim should warn and log `skipped paused` without a new
+claim, reservation or snapshot. Existing claims can still publish.
+Discover unfinished work across the stack with a paginated base-table
+read. Keep the keys private.
+
+```bash
+OPEN=$($AWS dynamodb scan --table-name ci-runner-volumes --consistent-read \
+  --projection-expression 'pk, #s' --filter-expression '#s IN (:c, :p)' \
+  --expression-attribute-names '{"#s":"state"}' \
+  --expression-attribute-values '{":c":{"S":"claiming"},":p":{"S":"pending"}}' \
+  --output json | jq -ce '.Items | map(.pk.S)')
+jq length <<<"$OPEN"
+```
+
+Repeat after a publisher cycle and reconcile each known
+[attempt](#diagnose-a-missing-volume-save) consistently, including late
+claims. A scan alone cannot establish the drain. Require no unresolved
+`claiming` or `pending` rows, pending memberships or outstanding claims
+on quota. The one-minute publisher allows 30 minutes from the claim for
+uncertain evidence. Check publication or abandonment against GitHub and
+EC2. Compare histories, counters, snapshots and reader guards before and
+after the pause. Account for normal publication, restores and scheduled
+retirement. Verify that service jobs continue and both artifact roles
+retain their invocation paths. Investigate unexplained changes or stuck
+work with the coordinator. Keep saves paused and the ten-minute sweeper
+running. Never replay a hook by hand.
+
+**Resume** only when the coordinator confirms the cause is resolved
+and the drain is complete. Finish [scoped cleanup](#clean-up-and-roll-back-workspace-reuse)
+and assign follow-up for any scheduled expiry. Check that queued or
+active writers may safely save when their hooks run. Repeat the inspection
+with `MODE=enabled` and review the new ARN before separate execution and
+verification. Skipped saves do not retry automatically. Check the next
+authorized writer for one receipt and one conditional publication, then
+a fresh restore. Verify both
+[artifact paths](#try-the-broker-invoker-role-and-roll-back) and service
+jobs. If a check needs new proof work, obtain scope first and record the
+gap. Never start a runner update or promote a candidate for recovery.
+
 ### Clean up and roll back workspace reuse
 
-On **either outcome**, stop new proof work. Cancel only owned outstanding
-runs if necessary. Inventory every attempt, capacity retry, queued or
-stopping task and delayed delivery. Do not purge shared queues. Recheck
-the current default branch and file contents against the recorded blobs.
+On **either outcome**, stop new proof work. For an interruption or failed
+rollout, [pause new saves in place](#pause-and-resume-workspace-saves).
+If interrupted after push one, **do not send push two**. Reconcile the
+recorded paths, commit and actual default branch tip even if the push
+reply was lost. Find all runs for that workflow and SHA, including reruns
+and both matrix jobs. Cancel only owned outstanding runs if necessary.
+Inventory every attempt, capacity retry, queued or stopping task and
+delayed delivery. Do not purge shared queues. Recheck the current default
+branch and file contents against the recorded blobs.
 Remove only the two owned files in a forward cleanup commit on the latest
 tip through the same approvals. If interrupted after push one, remove
 both files together, without restoring the writer workflow in an
@@ -1620,9 +1738,12 @@ unchanged. Remove only owned temporary review branches.
   lost replies, against the proof attempts. Allow the sweeper to clear
   stale attempts after the launch and task grace period (over 2 h 20 min
   from the runner timestamp). Readers must be gone before retirement.
-- By default allow seven days from last restore or publication for
-  expiry, then scheduled sweeps. If earlier cleanup is required, agree
-  explicit scope **before** the trial. Only for a newly created,
+- Track each proof-only destination separately by architecture, signed
+  attempt, generation, snapshot, claim and `expiresAt` (epoch ms). Check
+  each writer after push one. A cancelled run can still have a successful
+  job. Leave published copies to expire seven days after the last restore
+  or publication, then verify scheduled retirement. If earlier cleanup is
+  required, agree explicit scope **before** the trial. Only for a newly created,
   exclusively owned proof history, a reviewed conditional transaction
   may shorten its `expiresAt` to the current epoch milliseconds. Match
   the exact snapshot, generation and recorded expiry, check the published
@@ -1645,22 +1766,11 @@ any temporary settings with the coordinator. Do not start an update or
 promote by hand. Normal promotion requires a compatible deployed stack,
 review and the standard proof process.
 
-**If the stack must go back**, drain all affected workspace launches,
-tasks, save hooks, claims, readers and publisher work first. Keep the
-ECS infrastructure role through deprovisioning. Compare the captured
-baseline with current state and review a reverse change set. Restore
-compatible webhook, launcher, artifact broker and invocation policies.
-Keep both artifact role ARNs, the original trust, outputs, budgets and
-the #121 disk path. Confirm the original live listener matches the
-restored launcher. Recheck code bytes, permissions, schedules, pointers
-and both artifact transfers.
-
-A direct reversion to `565089e` would remove the catalog, new roles,
-functions, log groups and schedule. The table has no retention policy.
-**Do not execute a destructive reverse change set as a branch proof.**
-If cleanup or evidence must survive, keep the catalog, publisher,
-sweeper and required grants under a reviewed recovery plan. Escalate
-any removal or unresolved rollback to the owner for separate scope.
+Keep the ECS infrastructure role through deprovisioning. Verify both
+artifact ARNs, trust, broker invocation boundaries and unchanged schedules.
+If saves were paused, leave them paused for the coordinator or follow the
+[separate resume procedure](#pause-and-resume-workspace-saves). Exclude
+this switch from automatic restoration of temporary settings.
 
 Privately hand back the deployed revision, versions, original and final
 settings, checks, any gaps and exact recovery state to the coordinator.

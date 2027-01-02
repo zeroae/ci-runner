@@ -534,6 +534,15 @@ test('the proof\'s App is created by the same resources as the stack\'s own App'
   for (const [name, block] of Object.entries(second)) assert.equal(block, first[name], name);
 });
 
+test('VolumeSaves defaults to enabled and pausing it changes only the volume broker environment', () => {
+  assert.deepEqual(built.split('\n').filter((line) => line.includes('VolumeSaves')), [
+    '  VolumeSaves:',
+    '          VOLUME_SAVES: !Ref VolumeSaves',
+  ]);
+  assert.match(resource('VolumeSaves', built), /Type: String\n    Default: enabled\n    AllowedValues: \[enabled, paused\]/);
+  assert.match(resource('VolumeBrokerFunction', built), /VOLUME_SAVES: !Ref VolumeSaves\n/);
+});
+
 test('only the volume broker role can claim and register a workspace save, with no right to publish', () => {
   const fn = resource('VolumeBrokerFunction', built);
   assert.match(fn, /FunctionName: !Sub "\$\{AWS::StackName\}-volume-broker"\n/);
