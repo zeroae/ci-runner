@@ -6,7 +6,9 @@ A [persistent volume](0000-001-volume-marker-and-ebs-snapshots.md) can contain e
 
 ## Which volume a job requests
 
-The default volume key combines the workflow file, the job ID in the workflow (`jobs.<job_id>`) and the marker's service ID. This lets two workflows use a marker called `persistent` without accidentally sharing their builds. Setting `env.KEY` on the marker replaces all three parts, so workflows can deliberately share a key or separate matrix builds with a value such as `rust-${{ matrix.toolchain }}`.
+The default volume key combines the workflow file, the job ID in the workflow (`jobs.<job_id>`) and the marker's service ID. A reusable workflow uses the calling workflow's file and the executing job's YAML ID. Two calls with the same three parts share a key, as do matrix variants. The [job label](0004-a-job-label-pins-each-runner-to-its-job.md) still distinguishes the individual jobs for scheduling.
+
+Setting `env.KEY` on the marker replaces all three parts, so workflows can deliberately share a key or separate matrix builds with a value such as `rust-${{ matrix.toolchain }}`.
 
 The repository ID and the rules below apply to every key. The two architectures have separate copies by default because a checkout can contain compiled binaries. Jobs that set `env.SHARE_ACROSS_ARCHITECTURES` to `true` use a common copy for architecture-independent data. Changing the vCPU count or switching between Fargate Spot and On-Demand leaves the volume identity unchanged.
 

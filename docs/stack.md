@@ -1544,6 +1544,51 @@ runbook says what they mean to the owner.
   from the record's last entry, and removes nothing unless that entry is for
   the live version.
 
+## Proposed persistent volumes on Fargate
+
+The [workflow guide](persistent-volumes.md) describes a proposal. The
+current launcher would try to start the marker as a service container.
+The [prototype](persistent-volume-proof.md) must first prove the path
+mappings, completion hook and snapshot timings.
+
+1. During [the service job handoff](#a-service-job), recognize one
+   [volume marker](adr/0000-001-volume-marker-and-ebs-snapshots.md) in
+   the evaluated services. Extend `refusal()` to validate it. Exclude it
+   from sidecars, ordinary service volumes and health checks. Give the
+   runner alone one task-managed EBS volume, even for several mappings.
+2. Resolve the [volume key and inheritance](adr/0000-002-persistent-volume-inheritance.md)
+   from the job and its GitHub event. Remember the generation at the
+   **destination**, including an empty destination when restoring from
+   the default branch. A wait for a pending save uses the launcher's
+   existing 900 s budget and must respect the cutoff for starting a task
+   with 90 s left.
+   Protect the chosen snapshot through capacity retries until the restore
+   finishes or the launch ends. Expose the directories before the first
+   step. A job with no eligible snapshot gets empty directories.
+3. For a job eligible to save, check for OIDC permission at setup unless
+   it opted out. The completion hook should flush writes and request the
+   snapshot while the task still owns the volume. The volume broker must
+   record the pending save and acknowledge the request before the runner
+   reports completion to GitHub. This lets a job in the same concurrency
+   group discover the pending save without holding the first task open
+   until EBS finishes.
+4. [Publish](adr/0000-003-publishing-volume-generations.md) only when EBS
+   reports completion and GitHub reports success for that job attempt.
+   Check the destination generation and advance it in one atomic operation.
+   A concurrent winner, failed save or cancelled job leaves the current
+   generation intact. The [sweeper](#the-sweeper) can reclaim superseded,
+   expired and abandoned snapshots once no launch depends on them, and
+   remove orphaned volumes.
+
+The [broker invoker role](adr/0000-004-shared-broker-invoker-role.md)
+lets a job call either broker. Share the OIDC verification code with
+[the artifact broker](#the-artifact-store), keeping separate audiences,
+authorization rules and Lambda execution roles. The launch record binds
+the GitHub job attempt to the task and volume. Neither a task role nor a
+caller-supplied volume ID is needed. See the
+[role migration](runbook.md#proposed-broker-role-migration) for the
+temporary overlap with `ArtifactRole`.
+
 ## The artifact store
 
 A job of a private org repo, on a CI runner, saves a file to the stack's

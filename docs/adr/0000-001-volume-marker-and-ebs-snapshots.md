@@ -23,7 +23,17 @@ services:
 
 The name on the left identifies a directory in the volume. The path on the right is where the runner makes it available. Moving `registry` to another destination preserves its contents. Adding a new name starts an empty directory. Dropping a mapping leaves the directory in the snapshot, so omitting a mapping cannot hide files from a job allowed to restore the volume. A fresh volume key starts a separate history.
 
-Mappings must be writable and their destinations must be disjoint. Allow the workspace, directories beneath it and designated cache directories under the runner's home. Reject runner internals, system directories and `/mnt/services`. The runner's home itself holds its credentials and must stay private to one job.
+Mappings must be writable and their destinations must be disjoint. Allow the following directories and their descendants.
+
+- `${{ github.workspace }}`
+- `/home/runner/.cache`
+- `/home/runner/.npm`
+- `/home/runner/.cargo/registry`
+- `/home/runner/.cargo/git`
+
+The runner's home contains its credentials. Even the whole `.cargo` directory would carry a previous job's [vCPU setting](../stack.md#the-fargate-capacities) into the next build. Keep runner internals, system directories and `/mnt/services` outside the allowed paths.
+
+The workflow author controls checkout. A workflow that keeps the [whole workspace](../persistent-volumes.md#try-two-builds) should set `clean: false` and `persist-credentials: false` on `actions/checkout`. The runner leaves the action's inputs alone. If only a build directory persists, [check out beside it](../persistent-volumes.md#keep-only-a-build-directory). A fresh checkout can remove a link inside its destination even with cleaning disabled.
 
 ## Size
 

@@ -581,6 +581,61 @@ The bucket isn't versioned, so that empties it. A stack created again with
 the same name and account would try to create the same bucket name and fail
 while the old one remains.
 
+## Proposed broker role migration
+
+**Plan for persistent volumes.** The live artifact actions still use
+`ArtifactRole`. The [shared role](adr/0000-004-shared-broker-invoker-role.md)
+and the volume broker are proposals. Follow [Proving a change live](#proving-a-change-live)
+for any shared-stack test. A branch proof must leave the old role in place.
+
+1. **Add the new role.** Keep `ArtifactRole` and `ArtifactRoleArn` working
+   for artifact calls only. Add `BrokerInvokerRole` and expose its ARN as
+   `BrokerInvokerRoleArn`. Leave `ArtifactBrokerFunctionName` unchanged.
+   Update the [IAM rule](../CODING_STANDARDS.md#iam) and
+   [template tests](../test/template.test.js) together to cover just this
+   overlap. Check that the new role can invoke only the two brokers, has
+   no storage permissions and is absent from runner tasks and instances.
+2. **Migrate callers.** In a private canary workflow, upload a scratch
+   file and download it in a second job of the same run. Compare its
+   checksum. Repeat with the new ARN in both actions' `role-arn` input.
+   Use a fresh run or artifact name each time. Release both actions in
+   [zeroae/actions](https://github.com/zeroae/actions) with the new default,
+   test the moving v1 tag and update consumers pinned to versions, commits
+   or explicit old ARNs. Include reusable workflows. During the overlap,
+   roll back an artifact regression by setting both actions' `role-arn`
+   to `ArtifactRoleArn`'s value and repeating the checksum test.
+3. **Retire the old role.** Check for remaining callers and old role
+   sessions. Let queued jobs drain and account for GitHub's
+   [30-day rerun window](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+   from the last affected initial run. A quiet day alone is insufficient.
+   Remove the old role and output in a separate rollout, restore the
+   single-role rule and tests, and repeat the artifact and volume proofs.
+
+### Diagnose a missing volume save
+
+For the proposed [volume lifecycle](stack.md#proposed-persistent-volumes-on-fargate),
+start with the **producing** job. Set `REPO` to `owner/repo` and `JOB_ID` to
+the numeric job ID from its GitHub URL. Use the [AWS command](#runbook)
+above for the second query, once you have the snapshot ID for that attempt.
+
+```bash
+gh api "repos/$REPO/actions/jobs/$JOB_ID" \
+  --jq '{run_id,run_attempt,check_run_url,runner_id,status,conclusion}'
+$AWS ec2 describe-snapshots --snapshot-ids "$SNAPSHOT_ID" \
+  --query 'Snapshots[].{State:State,Started:StartTime,Progress:Progress,SizeGiB:VolumeSize}'
+```
+
+| Observation | What to check |
+|---|---|
+| Setup failed | Look for overlapping or unsupported paths, a size smaller than the restored snapshot, missing required `id-token: write` or a wait deadline. |
+| No save requested | Check `SAVE`, [event eligibility](adr/0000-002-persistent-volume-inheritance.md#which-generation-a-job-can-inherit) and the producing attempt's result. Failed, cancelled and reclaimed jobs cannot publish. |
+| A successful job has no new generation | Look for snapshot request or creation warnings, a concurrent winner, or 100 active retained volumes at the default repository limit. A completed snapshot still needs GitHub success and an unchanged destination generation. |
+| Next job used older files | Compare the repository, key, branch or PR, architecture and sharing setting. A pending save can be skipped unless the reader set `WAIT_FOR_SNAPSHOT`. A terminal failure leaves the last good generation available. Check expiry and eviction too. |
+| Files disappeared during checkout | Compare the [two checks](persistent-volumes.md#try-two-builds) and inspect the checkout path. Checkout can remove a link even when cleaning is disabled. |
+
+Let the sweeper reclaim old snapshots. A launch retrying for capacity can
+still need a snapshot after a newer generation has been published.
+
 ## Publish, prove or roll back the patched runner
 
 The **patched runner** is GitHub's runner with our patch, for service jobs

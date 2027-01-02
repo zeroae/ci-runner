@@ -366,6 +366,8 @@ artifact store" in [docs/stack.md](docs/stack.md#the-artifact-store).
 
 ## Docs
 
+- [Persistent volumes on Fargate](docs/persistent-volumes.md) is a **proposal**.
+  The current runner would try to pull the marker as an image.
 - [docs/runbook.md](docs/runbook.md): deploy, create the App, turn repos on and
   off, read a lost job or the logs, prove a change live.
 - [docs/traps.md](docs/traps.md): symptoms and their causes.
