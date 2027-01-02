@@ -1117,6 +1117,9 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
     if (!placed) throw seen ? unplaced() : new Error(`ECS did not show the job's task for ${Math.round((now() - began) / 1000)} s after it was started, so the job could not be handed to it`);
     if (!released) {
       const seconds = Math.round((now() - placed) / 1000);
+      if (restoring && !waiting.length) {
+        throw new Error(`The runner with the restored workspace did not start within ${seconds} s. Check the task and workspace disk in ECS.`);
+      }
       const failures = failuresIn(seen, about);
       const late = waiting.filter((id) => !failures.some((f) => f.name === id))
         .map((name) => ({ name, say: () => `${name} is still not healthy`, ran: checkedIn(seen, [name]).some(hasRun) }));

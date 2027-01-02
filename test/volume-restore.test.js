@@ -444,3 +444,15 @@ test('losing the refresh reply still releases a restored reader without rolling 
   assert.equal(readers(t), undefined);
   assert.doesNotMatch(JSON.stringify(t.logs), /private refresh/);
 });
+
+test('a marker-only restore timeout identifies the workspace and runner', async () => {
+  const t = await reader();
+  t.ecs.describeTasks = async ({ tasks }) => ({ tasks: [{
+    taskArn: tasks[0], lastStatus: 'PENDING', attachments: [{ type: 'ElasticNetworkInterface', status: 'ATTACHED' }],
+  }] });
+  await t.launch();
+  const outcome = t.logs.find((l) => l.handoff);
+  assert.equal(outcome.handoff, 'failed');
+  assert.match(outcome.why, /runner.*restored workspace.*360 s/i);
+  assert.doesNotMatch(outcome.why, /services/);
+});
