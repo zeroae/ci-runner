@@ -77,7 +77,7 @@ async function snapshotState(ec2, { snapshot, sizeInGiB }, ms) {
   return 'unavailable';
 }
 
-async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, job, family, now, sleep, canRetry }) {
+async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, job, family, now, sleep, canRetry, skipSave }) {
   const { queued, runnerId, name, arch, request, callMs } = launch;
   const evidence = queued.volume;
   const pk = attemptKey(assignment);
@@ -188,6 +188,11 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     return read(destination);
   }
 
+  function disableSave(reason) {
+    if (save) skipSave(pk, reason);
+    row.save = false;
+  }
+
   // Selection is the transaction, not the earlier read. If a publisher or
   // cleanup got there first, try the current publication once, then go cold.
   for (let tries = 0; ; tries++) {
@@ -195,14 +200,17 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     if (eligible) {
       // An unreadable destination is not the empty generation. Without a
       // binding the job gets a fresh disk and cannot request a save.
-      try { head = await history(); } catch { return; }
+      try { head = await history(); } catch {
+        disableSave('history_unavailable');
+        return;
+      }
     }
     row.generation = head?.generation ?? null;
     row.source = null;
     // A cold disk may be smaller than a publication we couldn't verify.
     // Withhold the broker's authority as well as the worker's save hook.
     if (tries >= 2 || (head && !positive(row.generation))) {
-      row.save = false;
+      disableSave(tries >= 2 ? 'selection_exhausted' : 'history_unavailable');
     } else if (head?.snapshot && head.expiresAt <= now()) {
       // A reader selected before expiry may still be restoring. Publication
       // must check for confirmation on either record, even at this generation.
@@ -212,7 +220,7 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
       if (state === 'ready') {
         row.source = { destination, generation: row.generation, snapshot: head.snapshot, sizeInGiB: head.sizeInGiB };
         if (head.repo && head.repo !== row.repo) row.source.rename = { from: head.repo, to: row.repo };
-      } else if (state !== 'missing') row.save = false;
+      } else if (state !== 'missing') disableSave('snapshot_unverified');
     }
     if (await write(row, { ConditionExpression: 'attribute_not_exists(pk)' }, !!row.source)) break;
   }

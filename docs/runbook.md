@@ -700,8 +700,9 @@ workflow job ID from GitHub. Use [the stack's AWS command](#runbook).
 Keep tracing off. Derive the check-run ID separately from the job's
 `check_run_url`. Reruns and matrix jobs need their own lookup.
 
-The first two log queries match the workflow job. The other three use
-the full [attempt key](stack.md#saving-and-publishing-a-workspace).
+The first two log queries match the workflow job. Launcher skips and
+the other three queries also require the full
+[attempt key](stack.md#saving-and-publishing-a-workspace).
 The server filter narrows the search. `jq` checks exact equality and
 prints only event time (epoch ms), component, outcome, reason code and
 published generation. Keep the keys, receipts, URLs and raw events private.
@@ -731,8 +732,11 @@ for group in webhook launcher volume-broker volume-publisher sweeper; do
       | if $group == "webhook" or $group == "launcher" then
           select((.job_id | tostring) == $job)
           | select(.enqueued or .handoff)
-          | [if .enqueued then "enqueued" else .handoff end,
-             if .volumeCleanupPending then "cleanup_pending" else "-" end, "-"]
+          | ([if .enqueued then "enqueued" else .handoff end,
+              if .volumeCleanupPending then "cleanup_pending" else "-" end, "-"],
+             (select(.attempt == $attempt and
+               (.volumeSaveSkipped | IN("history_unavailable", "selection_exhausted", "snapshot_unverified")))
+              | ["skipped", .volumeSaveSkipped, "-"]))
         else
           select(.attempt == $attempt)
           | [.state // "refused", .refused // .reason // "-", .generation // "-"]
@@ -744,8 +748,9 @@ done | sort -n
 Increase the one-day window to cover delayed cleanup. Allow for log
 delivery and retention. Missing logs alone prove nothing. For a launcher
 failure check the setup message privately. For an opted-out reader expect
-no broker invocation. An uncertain source or exhausted selection can
-leave an eligible job with `save: false`. Missing cleanup, a failed
+no broker invocation. A launcher skip appears alongside the handoff
+only for a verified writer. Setup warns and installs no completion hook.
+Missing cleanup, a failed
 [path check](persistent-volumes.md#checkout-and-secrets) or a failed
 flush also skips the call. Check the job's workspace warning.
 A refusal before token and ID verification has no
@@ -753,12 +758,15 @@ attempt key and cannot be attributed from these logs.
 
 | Outcome | Meaning and next check |
 |---|---|
+| Launcher `skipped history_unavailable` | The launcher could not verify the history or apply a recorded restore. Check catalog availability and the selected generation. The attempt row may be absent. |
+| Launcher `skipped selection_exhausted` | Selection failed again after a fresh lookup. Check for concurrent publication, expiry or reader contention. |
+| Launcher `skipped snapshot_unverified` | Check snapshot availability, completion, encryption, size and storage tier. A confirmed missing snapshot permits a cold save. |
 | Broker `pending` | The snapshot ID and pending membership were committed before acknowledgement. Replays can log the same receipt. A hook timeout may still leave one. |
 | Broker `skipped paused` | [New saves are paused](#pause-and-resume-workspace-saves). The hook warns of a refusal. This request made no claim. Check for an earlier invocation still in flight. |
 | Broker `skipped quota` | The repository already has 100 histories reserved or retained. An existing history can still be replaced. |
 | Broker `refused` | Check `ineligible`, `job`, `workspace` or `superseded` against the binding. For `uncertain` or `unavailable` look for recovery. Never create a second snapshot by hand. |
 | Publisher `retry` | Check job, claim and snapshot evidence again. Recovery runs every minute for up to 30 minutes from the claim. |
-| Publisher `abandoned` | `job_unsuccessful`, `snapshot_error`, `superseded` or `expired`. The save cannot advance the history. |
+| Publisher `abandoned` | `job_unsuccessful`, `snapshot_error`, `superseded` or `expired`. A restore can supersede a cold save by refreshing the same generation. |
 | Publisher `published` | A generation won. Verify the current history separately in case it has since expired or been replaced. |
 | Sweeper `deferred` or `cleanup_failed` | Ownership was uncertain or cleanup failed. Check the five tags, source and reader protection, then the next scheduled sweep. |
 | Sweeper `retired` or `cleared` | Retirement finished or a stale attempt without a snapshot was cleared. Verify actual absence separately. Disk and reader cleanup also have [text logs](#check-a-fargate-workspace-disk). |
@@ -792,6 +800,9 @@ An absent row can mean incomplete launch evidence or completed cleanup.
 For a cold reader compare both attempts' repository ID, default branch,
 caller file, YAML job ID, marker ID and architecture. Check expiry and
 snapshot availability at selection. A reader can start before publication.
+If the history looks expired, check `readers/<snapshot id>` privately for
+a later `expiresAt` matching the destination and generation. A confirmed
+restore can be recorded there before the next sweep.
 If bytes vanish during checkout, check [checkout inputs and the remote](persistent-volumes.md#checkout-and-secrets).
 
 ## Publish, prove or roll back the patched runner

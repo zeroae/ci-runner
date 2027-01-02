@@ -746,7 +746,7 @@ runner's registration:
 ```js
 createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp })
   -> launchServiceJob({ repo, name, runnerId, jitConfig, arch, capacity, other, request, readJob, readWorkflow, queued, remaining, retrying })
-  -> { handoff, why, unreported, unstopped, task, version, volumeCleanupPending } | { failure, unassigned }
+  -> { handoff, why, unreported, unstopped, task, version, volumeCleanupPending, attempt, volumeSaveSkipped } | { failure, unassigned }
 ```
 
 - `name`, `runnerId` and `jitConfig` are the registration; `request` is the
@@ -1091,7 +1091,10 @@ none of them. Only the execution role reads the secrets.
 
 **Its log** has one line per accepted job, `{repo, job_id, handoff, why,
 unreported, unstopped, task, version}`. A failure to finish catalog
-cleanup adds `volumeCleanupPending: true`.
+cleanup adds `volumeCleanupPending: true`. If a verified writer must
+start cold without save authority, the line also carries the numeric
+IDs in `attempt` and a [fixed reason in `volumeSaveSkipped`](runbook.md#diagnose-a-missing-volume-save).
+Explicit readers and ineligible jobs omit both fields.
 
 | `handoff` | Meaning |
 |---|---|

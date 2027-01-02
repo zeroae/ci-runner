@@ -50,12 +50,23 @@ test('a requested save without a verified launch is explicitly disabled and need
     if (reason === 'old message') delete message.volume;
     if (reason === 'unreadable history') {
       t.marker.oidc = true;
-      t.catalog.get = async () => { throw new Error('private'); };
+      t.catalog.get = async () => { throw new Error('private catalog details'); };
     }
     await t.launch(message);
     assert.equal(t.ecs.tasks.size, 1, JSON.stringify(t.logs));
     assert.equal(bootstrap(t).workspace.save, false);
     assert.ok(!t.catalog.items.get(attempt)?.save);
+    const handoff = t.logs.find((l) => l.handoff);
+    assert.equal(handoff.handoff, 'taken over');
+    if (reason === 'unreadable history') {
+      assert.equal(handoff.volumeSaveSkipped, 'history_unavailable');
+      assert.equal(handoff.attempt, attempt);
+      assert.equal(handoff.job_id, 555);
+      const task = resume(t);
+      assert.equal(task.runner.env.ACTIONS_RUNNER_HOOK_JOB_COMPLETED, undefined);
+      assert.match(task.prepare().stderr, /::warning::.*save skipped/);
+      assert.doesNotMatch(JSON.stringify(t.logs), /private catalog details|raw-assignment|ghs_/);
+    } else assert.equal(handoff.volumeSaveSkipped, undefined);
   }
 });
 
@@ -109,6 +120,7 @@ test('readers need no volume OIDC and only an unverified save request warns', as
     assert.equal(task.runner.env.ACTIONS_RUNNER_HOOK_JOB_COMPLETED, undefined);
     const result = task.prepare();
     assert.equal(result.status, 0, result.stderr);
+    assert.equal(t.logs.find((l) => l.handoff).volumeSaveSkipped, undefined);
     if (reader) assert.equal(result.stderr, '');
     else assert.match(result.stderr, /::warning::.*save skipped/);
   }

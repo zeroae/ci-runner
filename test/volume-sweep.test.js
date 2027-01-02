@@ -509,7 +509,7 @@ test('an uncertain source lets a writer build cold but cannot replace a larger p
   for (const reason of ['throttle', 'incomplete', 'selection exhausted', 'missing']) {
     const { transactWrite } = catalog;
     const writer = await launch(true, {}, (t) => {
-      if (reason === 'throttle') t.ec2.describeSnapshots = async () => { throw new Error('throttled'); };
+      if (reason === 'throttle') t.ec2.describeSnapshots = async () => { throw new Error('private sdk details'); };
       if (reason === 'incomplete') t.ec2.describeSnapshots = async () => ({});
       if (reason === 'selection exhausted') catalog.transactWrite = async () => {
         throw Object.assign(new Error(), { name: 'TransactionCanceledException' });
@@ -521,7 +521,9 @@ test('an uncertain source lets a writer build cold but cannot replace a larger p
     });
     catalog.transactWrite = transactWrite;
     const { job } = writer;
-    assert.equal(job.logs.find((l) => l.handoff)?.handoff, 'taken over');
+    const handoff = job.logs.find((l) => l.handoff);
+    assert.equal(handoff.handoff, 'taken over');
+    assert.doesNotMatch(JSON.stringify(job.logs), /private sdk details|raw-assignment|ghs_/);
     assert.equal(job.ecs.requests[0].volumeConfigurations[0].managedEBSVolume.sizeInGiB, 50);
     const plan = require('./volume-worker.js').bootstrap(job).workspace;
     assert.equal(plan.restore, false);
@@ -530,10 +532,14 @@ test('an uncertain source lets a writer build cold but cannot replace a larger p
     advance(3 * 3600e3);
     await writer.sweep();
     if (reason === 'missing') {
+      assert.equal(handoff.volumeSaveSkipped, undefined);
       assert.equal(result.state, 'pending');
       assert.equal(writer.head().sizeInGiB, 50);
       assert.equal(writer.head().generation, 2);
     } else {
+      assert.equal(handoff.attempt, writer.attempt);
+      assert.equal(handoff.job_id, job.github.job.id);
+      assert.equal(handoff.volumeSaveSkipped, reason === 'selection exhausted' ? 'selection_exhausted' : 'snapshot_unverified');
       assert.deepEqual(writer.head(), original, reason);
       assert.equal(plan.save, false);
       assert.deepEqual(result, { error: 'ineligible' });

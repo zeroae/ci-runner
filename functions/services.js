@@ -1301,6 +1301,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
     // The one under way: its task, or that ECS hasn't said whether there is one.
     let attempt = {};
     let volume;
+    let skipped;
     const ended = async (outcome) => {
       const handed = ['taken over', 'not seen'].includes(outcome.handoff);
       // A stop request or a failed search after a lost reply proves nothing
@@ -1314,7 +1315,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
         pending = true;
       }
       const cleanup = handed ? { task: attempt.task } : await cleanUp(attempt, stackName, timed);
-      return { ...outcome, ...cleanup, version, ...(pending && { volumeCleanupPending: true }) };
+      return { ...outcome, ...cleanup, version, ...skipped, ...(pending && { volumeCleanupPending: true }) };
     };
     try {
       const runner = await patchedRunner(repo, arch);
@@ -1349,6 +1350,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
         volume = await volumeLaunch({
           catalog, table: env.VOLUME_TABLE, ec2, launch: timed, assignment: report.assignment, marker, job,
           family: stackName, now, sleep, canRetry: () => remaining() > WATCH_MARGIN_MS,
+          skipSave: (attempt, reason) => { skipped = { attempt, volumeSaveSkipped: reason }; },
         });
       }
       const coldSize = layout.sizeInGiB;
