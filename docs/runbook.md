@@ -1551,6 +1551,9 @@ and [artifact grants](stack.md#the-artifact-store). Check both provider
 and subject conditions, both role outputs and `ArtifactBrokerFunctionName`.
 Verify the launcher's two service-specific pass-role grants, the ECS
 volume role and tag conditions on snapshot creation, tagging and deletion.
+On `VolumeTable` check that the launcher can get `readers/*` and the
+publisher can condition-check those keys. Neither grant lets the
+publisher change reader protection.
 Confirm the two invocation roles have no storage, IAM, pass-role or
 wildcard access. Neither attaches to a runner.
 

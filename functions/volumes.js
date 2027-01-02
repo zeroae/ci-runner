@@ -171,6 +171,23 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     return true;
   }
 
+  // A confirmed restore can outlive the old expiry before the next sweep.
+  // Apply only its original deadline. A sweep can already have applied it
+  // and removed the guard between reads, so check history again either way.
+  async function history() {
+    const read = (key) => readVolume(catalog, table, key, callMs());
+    const head = await read(destination);
+    if (!head?.snapshot || !(head.expiresAt <= now())) return head;
+    const guard = await read('readers/' + head.snapshot);
+    if (guard?.destination === destination && guard.generation === head.generation && guard.expiresAt > now()) {
+      const change = refreshHistory(table, { ...guard, snapshot: head.snapshot }, guard.expiresAt);
+      await catalog.update(change, callMs()).catch((error) => {
+        if (error.name !== 'ConditionalCheckFailedException') throw error;
+      });
+    }
+    return read(destination);
+  }
+
   // Selection is the transaction, not the earlier read. If a publisher or
   // cleanup got there first, try the current publication once, then go cold.
   for (let tries = 0; ; tries++) {
@@ -178,7 +195,7 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     if (eligible) {
       // An unreadable destination is not the empty generation. Without a
       // binding the job gets a fresh disk and cannot request a save.
-      try { head = await readVolume(catalog, table, destination, callMs()); } catch { return; }
+      try { head = await history(); } catch { return; }
     }
     row.generation = head?.generation ?? null;
     row.source = null;
@@ -186,7 +203,11 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     // Withhold the broker's authority as well as the worker's save hook.
     if (tries >= 2 || (head && !positive(row.generation))) {
       row.save = false;
-    } else if (head?.snapshot && !(head.expiresAt <= now())) {
+    } else if (head?.snapshot && head.expiresAt <= now()) {
+      // A reader selected before expiry may still be restoring. Publication
+      // must check for confirmation on either record, even at this generation.
+      if (save) row.expired = { snapshot: head.snapshot, at: now() };
+    } else if (head?.snapshot) {
       const state = positive(head.sizeInGiB) && head.expiresAt > now() && await snapshotState(ec2, head, callMs());
       if (state === 'ready') {
         row.source = { destination, generation: row.generation, snapshot: head.snapshot, sizeInGiB: head.sizeInGiB };

@@ -580,3 +580,99 @@ test('a delayed restore refresh cannot roll back a newer expiry or revive a repl
     }
   }
 });
+
+async function recordedRestore() {
+  const fixture = lifecycle();
+  const { launch, catalog, advance } = fixture;
+  const first = await launch(true, {}, (t) => { t.marker.env = { SIZE: '100' }; });
+  await first.save();
+  await first.finish();
+  const before = first.head().expiresAt;
+  advance(week - 60000);
+  const { update } = catalog;
+  catalog.update = async () => { throw new Error('history unavailable'); };
+  const reader = await launch(false);
+  reader.stop();
+  catalog.update = update;
+  assert.equal(first.head().expiresAt, before);
+  assert.ok(catalog.items.get('readers/snap-1').expiresAt > before);
+  advance(61000);
+  return { ...fixture, first };
+}
+
+test('a writer before the next sweep inherits a confirmed restore even after the old expiry', async () => {
+  const { launch, catalog, advance, snapshots, disks, first } = await recordedRestore();
+  const next = await launch();
+  const disk = next.job.ecs.requests[0].volumeConfigurations[0].managedEBSVolume;
+  assert.deepEqual([disk.snapshotId, disk.sizeInGiB], ['snap-1', 100]);
+  assert.equal(next.row().source.generation, 1);
+  assert.equal((await next.save()).state, 'pending');
+  await first.sweep();
+  await next.finish();
+  assert.deepEqual([first.head().generation, first.head().snapshot, first.head().sizeInGiB], [2, 'snap-2', 100]);
+  advance(3 * 3600e3);
+  await first.sweep();
+  await first.sweep();
+  assert.deepEqual(snapshots.map((s) => s.SnapshotId), ['snap-2']);
+  assert.deepEqual([...catalog.items.keys()].sort(), [next.attempt, first.destination, quota]);
+  assert.equal(disks.size, 0);
+});
+
+test('a cold receipt loses to a restore confirmed between observing expiry and publication', async () => {
+  for (const refresh of ['direct', 'recorded', 'swept']) {
+    const { launch, catalog, advance, snapshots, disks } = lifecycle();
+    const first = await launch(true, {}, (t) => { t.marker.env = { SIZE: '100' }; });
+    await first.save();
+    await first.finish();
+    const before = first.head().expiresAt;
+    advance(week - 60000);
+    let cold;
+    const { update } = catalog;
+    const reader = await launch(false, {}, (t) => {
+      const { runTask } = t.ecs;
+      t.ecs.runTask = async (input) => {
+        advance(61000);
+        t.setTime(before + 1000);
+        cold = await launch();
+        if (refresh !== 'direct') catalog.update = async () => { throw new Error('offline'); };
+        return runTask(input);
+      };
+    });
+    catalog.update = update;
+    reader.stop();
+    assert.equal(reader.row().source.snapshot, 'snap-1');
+    assert.equal(cold.row().source, null);
+    assert.equal((await cold.save()).state, 'pending');
+    assert.equal(snapshots.at(-1).VolumeSize, 50);
+    if (refresh === 'swept') await first.sweep();
+    await cold.finish();
+    assert.equal(first.head().snapshot, 'snap-1', refresh);
+    assert.equal(cold.row().state, 'abandoned');
+    advance(3 * 3600e3);
+    await first.sweep();
+    await first.sweep();
+    assert.equal(first.head().expiresAt, Date.parse(reader.job.github.job.steps[0].started_at) + week);
+    assert.deepEqual(snapshots.map((s) => s.SnapshotId), ['snap-1']);
+    assert.deepEqual([...catalog.items.keys()].sort(), [first.attempt, first.destination, quota]);
+    assert.equal(disks.size, 0);
+  }
+});
+
+test('a sweep can apply a restore and remove its guard during the next selection', async () => {
+  const { launch, catalog, advance, first } = await recordedRestore();
+  advance(3 * 3600e3);
+  const { get } = catalog;
+  catalog.get = async (input) => {
+    const row = await get(input);
+    if (input.Key.pk === first.destination) {
+      catalog.get = get;
+      await first.sweep();
+      await first.sweep();
+    }
+    return row;
+  };
+  const reader = await launch(false);
+  assert.equal(reader.row().source?.snapshot, 'snap-1');
+  assert.equal(reader.row().save, false);
+  assert.equal(catalog.items.get('readers/snap-1').expiresAt, undefined);
+});

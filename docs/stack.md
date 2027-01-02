@@ -1651,8 +1651,12 @@ capacities and architectures use the [service job handoff](#a-service-job).
 3. `VolumeTable` (`<stack>-volumes`) is separate from the waiting line.
    `history/<repository id>/<hash>` hashes the default branch ref,
    architecture, caller workflow path, executing YAML job ID and marker
-   ID together. The launcher reads the history consistently. A failed
-   catalog read gives a cold disk without save authority. An absent or
+   ID together. The launcher reads the history consistently. If a snapshot
+   appears expired, it checks the reader record for a confirmed restore,
+   applies any outstanding refresh and rereads the history. This also
+   catches a sweep that applied the refresh and removed the reader record
+   between reads. A failed lookup or replay gives a cold disk without
+   save authority. An absent or
    expired publication or a confirmed missing snapshot permits a cold
    writer. The attempt keeps the observed generation, including absence,
    independently of the source.
@@ -1766,6 +1770,11 @@ for a token. The token proves identity and cannot establish completion.
 5. Publication atomically compares the destination generation (or
    absence), advances it, resolves the attempt and removes its pending
    membership and quota claim. A competing winner keeps the publication.
+   A writer that started cold on expiry records the old snapshot and
+   observation time. Its transaction also requires that snapshot and
+   checks that neither the history nor the reader record has a deadline
+   past that time. A confirmed restore can therefore supersede a cold
+   save without changing the generation.
    Failed or cancelled jobs and terminal snapshot errors cannot publish.
    Incomplete evidence, including a lost job or a slow snapshot, gets up
    to 30 minutes from the claim, then the publisher abandons it. A repeated
@@ -1797,9 +1806,9 @@ For full conditions see [the built-template tests](../test/template.test.js).
 
 | Execution role | Workspace access |
 |---|---|
-| `LauncherRole` | Describe snapshots. Get history and attempt, put attempt, condition-check history, update readers and refresh history expiry (attributes limited to `pk`, `generation`, `snapshot`, `expiresAt`). Pass the ECS roles as described above. |
+| `LauncherRole` | Describe snapshots. Get history, attempt and readers, put attempt, condition-check history, update readers and refresh history expiry (attributes limited to `pk`, `generation`, `snapshot`, `expiresAt`). Pass the ECS roles as described above. |
 | `VolumeBrokerRole` | Read the App secret, get attempt and quota, transactionally update attempt, pending and quota. Describe only stack-tagged tasks in the runner cluster. EC2 volume and snapshot describe calls require `Resource: "*"`. Create a snapshot from this account and region's workspace disk with stack, purpose and runner tags. Require exactly `ci-runner:stack`, `ci-runner:purpose`, `ci-runner:runner`, `ci-runner:attempt` and `ci-runner:claim` on creation. Tag only during `CreateSnapshot`. No publication or deletion. |
-| `VolumePublisherRole` | Read the App secret, query the table and index for the two unfinished states, get attempt and history, condition-check history and transactionally update attempt, pending, history and quota. Describe snapshots only on EC2. Only its schedule gets the invoke permission. |
+| `VolumePublisherRole` | Read the App secret, query the table and index for the two unfinished states, get attempt and history, condition-check history and readers and transactionally update attempt, pending, history and quota. Describe snapshots only on EC2. Only its schedule gets the invoke permission. |
 | `SweeperRole` | Scan projected cleanup fields, update readers, condition-check attempts, histories and readers. Transactionally update history and quota and delete attempt, pending, quota and reader rows. Describe snapshots. Delete only regional snapshots with this account as owner and all five tag conditions. |
 
 The two new Lambda roles trust Lambda, have the `PowerUserAccess`
@@ -1822,11 +1831,13 @@ source history's expiry to seven days later. The launcher retries a
 transient refresh or reader release twice within its remaining budget.
 If it cannot confirm the refresh, it tries to record the destination,
 generation and latest requested expiry on `readers/<snapshot id>` while
-it still holds the reader. Before stale release the sweeper retries
-that expiry only while it is in the future and the same snapshot and
-generation still need it. A conditional update prevents shortening a
-later expiry or reviving a cleared publication. Failed or uncertain
-launches supply no such evidence.
+it still holds the reader. This record counts immediately, even before
+the next sweep. The launcher and sweeper replay only the original
+deadline while it is in the future and the same snapshot and generation
+still need it. A conditional update prevents shortening a later expiry
+or reviving a cleared publication. A reader alone cannot prove success.
+If an outage prevents both writes, the reader still protects the snapshot
+during launch, but there is no durable evidence to extend retention.
 
 A pending replacement leaves the previous snapshot readable until it
 expires. The sweeper checks expiry, generation and snapshot again and

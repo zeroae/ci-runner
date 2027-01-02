@@ -343,7 +343,7 @@ Resources:
                 Resource: !GetAtt VolumeTable.Arn
                 Condition:
                   ForAllValues:StringLike:
-                    dynamodb:LeadingKeys: ["history/*", "attempt/*"]
+                    dynamodb:LeadingKeys: ["history/*", "attempt/*", "readers/*"]
               - Effect: Allow
                 Action: dynamodb:PutItem
                 Resource: !GetAtt VolumeTable.Arn
@@ -1552,7 +1552,7 @@ Resources:
                 Resource: !GetAtt VolumeTable.Arn
                 Condition:
                   ForAllValues:StringLike:
-                    dynamodb:LeadingKeys: ["history/*"]
+                    dynamodb:LeadingKeys: ["history/*", "readers/*"]
               - Effect: Allow
                 Action: dynamodb:UpdateItem
                 Resource: !GetAtt VolumeTable.Arn

@@ -38,19 +38,30 @@ function createHandler(deps) {
       ExpressionAttributeNames: { '#attempts': 'attempts' },
       ExpressionAttributeValues: { ':attempts': new Set([row.pk]) },
     } });
+    const expired = !reason && row.expired;
     if (!reason) TransactItems.push({
       Update: {
         TableName, Key: { pk: row.destination },
-        ConditionExpression: row.generation === null ? 'attribute_not_exists(pk)' : '#generation = :previous',
+        ConditionExpression: row.generation === null ? 'attribute_not_exists(pk)'
+          : '#generation = :previous' + (expired ? ' AND #snapshot = :old AND expiresAt <= :at' : ''),
         UpdateExpression: 'SET #generation = :next, #snapshot = :snapshot, sizeInGiB = :size, expiresAt = :expiry, repo = :repo',
         ExpressionAttributeNames: { '#generation': 'generation', '#snapshot': 'snapshot' },
         ExpressionAttributeValues: {
           ...(row.generation !== null && { ':previous': row.generation }),
+          ...(expired && { ':old': expired.snapshot, ':at': expired.at }),
           ':next': generation, ':snapshot': row.snapshot, ':size': snapshot.VolumeSize,
           ':expiry': now() + RETENTION_MS, ':repo': row.repo,
         },
       },
     });
+    // A restore can refresh the history or leave its new deadline with
+    // the readers. Only a writer that started cold on expiry needs both.
+    const guardIndex = TransactItems.length;
+    if (expired) TransactItems.push({ ConditionCheck: {
+      TableName, Key: { pk: 'readers/' + expired.snapshot },
+      ConditionExpression: 'attribute_not_exists(expiresAt) OR expiresAt <= :at',
+      ExpressionAttributeValues: { ':at': expired.at },
+    } });
     TransactItems.push(settle(TableName, row));
     try {
       await catalog.transactWrite({ TransactItems });
@@ -60,8 +71,13 @@ function createHandler(deps) {
       const current = await read(row.pk);
       if (current?.claim !== row.claim) return;
       if (current.state === row.state) {
-        if (!reason && ((await read(row.destination))?.generation ?? null) !== row.generation) {
-          return resolve(row, 'superseded');
+        if (!reason) {
+          const head = await read(row.destination);
+          const recorded = expired && error.name === 'TransactionCanceledException'
+            && error.CancellationReasons?.[guardIndex]?.Code === 'ConditionalCheckFailed';
+          if ((head?.generation ?? null) !== row.generation || recorded || (expired && head.expiresAt > expired.at)) {
+            return resolve(row, 'superseded');
+          }
         }
         throw error;
       }

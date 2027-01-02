@@ -318,3 +318,48 @@ test('a sweep retries a confirmed restore at takeover time after the launcher ex
   await sweep();
   assert.deepEqual(await read(destination), { pk: destination, generation: 6 });
 });
+
+test('an expired writer must still see expiry at commit, including a restore recorded on the reader', { skip }, async (t) => {
+  const catalog = await tableFor(t);
+  const read = (pk) => readVolume(catalog, TableName, pk);
+  for (const [i, race] of ['direct', 'recorded', 'expired', 'already recorded'].entries()) {
+    const seed = volumeJob({ catalog, jobId: 'build' + i, job: 600 + i, check: 600 + i });
+    await seed.launch();
+    const { destination } = await read(attemptKey(seed.assignment));
+    const snapshot = 'snap-abc' + i;
+    const head = { pk: destination, snapshot, generation: 5, sizeInGiB: 100, expiresAt: seed.now() };
+    const guard = { pk: 'readers/' + snapshot, readers: new Set([seed.github.job.runner_name]) };
+    const confirmed = { ...guard, destination, generation: 5, expiresAt: seed.now() + 6 * 86400e3 };
+    const put = (Item) => catalog.put({ TableName, Item });
+    await put(head);
+    const warm = race === 'already recorded';
+    await put(warm ? confirmed : guard);
+    const writer = volumeJob({ catalog, writer: true, jobId: 'build' + i, job: 700 + i, check: 700 + i, start: seed.now() + 1000 });
+    writer.ec2.snapshots.set(snapshot, { SnapshotId: snapshot, VolumeSize: 100, State: 'completed', Encrypted: true });
+    await writer.launch();
+    const broker = volumeBroker(writer);
+    assert.equal(broker.disk.Size, warm ? 100 : 50);
+    assert.equal((await read(broker.attempt)).source?.snapshot, warm ? snapshot : undefined);
+    assert.equal((await broker.handler(broker.request())).state, 'pending');
+    Object.assign(writer.github.job, { status: 'completed', conclusion: 'success' });
+    broker.snapshots[0].State = 'completed';
+    const { transactWrite } = catalog;
+    catalog.transactWrite = async (input) => {
+      catalog.transactWrite = transactWrite;
+      if (race === 'direct') await put({ ...head, expiresAt: confirmed.expiresAt });
+      if (race === 'recorded') await put(confirmed);
+      return transactWrite(input);
+    };
+    const publish = require('../functions/volume-publisher.js').createHandler(broker.deps);
+    await publish();
+    const wins = warm || race === 'expired';
+    assert.equal((await read(destination)).snapshot, wins ? 'snap-1' : snapshot, race);
+    if (race === 'recorded') {
+      // The emulator adapter omits cancellation reasons. Let the scheduled
+      // sweep confirm the refresh before the publisher checks again.
+      await require('./volume-sweep.js').volumeSweep(broker, writer.now).sweep();
+      await publish();
+    }
+    assert.equal((await read(broker.attempt)).state, wins ? 'published' : 'abandoned', race);
+  }
+});

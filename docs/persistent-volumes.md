@@ -223,7 +223,9 @@ cold but cannot save. If multiple writers start from the same generation
 (or an empty history), only the first valid publication wins.
 
 One published generation lasts seven days after publication or the last
-successful restore, including a reader's. At 100 histories per repository
+successful restore, including a reader's. If your job starts empty at
+expiry and another job confirms a restore before your save publishes,
+the restored generation wins. At 100 histories per repository
 the broker skips a new history with a warning. Replacements can still save.
 
 ### Checkout and secrets

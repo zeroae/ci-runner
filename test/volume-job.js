@@ -103,7 +103,7 @@ function fakeCatalog() {
         return;
       }
       if (first?.Key.pk.startsWith('history/')) {
-        const [{ Update: expiry }, { ConditionCheck: guard }] = TransactItems;
+        const [{ Update: expiry }, { ConditionCheck: guard } = {}] = TransactItems;
         const head = items.get(expiry.Key.pk);
         const v = expiry.ExpressionAttributeValues;
         if (v[':expiry']) {
@@ -161,13 +161,20 @@ function fakeCatalog() {
       }
       if (v[':result']) {
         const quota = items.get(TransactItems.at(-1).Update.Key.pk);
-        const history = TransactItems.find(({ Update }) => Update.Key.pk.startsWith('history/'))?.Update;
+        const history = TransactItems.find(({ Update }) => Update?.Key.pk.startsWith('history/'))?.Update;
         if (!quota?.[row?.destination]?.has(v[':claim'])) throw conflict();
         if (row?.state !== v[':from'] || row.claim !== v[':claim'] || row.snapshot !== v[':snapshot']) throw conflict();
         if (history) {
           const values = history.ExpressionAttributeValues;
           const head = items.get(history.Key.pk);
           if (Object.hasOwn(values, ':previous') ? head?.generation !== values[':previous'] : head) throw conflict();
+          if (values[':old'] && (head.snapshot !== values[':old'] || head.expiresAt > values[':at'])) throw conflict();
+          const guard = TransactItems.find((op) => op.ConditionCheck)?.ConditionCheck;
+          if (guard && items.get(guard.Key.pk)?.expiresAt > guard.ExpressionAttributeValues[':at']) {
+            throw Object.assign(conflict(), { CancellationReasons: TransactItems.map((op) => ({
+              Code: op.ConditionCheck ? 'ConditionalCheckFailed' : 'None',
+            })) });
+          }
           items.set(history.Key.pk, {
             ...history.Key, generation: values[':next'], snapshot: values[':snapshot'], sizeInGiB: values[':size'],
             repo: values[':repo'], expiresAt: values[':expiry'],

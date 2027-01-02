@@ -243,7 +243,7 @@ test('the launcher records attempts and readers and refreshes only restored hist
   const grants = statements(resource('LauncherRole', built)).filter((s) => /dynamodb:/.test(s) && !/WaitingTable/.test(s));
   assert.deepEqual(grants.map((s) => s.trim().split(/\n +/)), [
     ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
-      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*", "attempt/*"]'],
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*", "attempt/*", "readers/*"]'],
     ['Allow', 'Action: dynamodb:PutItem', 'Resource: !GetAtt VolumeTable.Arn',
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*"]'],
     ['Allow', 'Action: dynamodb:ConditionCheckItem', 'Resource: !GetAtt VolumeTable.Arn',
@@ -603,7 +603,7 @@ test('only the schedule invokes the volume publisher and it can resolve saves wi
     ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "history/*"]'],
     ['Allow', 'Action: dynamodb:ConditionCheckItem', 'Resource: !GetAtt VolumeTable.Arn',
-      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*"]'],
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*", "readers/*"]'],
     ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "history/*", "quota/*"]',
       'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
