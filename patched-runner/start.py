@@ -87,6 +87,16 @@ def prepare_workspace(workspace, layout):
             or sorted(markers[0]['env']) != sorted(workspace['env'])):
         workspace_error('Workspace layout mismatch. Check launcher and patched runner compatibility.')
 
+    # An explicit reader needs only the restore protocol. For any other
+    # marker the launcher must say whether it verified a writer.
+    requested = workspace['env'].get('SAVE', 'true')
+    save = workspace.get('save')
+    writer = (isinstance(save, dict) and (here / 'save.js').is_file()
+              and all(isinstance(save.get(k), str) and save[k] for k in ('attempt', 'stack', 'region', 'role')))
+    if not ((requested == 'false' and 'save' not in workspace)
+            or (requested == 'true' and (save is False or writer))):
+        workspace_error('Workspace save settings mismatch. Check launcher and patched runner compatibility.')
+
     directory = Path(workspace['path'])
     work = Path.cwd() / '_work'
     paths = [work, directory.parent, directory]
@@ -136,7 +146,11 @@ except (KeyError, ValueError, TypeError, OSError, RuntimeError, subprocess.Calle
 files = {name: base64.b64decode(bootstrap[name]) for name in CONFIGURATION}
 files['.assigned-job'] = bootstrap['job'].encode()
 if bootstrap.get('workspace'):
-    # The worker traces the whole assignment, including plain marker values.
+    os.environ.pop('ACTIONS_RUNNER_HOOK_JOB_COMPLETED', None)
+    if bootstrap['workspace'].get('save'):
+        os.environ['ACTIONS_RUNNER_HOOK_JOB_COMPLETED'] = str(here / 'save.js')
+    # Disable the worker's assignment trace as well as task log streaming.
+    os.environ['CI_WORKSPACE_VERSION'] = '2'
     os.environ.pop('ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT', None)
     # The hook can compare marker values without exposing them in SERVICE_LAYOUT.
     files[here / 'workspace.json'] = json.dumps(bootstrap['workspace']).encode()

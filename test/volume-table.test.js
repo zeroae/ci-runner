@@ -74,7 +74,7 @@ async function tableFor(t) {
 
 test('the catalog accepts one runner and a consistent lookup by signed attempt returns its current binding', { skip }, async (t) => {
   const catalog = await tableFor(t);
-  const winner = volumeJob({ catalog });
+  const winner = volumeJob({ writer: true, catalog });
   await winner.launch();
   const stale = volumeJob({ catalog, runner: 78 });
   await stale.launch();
@@ -90,19 +90,19 @@ test('the catalog accepts one runner and a consistent lookup by signed attempt r
 
   await t.test('a concurrent change fences the save, and a receipt makes both keys readable together', async (t) => {
     const { handler, request, snapshots, deps } = volumeBroker(winner);
-    const active = { ...row, save: true };
+    assert.equal(row.save, true);
     const { update } = catalog;
     for (const change of [{ runner_id: 78 }, { runner_name: 'replacement' }, { task: 'replacement' }, { revision: 3 }, { state: 'ended' }]) {
-      await catalog.put({ TableName, Item: active });
+      await catalog.put({ TableName, Item: row });
       catalog.update = async (i) => {
-        await catalog.put({ TableName, Item: { ...active, ...change } });
+        await catalog.put({ TableName, Item: { ...row, ...change } });
         return update(i);
       };
       assert.deepEqual(await handler(request()), { error: 'superseded' });
       assert.equal(snapshots.length, 0);
     }
     catalog.update = update;
-    await catalog.put({ TableName, Item: active });
+    await catalog.put({ TableName, Item: row });
     const result = await handler(request());
     assert.equal(result.state, 'pending', JSON.stringify(result));
     const saved = await readVolume(catalog, TableName, row.pk);
@@ -169,13 +169,13 @@ test('publication compares the launch generation and removes just the resolved w
   const snapshots = [];
   const writers = [];
   for (const n of [1, 2]) {
-    const launch = volumeJob({ catalog, job: 555 + n, check: 987 + n, runner: 77 + n });
+    const launch = volumeJob({ writer: true, catalog, job: 555 + n, check: 987 + n, runner: 77 + n });
     launch.ec2.snapshots.set('snap-old', { SnapshotId: 'snap-old', VolumeSize: 60, State: 'completed', Encrypted: true });
     await launch.launch();
     const broker = volumeBroker(launch, { snapshots, diskId: 'vol-' + n });
     const active = await read(broker.attempt);
     assert.equal(active.source.snapshot, 'snap-old');
-    await catalog.put({ TableName, Item: { ...active, save: true } });
+    assert.equal(active.save, true);
     assert.equal((await broker.handler(broker.request())).state, 'pending');
     Object.assign(launch.github.job, { status: 'completed', conclusion: 'success' });
     writers.push(broker);

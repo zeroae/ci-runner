@@ -208,6 +208,8 @@ test('the launcher gets the stack size ceiling and the role dedicated to ECS vol
   assert.match(resource('WorkspaceMaxGiB', built), /Type: Number\n    Default: 200\n    MinValue: 50\n    MaxValue: 16384/);
   assert.match(resource('LauncherFunction', built), /WORKSPACE_MAX_GIB: !Ref WorkspaceMaxGiB\n/);
   assert.match(resource('LauncherFunction', built), /VOLUME_ROLE_ARN: !GetAtt WorkspaceVolumeRole\.Arn\n/);
+  assert.match(resource('LauncherFunction', built), /BROKER_INVOKER_ROLE_ARN: !GetAtt BrokerInvokerRole\.Arn\n/);
+  assert.match(resource('LauncherFunction', built), /BROKER_REGION: !Ref AWS::Region\n/);
   const role = resource('WorkspaceVolumeRole', built);
   assert.match(role, /Principal: \{ Service: ecs\.amazonaws\.com \}\n +Action: sts:AssumeRole\n +Condition:\n +StringEquals:\n +aws:SourceAccount: !Ref AWS::AccountId/);
   assert.match(role, /ManagedPolicyArns:\n +- arn:aws:iam::aws:policy\/service-role\/AmazonECSInfrastructureRolePolicyForVolumes\s*$/);

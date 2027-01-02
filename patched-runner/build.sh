@@ -20,12 +20,12 @@
 # fails unless the commit and the archives are still those.
 #
 # A version is four files, the x64 archives of the same bytes wherever they overlap:
-#   task.tar.gz        GitHub's x64 archive with our Runner.Listener.dll, plus handoff/
-#                      (start.py and hook.js)
+#   task.tar.gz        GitHub's x64 archive with our listener and worker, plus handoff/
+#                      (start.py, hook.js and save.js)
 #   task-arm64.tar.gz  the same of GitHub's arm64 archive
 #   launcher.tar.gz    only what the listener loads, under bin/, for x64
 #   release.json       the GitHub release they were built from
-# Everything in the archives but our listener and handoff/ is GitHub's own build.
+# Everything else in the archives is GitHub's own build.
 #
 # Environment: GITHUB_TOKEN, optional. GitHub answers more questions an hour with one.
 set -euo pipefail
@@ -37,7 +37,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$(dirname "$here")/build/patched-runner
 src=$out/src
 # Every file of ours that decides what a version holds.
-ours=(listener.patch start.py hook.js build.sh)
+ours=(listener.patch start.py hook.js save.js build.sh)
 # The architectures of a task, as GitHub's archives name them.
 architectures=(x64 arm64)
 
@@ -105,7 +105,7 @@ fetch() { # <architecture>
   sha256sum --quiet -c <<<"$(jq -r --arg arch "$1" '.sha256[$arch]' <<<"$release")  $tgz" >&2 || { rm -f "$tgz"; return 1; }
 }
 
-# What a task of an architecture runs: GitHub's archive with our listener and handoff/.
+# What a task runs: GitHub's archive with our listener, worker and handoff/.
 task_tree() { # <architecture> <directory>
   # Emptied, so that a listener is never the one built for the other architecture.
   rm -rf "$2" "$src/_layout"
@@ -114,9 +114,9 @@ task_tree() { # <architecture> <directory>
   sdk dotnet msbuild dir.proj -t:Build -p:BUILDCONFIG=Release -p:PackageRuntime="linux-$1" -p:RunnerVersion="$RUNNER_VERSION" >&2
   mkdir -p "$2"
   tar -xzf "$out/actions-runner-linux-$1-$RUNNER_VERSION.tar.gz" -C "$2"
-  cp "$src/_layout/bin/Runner.Listener.dll" "$2/bin/"
+  cp "$src/_layout/bin/Runner."{Listener,Worker}.dll "$2/bin/"
   install -D -m 0755 -t "$2/handoff" "$here/start.py"
-  install -m 0644 -t "$2/handoff" "$here/hook.js"
+  install -m 0644 -t "$2/handoff" "$here/hook.js" "$here/save.js"
 }
 
 build() {

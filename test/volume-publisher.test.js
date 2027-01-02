@@ -7,7 +7,7 @@ const { createHandler } = require('../functions/volume-publisher.js');
 
 async function writer({ catalog = fakeCatalog(), snapshots = [], jobs = new Map() } = {}) {
   const n = jobs.size;
-  const t = volumeJob({ catalog, job: 555 + n, check: 987 + n, runner: 77 + n });
+  const t = volumeJob({ writer: true, catalog, job: 555 + n, check: 987 + n, runner: 77 + n });
   for (const snapshot of snapshots) t.ec2.snapshots.set(snapshot.SnapshotId, snapshot);
   await t.launch();
   const broker = volumeBroker(t, { snapshots, diskId: 'vol-' + String(n + 1).padStart(17, '0') });
@@ -15,8 +15,6 @@ async function writer({ catalog = fakeCatalog(), snapshots = [], jobs = new Map(
   const { fetch } = broker.deps;
   broker.deps.fetch = (url, init) => (jobs.get(new URL(url).pathname)?.fetch || fetch)(url, init);
   const { destination } = t.catalog.items.get(broker.attempt);
-  // As in the broker tests, supply save intent until the hook ships.
-  t.catalog.items.get(broker.attempt).save = true;
   const save = () => broker.handler(broker.request());
   const finish = (conclusion = 'success') => Object.assign(t.github.job, { status: 'completed', conclusion });
   const publish = () => createHandler(broker.deps)();

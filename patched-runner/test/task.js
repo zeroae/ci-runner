@@ -11,7 +11,7 @@ function start(bootstrap, layout = [], name = 'app') {
   const root = temp('start-');
   fs.mkdirSync(path.join(root, 'bin'));
   fs.mkdirSync(path.join(root, 'handoff'));
-  for (const file of ['start.py', 'hook.js']) fs.copyFileSync(path.join(__dirname, '..', file), path.join(root, 'handoff', file));
+  for (const file of ['start.py', 'hook.js', 'save.js']) fs.copyFileSync(path.join(__dirname, '..', file), path.join(root, 'handoff', file));
   const workspace = path.join(fs.realpathSync(root), '_work', name, name);
   if (typeof bootstrap === 'function') bootstrap = bootstrap(workspace, root);
   fs.writeFileSync(path.join(root, 'bin', 'Runner.Listener'),
@@ -29,12 +29,12 @@ function start(bootstrap, layout = [], name = 'app') {
   return { ...r, left, root: realRoot, workspace, runner: r.stdout && JSON.parse(r.stdout) };
 }
 
-function prepare({ runner, root, workspace }, services, dir = workspace) {
+function prepare({ runner, root, workspace }, services, dir = workspace, env = {}) {
   const responseFile = path.join(root, 'response');
   fs.writeFileSync(responseFile, '');
   const input = JSON.stringify({ command: 'prepare_job', responseFile, args: { services } });
   const { status, stderr } = spawnSync(process.execPath, [runner.env.ACTIONS_RUNNER_CONTAINER_HOOKS], {
-    input, encoding: 'utf8', env: { ...runner.env, GITHUB_WORKSPACE: dir },
+    input, encoding: 'utf8', env: { ...runner.env, ...env, GITHUB_WORKSPACE: dir },
   });
   const text = fs.readFileSync(responseFile, 'utf8');
   return { status, stderr, response: text && JSON.parse(text) };

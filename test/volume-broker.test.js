@@ -30,13 +30,11 @@ test('only a signed, private org token for this volume broker can identify an at
 });
 
 async function writer() {
-  const t = volumeJob();
+  const t = volumeJob({ writer: true });
   await t.launch();
   const broker = volumeBroker(t);
   const row = t.catalog.items.get(broker.attempt);
-  // The current launcher still requires SAVE: false. Supply the writer's
-  // intent here until the completion hook enables it at launch.
-  row.save = true;
+  assert.equal(row.save, true);
   return { ...t, ...broker, row };
 }
 
@@ -312,10 +310,9 @@ test('the bundled Lambda never lets the SDK retry a lost CreateSnapshot response
 
 test('two jobs can each register a pending save for the same destination', async () => {
   const first = await writer();
-  const second = volumeJob({ catalog: first.catalog, job: 556, check: 988, runner: 78 });
+  const second = volumeJob({ writer: true, catalog: first.catalog, job: 556, check: 988, runner: 78 });
   await second.launch();
   const other = volumeBroker(second, { snapshots: first.snapshots, diskId: 'vol-11111111111111111' });
-  first.catalog.items.get(other.attempt).save = true;
   const [a, b] = await Promise.all([first.handler(first.request()), other.handler(other.request())]);
   assert.equal(a.state, 'pending');
   assert.equal(b.state, 'pending');

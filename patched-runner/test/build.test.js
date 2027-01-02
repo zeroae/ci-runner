@@ -35,6 +35,7 @@ for a; do case $a in -p:PackageRuntime=*) runtime=\${a#*=} ;; esac; done
 [[ -n $runtime && ! -e $(dirname "$0")/no-$runtime ]] || exit 0
 mkdir -p "$src/_layout/bin"
 echo "$(cat "$src/listener.cs") for $runtime" > "$src/_layout/bin/Runner.Listener.dll"
+echo "worker for $runtime" > "$src/_layout/bin/Runner.Worker.dll"
 `;
 
 // GitHub with these releases, the first of them the newest full one.
@@ -44,7 +45,7 @@ function setup(...releases) {
   const here = path.join(dir, 'patched-runner');
   const upstream = path.join(dir, 'upstream');
   for (const d of [bin, here, path.join(upstream, 'src')]) fs.mkdirSync(d, { recursive: true });
-  for (const f of ['build.sh', 'start.py', 'hook.js']) fs.copyFileSync(path.join(FILES, f), path.join(here, f));
+  for (const f of ['build.sh', 'start.py', 'hook.js', 'save.js']) fs.copyFileSync(path.join(FILES, f), path.join(here, f));
   fs.writeFileSync(path.join(here, 'listener.patch'), '--- a/listener.cs\n+++ b/listener.cs\n@@ -1 +1 @@\n-theirs\n+ours\n');
   fs.writeFileSync(path.join(bin, 'curl'), CURL, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'docker'), DOCKER, { mode: 0o755 });
@@ -118,7 +119,7 @@ test('the hash in a version\'s name covers our own files, and not the release', 
   const [newest, older] = ['', '2.339.1'].map((r) => ok(g.build('version', r)).split('-'));
   assert.deepEqual([newest[0], older[0]], ['2.340.0', '2.339.1']);
   assert.equal(newest[1], older[1]);
-  for (const f of ['listener.patch', 'start.py', 'hook.js', 'build.sh']) {
+  for (const f of ['listener.patch', 'start.py', 'hook.js', 'save.js', 'build.sh']) {
     const before = ok(g.build('version'));
     fs.appendFileSync(path.join(g.here, f), '\n');
     assert.notEqual(ok(g.build('version')), before, f);
@@ -136,7 +137,8 @@ test('a version holds a task archive for each architecture and the launcher\'s, 
     assert.equal(inArchive(path.join(dir, f), 'bin/Runner.Listener'), `${arch}\n`, f);
     assert.equal(inArchive(path.join(dir, f), 'bin/Runner.Listener.dll'), `ours for linux-${arch}\n`, f);
     if (f === 'launcher.tar.gz') continue;
-    for (const ours of ['start.py', 'hook.js']) assert.equal(inArchive(path.join(dir, f), `handoff/${ours}`), fs.readFileSync(path.join(FILES, ours), 'utf8'), f);
+    assert.equal(inArchive(path.join(dir, f), 'bin/Runner.Worker.dll'), `worker for linux-${arch}\n`, f);
+    for (const ours of ['start.py', 'hook.js', 'save.js']) assert.equal(inArchive(path.join(dir, f), `handoff/${ours}`), fs.readFileSync(path.join(FILES, ours), 'utf8'), f);
   }
 });
 
@@ -216,7 +218,7 @@ test('a patch that doesn\'t apply, or a test that fails, ends in failure', () =>
 test('it says whether main has changed a file that decides a version since this commit, and nothing else counts', () => {
   const dir = temp('main-');
   const git = { GIT_AUTHOR_NAME: 'x', GIT_AUTHOR_EMAIL: 'x', GIT_COMMITTER_NAME: 'x', GIT_COMMITTER_EMAIL: 'x', GIT_CONFIG_GLOBAL: '/dev/null' };
-  sh(dir, `git init -qb main main; mkdir main/patched-runner; cp ${FILES}/{build.sh,start.py,hook.js,listener.patch,report.js} main/patched-runner; cd main; git add -A; git commit -qm one`, git);
+  sh(dir, `git init -qb main main; mkdir main/patched-runner; cp ${FILES}/{build.sh,start.py,hook.js,save.js,listener.patch,report.js} main/patched-runner; cd main; git add -A; git commit -qm one`, git);
   // As actions/checkout leaves it: one commit, and a head that is on no branch.
   sh(dir, `git clone -q --depth 1 file://${dir}/main run; git -C run checkout -q --detach`, git);
   const outdated = () => spawnSync(path.join(dir, 'run/patched-runner/build.sh'), ['outdated'], { env: { ...process.env, ...git }, encoding: 'utf8' });
@@ -225,7 +227,7 @@ test('it says whether main has changed a file that decides a version since this 
   assert.equal(outdated().status, 3);
   for (const file of ['README.md', 'patched-runner/report.js']) change(file);
   assert.equal(outdated().status, 3);
-  for (const file of ['build.sh', 'start.py', 'hook.js', 'listener.patch']) {
+  for (const file of ['build.sh', 'start.py', 'hook.js', 'save.js', 'listener.patch']) {
     change(`patched-runner/${file}`);
     assert.equal(outdated().status, 0, file);
     sh(path.join(dir, 'main'), 'git revert --no-edit HEAD', git);

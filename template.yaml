@@ -546,6 +546,8 @@ Resources:
           RUNNER_LOG_GROUP: !Ref RunnerTaskLogGroup
           EXECUTION_ROLE_ARN: !GetAtt RunnerExecutionRole.Arn
           VOLUME_ROLE_ARN: !GetAtt WorkspaceVolumeRole.Arn
+          BROKER_INVOKER_ROLE_ARN: !GetAtt BrokerInvokerRole.Arn
+          BROKER_REGION: !Ref AWS::Region
           WORKSPACE_MAX_GIB: !Ref WorkspaceMaxGiB
       Code:
         ZipFile: |

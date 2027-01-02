@@ -17,6 +17,7 @@ const env = {
   GITHUB_ORG: 'zeroae', RUNNER_GROUP: 'ci-runner', STACK_NAME: 'ci-runner', CLUSTER: 'ci-runner',
   FARGATE_VCPU_CAP: '24', FARGATE_SPOT_VCPU_CAP: '24', SUBNET_IDS: 'subnet-a', SUBNET_AZ_IDS: 'use1-az1',
   VOLUME_TABLE: 'ci-runner-volumes', WORKSPACE_MAX_GIB: '200', VOLUME_ROLE_ARN: 'arn:volume-role',
+  BROKER_INVOKER_ROLE_ARN: 'arn:aws:iam::123456789012:role/PowerUserPB-ci-runner-broker-invoker', BROKER_REGION: 'us-east-1',
   RUNNER_IMAGE: 'runner:latest', RUNNER_LOG_GROUP: '/ecs/runner', EXECUTION_ROLE_ARN: 'arn:exec', PATH: process.env.PATH,
 };
 
@@ -123,7 +124,7 @@ function fakeCatalog() {
   };
 }
 
-function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, branch = 'main', arch = 'x64',
+function volumeJob({ catalog = fakeCatalog(), writer = false, repo = 'zeroae/app', id = 123, branch = 'main', arch = 'x64',
   capacity = 'ci-fargate', cpu = 2, workflow = 'build.yml', jobId = 'compile', markerId = 'disk',
   runId = 444, attempt = 2, job = 555, check = 987, runner = 77, sha = 'a'.repeat(40) } = {}) {
   const tmp = temp('volume-');
@@ -150,7 +151,8 @@ function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, bra
     event_ref: ref, after: sha, default_branch: branch,
   };
   const name = repo.split('/')[1];
-  const marker = { id: markerId, image: 'zeroae/volume:v1', workspaceVersion: 2, settings: [], ports: [], env: { SAVE: 'false' },
+  const marker = { id: markerId, image: 'zeroae/volume:v1', workspaceVersion: 2, settings: [], ports: [],
+    ...(writer ? { oidc: true } : { env: { SAVE: 'false' } }),
     workspace: `/home/runner/_work/${name}/${name}` };
   const plan = { seen, report: { assignment, services: [marker] }, job: JSON.stringify({
     variables: { 'system.github.token': { value: 'ghs_assignment' } }, other: 'raw-assignment',

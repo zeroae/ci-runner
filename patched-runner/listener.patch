@@ -1,9 +1,9 @@
 diff --git a/src/Runner.Listener/Handoff.cs b/src/Runner.Listener/Handoff.cs
 new file mode 100644
-index 0000000..0903906
+index 0000000..da0eccf
 --- /dev/null
 +++ b/src/Runner.Listener/Handoff.cs
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,299 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -103,7 +103,7 @@ index 0000000..0903906
 +                    ?? new List<KeyValuePair<string, Pipelines.JobContainer>>();
 +                var workspace = contexts["github"].AssertDictionary("github")["workspace"].AssertString("workspace").Value;
 +                var assignment = services.Any(x => x.Value?.Image == "zeroae/volume:v1") ? Assignment(contexts) : null;
-+                return Report(container, services.Where(x => x.Value != null).Select(x => Describe(x.Key, x.Value, workspace)), null, assignment);
++                return Report(container, services.Where(x => x.Value != null).Select(x => Describe(x.Key, x.Value, workspace, message)), null, assignment);
 +            }
 +            catch (Exception ex)
 +            {
@@ -170,7 +170,7 @@ index 0000000..0903906
 +
 +        // A setting the service doesn't set is left out: a launcher refuses each one it doesn't know.
 +        // `settings` names what is set but not given here.
-+        private static object Describe(string id, Pipelines.JobContainer service, string workspace)
++        private static object Describe(string id, Pipelines.JobContainer service, string workspace, Pipelines.AgentJobRequestMessage message)
 +        {
 +            var result = new Dictionary<string, object>
 +            {
@@ -189,6 +189,17 @@ index 0000000..0903906
 +                }
 +                result["workspaceVersion"] = 2;
 +                result["workspace"] = workspace;
++                if (service.Environment == null || !service.Environment.TryGetValue("SAVE", out var save) || save != "false")
++                {
++                    // ScriptHandler exposes these two values to hooks only with id-token: write.
++                    // Report just the permission so the launcher can refuse a verified writer
++                    // before even an always() step can run. Older launchers reject this field.
++                    var connection = message.Resources.Endpoints.Single(x =>
++                        string.Equals(x.Name, WellKnownServiceEndpointNames.SystemVssConnection, StringComparison.OrdinalIgnoreCase));
++                    result["oidc"] = connection.Data.TryGetValue("GenerateIdTokenUrl", out var url) && !string.IsNullOrEmpty(url)
++                        && connection.Authorization?.Parameters.TryGetValue(EndpointAuthorizationParameters.AccessToken, out var token) == true
++                        && !string.IsNullOrEmpty(token);
++                }
 +            }
 +            if (service.Environment?.Count > 0) { result["env"] = service.Environment; }
 +            if (!string.IsNullOrEmpty(service.Options)) { result["options"] = service.Options; }
@@ -485,12 +496,49 @@ index a3693f8..9d33314 100644
                                  if (completeTask == jobDispatcher.RunOnceJobCompleted.Task)
                                  {
                                      runOnceJobCompleted = true;
+diff --git a/src/Runner.Worker/Worker.cs b/src/Runner.Worker/Worker.cs
+index 5d808ee..62dad30 100644
+--- a/src/Runner.Worker/Worker.cs
++++ b/src/Runner.Worker/Worker.cs
+@@ -66,6 +66,9 @@ namespace GitHub.Runner.Worker
+                     Trace.Info("Message received.");
+                     ArgUtil.Equal(MessageType.NewJobRequest, channelMessage.MessageType, nameof(channelMessage.MessageType));
+                     ArgUtil.NotNullOrEmpty(channelMessage.Body, nameof(channelMessage.Body));
++                    // The assignment includes private marker values. Keep it out of
++                    // local diagnostics too, including any uploaded debug archive.
++                    var workspace = Environment.GetEnvironmentVariable("CI_WORKSPACE_VERSION") == "2";
+                     Pipelines.AgentJobRequestMessage jobMessage = null;
+                     try
+                     {
+@@ -73,6 +76,10 @@ namespace GitHub.Runner.Worker
+                     }
+                     catch (JsonReaderException ex)
+                     {
++                        if (workspace)
++                        {
++                            throw new InvalidOperationException("Could not read the workspace job assignment.");
++                        }
+                         if (channelMessage.Body.Length > ex.LinePosition + 10)
+                         {
+                             var errorChunk = channelMessage.Body.Substring(ex.LinePosition - 10, 20);
+@@ -98,7 +105,10 @@ namespace GitHub.Runner.Worker
+                     SetCulture(jobMessage);
+
+                     // Start the job.
+-                    Trace.Info($"Job message:{Environment.NewLine} {StringUtil.ConvertToJson(jobMessage)}");
++                    if (!workspace)
++                    {
++                        Trace.Info($"Job message:{Environment.NewLine} {StringUtil.ConvertToJson(jobMessage)}");
++                    }
+                     Task<TaskResult> jobRunnerTask = jobRunner.RunAsync(jobMessage, jobRequestCancellationToken.Token);
+
+                     // Start listening for a cancel message from the channel.
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..4dc567b
+index 0000000..38c7953
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,752 @@
+@@ -0,0 +1,774 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -576,6 +624,28 @@ index 0000000..4dc567b
 +                Assert.Equal("/home/runner/_work/example/example", (string)marker["workspace"]);
 +                Assert.Equal("false", (string)marker["env"]["SAVE"]);
 +            }
++        }
++
++        [Theory]
++        [InlineData(true)]
++        [InlineData(false)]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AVolumeReportsWhetherTheWorkerCanRequestAnIdToken(bool allowed)
++        {
++            Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", "2");
++            var message = JobMessage(Map(("disk", Map(("image", Text("zeroae/volume:v1"))))));
++            if (allowed)
++            {
++                message.Resources.Endpoints.Single().Data["GenerateIdTokenUrl"] = "https://private.example/id";
++            }
++
++            var report = await ReportAsync(message);
++            var marker = Assert.Single(report["services"]);
++            Assert.Equal(allowed, (bool?)marker["oidc"]);
++            Assert.Null(marker["env"]);
++            Assert.DoesNotContain("private.example", report.ToString());
++            Assert.DoesNotContain("eyJ", report.ToString());
 +        }
 +
 +        [Fact]
@@ -1243,3 +1313,41 @@ index 0000000..4dc567b
 +        }
 +    }
 +}
+diff --git a/src/Test/L0/Worker/WorkerL0.cs b/src/Test/L0/Worker/WorkerL0.cs
+index 28444ba..0dd3459 100644
+--- a/src/Test/L0/Worker/WorkerL0.cs
++++ b/src/Test/L0/Worker/WorkerL0.cs
+@@ -78,10 +78,12 @@ namespace GitHub.Runner.Common.Tests.Worker
+             return new JobCancelMessage(jobId, TimeSpan.FromSeconds(0));
+         }
+
+-        [Fact]
++        [Theory]
++        [InlineData(null)]
++        [InlineData("2")]
+         [Trait("Level", "L0")]
+         [Trait("Category", "Worker")]
+-        public async void DispatchRunNewJob()
++        public async Task DispatchRunNewJob(string workspaceVersion)
+         {
+             //Arrange
+             using (var hc = new TestHostContext(this))
+@@ -121,7 +123,17 @@ namespace GitHub.Runner.Common.Tests.Worker
+                     .Returns(Task.FromResult<TaskResult>(TaskResult.Succeeded));
+
+                 //Act
+-                await worker.RunAsync(pipeIn: "1", pipeOut: "2");
++                Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", workspaceVersion);
++                try
++                {
++                    await worker.RunAsync(pipeIn: "1", pipeOut: "2");
++                }
++                finally
++                {
++                    Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", null);
++                }
++                var trace = System.IO.File.ReadAllText(hc.TraceFileName);
++                Assert.Equal(workspaceVersion == null, trace.Contains("job1"));
+
+                 //Assert
+                 _processChannel.Verify(x => x.StartClient("1", "2"), Times.Once());

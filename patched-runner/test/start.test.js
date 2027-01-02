@@ -28,7 +28,10 @@ function startWithDisk(layout = [marker]) {
 }
 
 test('only a job with a volume marker disables the image flag that prints the assignment to the task log', () => {
-  assert.equal(startWithDisk().runner.env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, undefined);
+  const { env } = startWithDisk().runner;
+  assert.equal(env.CI_WORKSPACE_VERSION, '2');
+  assert.equal(env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, undefined);
+  assert.equal(start(secret(whole), [cache]).runner.env.CI_WORKSPACE_VERSION, undefined);
   assert.equal(startWithDisk([cache, marker]).runner.env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, undefined);
   assert.equal(start(secret(whole), [cache]).runner.env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, '1');
 });

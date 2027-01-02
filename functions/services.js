@@ -89,12 +89,20 @@ const STACK_TAGS = ['ci-runner:stack', 'ci-runner:runner', 'ci-runner:repo', 'ci
 // environment a step can read in /proc. That is why the image's wrapper
 // (ci-runner-idle-exit) runs only on the side, without the secret, to cap
 // cargo's jobs, and why the task has no init process.
-const START = [
+const startCommand = (marker) => [
   'cd /home/runner',
   'env -u WORKER_BOOTSTRAP /usr/local/bin/ci-runner-idle-exit true',
   'url=$(printf %s "$WORKER_BOOTSTRAP" | base64 -d | gunzip | jq -r .archive)',
   'rm -rf bin externals',
-  'curl -fsSL --retry 3 "$url" | tar -xzf -',
+  // The signed link also contains a session token. Feed curl its config
+  // on stdin. Check the archive ahead of start.py, since a restore-only
+  // version would accept the workspace and ignore the save instruction.
+  ...(marker ? [
+    'curl -fsSL --retry 3 --config - <<<"url = $url" | tar -xzf -',
+    'if [[ ! -r handoff/save.js ]]; then',
+    '  printf %s "$WORKER_BOOTSTRAP" | base64 -d | gunzip | jq -e ".workspace.save == null" >/dev/null || exit 78',
+    'fi',
+  ] : ['curl -fsSL --retry 3 "$url" | tar -xzf -']),
   'exec handoff/start.py',
 ].join('\n');
 
@@ -267,7 +275,7 @@ function layoutOf({ services: declaration, container, error }) {
 
 // The workspace path comes from the patched listener's github.workspace. A version
 // that omits it also lacks the task-side checks, so never guess a path for it.
-function markerProblem({ id, image, ports, settings, env: values = {}, workspaceVersion, workspace, ...other }, repo, sizeInGiB, limit) {
+function markerProblem({ id, image, ports, settings, env: values = {}, workspaceVersion, workspace, oidc, ...other }, repo, sizeInGiB, limit) {
   const name = repo.split('/')[1];
   if (workspaceVersion !== 2 || !/^[\w.-]+$/.test(name) || name === '.' || name === '..' || workspace !== `/home/runner/_work/${name}/${name}`) {
     return 'The patched runner did not report the expected workspace. Check that the launcher and patched runner both support workspace disks.';
@@ -277,7 +285,11 @@ function markerProblem({ id, image, ports, settings, env: values = {}, workspace
   if (field) return `The volume marker does not support ${field}.`;
   const extra = Object.keys(values).find((key) => !['SAVE', 'SIZE'].includes(key));
   if (extra !== undefined) return `The volume marker does not support env${/^[\w.-]+$/.test(extra) ? '.' + extra : ' with this variable name'}.`;
-  if (values.SAVE !== 'false') return 'Set SAVE to false on the volume marker. Saving is not supported yet.';
+  if (!['true', 'false', undefined].includes(values.SAVE)) return 'Set SAVE to true or false on the volume marker.';
+  // A restore-only v2 listener would pair us with a task that cannot save.
+  if (values.SAVE !== 'false' && typeof oidc !== 'boolean') {
+    return 'This patched runner does not support saving a workspace. Ask the CI runner operator to update it.';
+  }
   if (!(sizeInGiB >= 1 && sizeInGiB <= Number(limit))) return `The volume marker needs SIZE in whole GiB from 1 to ${limit}.`;
 }
 
@@ -776,7 +788,7 @@ function jobTemplate(name, version, { declaration, services, marker }, { arch, r
         ...(disks.length && { Volumes: disks }),
         ContainerDefinitions: [
           { Name: RUNNER, Image: env.RUNNER_IMAGE, Essential: true, LogConfiguration,
-            EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', START],
+            EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', startCommand(marker)],
             ...(runnerMounts.length && { MountPoints: runnerMounts }),
             Environment: [
               { Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) },
@@ -917,10 +929,14 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
       // from. If the assignment has none, that is empty for them too.
       token: () => readReport('job').variables?.['system.github.token']?.value,
       // The runner's entry of the job's secret, as start.py reads it, with the task's archive.
-      bootstrap: (archive, { marker, sizeInGiB }, source) => gzipSync(JSON.stringify({
+      bootstrap: (archive, { marker, sizeInGiB }, { source, writer } = {}) => gzipSync(JSON.stringify({
         job: fs.readFileSync(path.join(files, 'job'), 'utf8'), archive,
         workspace: marker && {
-          version: marker.workspaceVersion, path: marker.workspace, env: marker.env, restore: !!source,
+          version: marker.workspaceVersion, path: marker.workspace, env: marker.env ?? {}, restore: !!source,
+          // An opted-out reader still works with a restore-only v2 task.
+          ...(marker.env?.SAVE !== 'false' && { save: writer ? {
+            attempt: writer, role: env.BROKER_INVOKER_ROLE_ARN, region: env.BROKER_REGION, stack: env.STACK_NAME,
+          } : false }),
           ...(source && { sizeInGiB, rename: source.rename }),
         },
         ...Object.fromEntries(CONFIGURATION.map((f) => [f, fs.readFileSync(path.join(root, f), 'base64')])),
@@ -1319,7 +1335,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
       }
       // Before the stack is made: it may be too large.
       const link = await s3.link(runner.archive, LINK_SECONDS);
-      const bootstrap = () => secretOf(held.bootstrap(link, layout, volume?.source), services);
+      const bootstrap = () => secretOf(held.bootstrap(link, layout, volume), services);
       const secret = bootstrap();
       const stack = await createJobStack(stackName, version, layout, timed);
       const taskRequest = { ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName };

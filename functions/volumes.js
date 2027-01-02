@@ -92,8 +92,12 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
   const github = await launch.readWorkflow(callMs()).catch(() => ({}));
   const destination = job.head_branch === evidence.default_branch ? destinationOf(row, evidence, assignment, marker, github) : null;
   const eligible = !!destination;
+  const save = eligible && marker.env?.SAVE !== 'false';
+  if (save && !marker.oidc) {
+    throw new Error('To save this workspace, grant id-token: write to the job or set SAVE to false on the volume marker.');
+  }
   Object.assign(row, {
-    eligible, save: eligible && marker.env?.SAVE !== 'false', destination,
+    eligible, save, destination,
     ...(eligible && { event_name: 'push', ref: assignment.ref, default_branch: evidence.default_branch }),
     task: null, state: 'launching', revision: 0,
   });
@@ -156,6 +160,7 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
   }
   return {
     get source() { return row.source; },
+    writer: row.save && row.pk,
     release: () => releaseReader(catalog, table, row.source.snapshot, name, callMs()),
     async startColdIfMissing() {
       const source = row.source;
