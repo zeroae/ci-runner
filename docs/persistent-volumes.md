@@ -2,8 +2,8 @@
 
 **Proposed for v1.** The current launcher treats `zeroae/volume:v1` as an
 ordinary image. Use this guide once the stack and patched runner support
-the marker. The [proof plan](persistent-volume-proof.md) tracks what still
-needs a live test.
+the marker. The [proof results](persistent-volume-proof.md) cover private
+GitHub jobs on Fargate and identify the remaining integration checks.
 
 Use a persistent volume when a fresh checkout would throw away useful
 work, such as a compiler's incremental build directory. Each job gets
@@ -87,10 +87,10 @@ stable name. Change the path on the right to move the directory without
 losing the files. A new name starts empty. Removing a mapping leaves its
 data in the snapshot. Use a fresh `KEY` to start over.
 
-In the [private GitHub prototype](persistent-volume-proof.md#private-github-checkout-results),
+In the [Fargate proof](persistent-volume-proof.md#github-jobs-on-fargate),
 the patched listener and worker agreed on the value of
-`${{ github.workspace }}` inside this declaration. The Fargate check is
-still outstanding.
+`${{ github.workspace }}` in this declaration. A fresh task recovered
+both directories before and after private checkout on arm64 and x64.
 
 Use one marker per job. Destinations must be writable and cannot overlap.
 Choose the workspace, `/home/runner/.cache`, `/home/runner/.npm`,
@@ -176,6 +176,9 @@ is good enough. In the [Fargate build experiment](persistent-volume-proof.md#is-
 even the fastest save took 35.8 seconds. A ready snapshot saved about
 5 seconds on arm64 and 17 seconds on x64 for that small project. Only
 the time left when the next job arrives counts against those savings.
+In the [two-job proof](persistent-volume-proof.md#can-the-completion-hook-register-a-pending-save-in-time),
+one snapshot was ready by the time the next job checked. Another job
+waited about 18 seconds for its predecessor's save.
 
 Parallel jobs can start from the same generation. The first successful
 publication wins. The other job's files are discarded without changing

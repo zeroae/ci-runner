@@ -1548,10 +1548,11 @@ runbook says what they mean to the owner.
 
 The [workflow guide](persistent-volumes.md) describes a proposal. The
 current launcher would try to start the marker as a service container.
-The [prototype](persistent-volume-proof.md) tested checkout and the
-completion hook on local GitHub runners and measured snapshot timing on
-standalone Fargate tasks. Their integration through the launcher and
-volume broker remains untested.
+The [integrated proof](persistent-volume-proof.md#can-the-completion-hook-register-a-pending-save-in-time)
+ran the service launcher locally and used real GitHub jobs, STS, a
+temporary Lambda broker, DynamoDB and EBS on Fargate. It verified the
+handoff and publication rules. The shared webhook, queue, publisher and
+IAM migration still need a deployment test.
 
 1. During [the service job handoff](#a-service-job), recognize one
    [volume marker](adr/0000-001-volume-marker-and-ebs-snapshots.md) in

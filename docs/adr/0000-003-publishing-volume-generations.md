@@ -6,6 +6,8 @@ Two jobs can build from the same [persistent volume](0000-001-volume-marker-and-
 
 For example, two jobs restore generation 42. Once one publishes generation 43, the other discards its snapshot and keeps its job result. The same rule applies when the destination was empty, including the first two builds of a branch that both inherited a snapshot from the default branch. Neither can update the default branch's copy.
 
+In the [concurrent writer proof](../persistent-volume-proof.md#which-saves-can-publish), both GitHub jobs succeeded and both snapshots completed. DynamoDB accepted one conditional update and refused the other. Failed and cancelled writers also obtained valid receipts, which is why the publisher must independently verify the final GitHub result.
+
 ## Saving and waiting
 
 The marker's `env.SAVE` defaults to `true`. Only a successful job with permission to publish may save. A failed or cancelled job, or one lost to a Spot reclaim, never advances the generation. With `SAVE: false` a job can still change its private copy, and those changes end with the job. A job that requests a save and is eligible to publish [requires `id-token: write` at setup](0000-004-shared-broker-invoker-role.md).

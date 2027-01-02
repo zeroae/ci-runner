@@ -18,6 +18,8 @@ The completion hook requests a snapshot of the job's own volume. The broker matc
 
 Any step with the permission can request a token. The token identifies the job but cannot prove the job has finished. [Publication](0000-003-publishing-volume-generations.md) requires both a completed snapshot and GitHub's confirmation that the same job attempt succeeded.
 
+The [integrated proof](../persistent-volume-proof.md#can-the-completion-hook-register-a-pending-save-in-time) used the artifact broker's verifier in a temporary volume Lambda. A role scoped to the canary branch allowed only that invocation. The proof exercised both token audiences and the job-to-task binding. The shared role and artifact migration still need a deployment test.
+
 ## Migration
 
 The [current IAM rule](../../CODING_STANDARDS.md#iam) and its tests allow a job to invoke only the artifact broker. They must change with the role. Keep the artifact broker's execution role and function name unchanged.

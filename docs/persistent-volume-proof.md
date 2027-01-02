@@ -1,11 +1,12 @@
 # Prove persistent volumes on Fargate
 
-**A ready snapshot saved time. Waiting for a new one cost more than
-rebuilding this project.** The [throwaway prototype](https://github.com/zeroae/ci-runner/tree/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes)
-on `prototype/fargate-persistent-volumes` ran real GitHub jobs on local
-Linux arm64 Docker runners and a separate [EBS benchmark](#is-an-incremental-build-faster-after-waiting-for-ebs)
-on Fargate. The [workflow guide](persistent-volumes.md) describes the
-proposed contract. The shared stack is unchanged.
+**The end-to-end proof passed on arm64 and x64.** A private GitHub job
+saved its workspace and registry together. Its successor in the same
+concurrency group restored both on a fresh Fargate task. The
+[prototype](https://github.com/zeroae/ci-runner/blob/1a593d7db0f516204fe00b4124b3d433a613c787/scripts/prototype-volumes/README.md)
+on `prototype/fargate-persistent-volumes` used a local copy of the service
+launcher and a temporary AWS broker. The [workflow guide](persistent-volumes.md)
+is still a proposal. The shared stack is unchanged.
 
 Keep prototype code on a separate branch. Use a private scratch repository,
 disposable files and isolated storage. Follow the [live proof procedure](runbook.md#proving-a-change-live)
@@ -72,55 +73,94 @@ check the link and file separately. Without a usable `.git`, checkout can
 For the last row run the [directory check](persistent-volumes.md#keep-only-a-build-directory)
 from `src`. Repeat with a new workspace linked to the same storage.
 
-### Still to prove on Fargate
+### GitHub jobs on Fargate
 
-The standalone tasks restored both directories from one disk. The
-remaining checks exercise GitHub jobs through the launcher.
+The service launcher ran locally with patched runner
+`2.339.1-0824243c8bda`. It accepted real GitHub assignments, evaluated
+the marker, created a job stack, handed the assignment to the worker and
+renewed it through startup. Each On-Demand task had 2 vCPUs, 8 GiB and
+a new encrypted 50 GiB gp3 disk. The marker added no container. The
+listener and worker agreed on the expanded `${{ github.workspace }}`.
+The checks compared the working directory, ownership, link types and
+saved files before and after private checkout v6. After checkout the
+worker also verified the requested commit.
 
-- Repeat the guide's two builds and the `src`/`target` case on a fresh task
-  each time. Check the actual commit, file ownership, working directory,
-  writes through each link and restored bytes on both architectures.
-- Compare the launcher's and worker's evaluations of `${{ github.workspace }}`
-  in `services.*.volumes`. Restore the checkout and a second directory from
-  one snapshot. Move one mapping, then add a new name. Verify the old files
-  follow their name and the new directory starts empty.
-- Try a marker alone and beside a service using the same directory name.
-  Confirm the service gets only its ordinary job volume. Exercise invalid
-  paths and overlapping destinations before any build step runs.
+- On both architectures, mounting the workspace parent kept the checkout
+  and a registry. Mounting separately kept `target` and the registry while
+  checkout cleaned `src`.
+- On arm64 the marker alone kept the workspace. Adding a registry gave
+  the next job an empty registry and the previous workspace. Moving the
+  registry from `.cargo/registry` to `.cache/build` kept its file. A new
+  name started empty. A Redis sidecar's ordinary volume named `registry`
+  and the saved directory could not see each other's test files.
 
 ## Can the completion hook register a pending save in time?
 
-**Yes for a local acknowledgement.** GitHub ran the completion hook after
-checkout cleanup. It flushed writes, obtained signed tokens for both
-`sts.amazonaws.com` and `ci-runner-volumes` and waited for the controller.
-The signed repository, run, attempt and `check_run_id` matched the API
-job for this runner, including both matrix jobs and their rerun. During
-the first implicit workspace save, GitHub still reported the writer in
-progress and its sibling pending in the same concurrency group.
+**Yes.** The hook ran after checkout cleanup. It flushed the disk, used
+one GitHub OIDC token with STS to assume a temporary invocation role, and
+sent another token for `ci-runner-volumes` to Lambda. The broker verified
+the signature, audience, private repository, owner, branch and commit.
+The signed repository, run, attempt and check-run IDs selected the
+launcher's record. That record and ECS determined the disk. No job
+received a task role or supplied a volume ID.
 
-Failed and cancelled jobs also obtained valid tokens. **Keep the
-independent GitHub success check.** Without `id-token: write`, the writer
-failed setup and `SAVE: 'false'` ran successfully. The controller held
-the copy in memory. The Fargate probe requested real snapshots from a
-separate controller. The hook still needs to exercise STS exchange and
-receive a durable acknowledgement from the volume broker.
+The broker claimed the attempt, called `CreateSnapshot` and wrote its
+snapshot ID to DynamoDB before returning. The controller independently
+read this record while GitHub still showed the writer in progress and
+its sibling pending. The hook paused four seconds after acknowledgement
+to allow observation, then repeated the request. Every retry returned
+the same receipt. The second job checked the pending record while the
+listener held its assignment.
 
-### Still to prove with a broker
+Across the [18 job records](https://github.com/zeroae/ci-runner/blob/1a593d7db0f516204fe00b4124b3d433a613c787/scripts/prototype-volumes/e2e.csv)
+from 2027-01-02 UTC, 16 jobs requested saves. From flush to the first
+receipt took 3.67–5.91 s (median 5.03 s) including OIDC, STS, the AWS CLI,
+Lambda and DynamoDB. The observation pause and retry came afterward.
 
-Record the order of the last write, flush, snapshot request, durable
-acknowledgement, GitHub completion and next job's restore decision in the
-same concurrency group. The next launcher must be able to see the save
-even if EBS is still working. Check duplicate requests, a failed job and
-cancellation. No failed attempt may publish or advance the generation.
-Verify missing OIDC permission fails setup only for a permitted writer
-with saving enabled. Repeat with `SAVE: 'false'` and no permission.
+| Whole workspace | Flush to receipt | First snapshot | State at next lookup | Wait to publication |
+|---|---:|---:|---|---:|
+| arm64 | 4.80 s | 70.51 s | Completed | 0.06 s |
+| x64 | 5.91 s | 90.93 s | Pending | 17.63 s |
+
+The wait starts after checking GitHub's final result. Time spent waiting
+for GitHub to schedule the next job can overlap EBS work. Both full
+workspace trials and the arm64 selective trial looked up the prior job's
+key. Later trials used a consistent scan of the destination's dedicated
+table. A reader without OIDC and with `SAVE: 'false'` found a pending
+snapshot, waited 51.49 s, restored both files and left generation 1
+unchanged. A writer missing OIDC failed setup before checkout.
+
+### Which saves can publish?
+
+**Require independent GitHub success, EBS completion and a conditional
+generation update.** Failed and cancelled jobs each received a valid
+receipt. Neither published. In the x64 concurrency test both jobs
+built from generation 0 and succeeded. Both snapshots completed. The
+first conditional update won and DynamoDB rejected the second, leaving
+the winner at generation 1. With serialization and waiting, both whole-workspace
+pairs advanced from 0 to 1 to 2.
+
+The local controller checked the GitHub runner ID and job attempt
+again before publishing. Its table, fixture paths, explicit canary label
+and branch-only invocation role are specific to the experiment. The
+shared webhook, queue, launcher deployment and artifact role migration
+were outside the proof.
+
+Four earlier attempts exposed problems in the harness. The listener
+could accept a job before the GitHub API showed its runner ID. The
+container entrypoint needed to preserve Bash's `-c` argument. ECS launch
+tokens needed to be unique across runs, and the Redis health check
+needed a five-second minimum interval. The results above include the
+completed cases after those fixes. Across all attempts we stopped 21
+tasks and removed 18 snapshots and 36 temporary stacks.
 
 ## Is an incremental build faster after waiting for EBS?
 
 **Keep `WAIT_FOR_SNAPSHOT` off by default.** For an unchanged build,
 a ready snapshot saved 4.9 s on arm64 and 16.6 s on x64 compared with
-using no volume. Even the fastest save took 35.8 s. Wait when freshness
-matters or when the build time saved exceeds the *remaining* wait.
+using no volume. Even the fastest save in this benchmark took 35.8 s.
+Wait when freshness matters or when the build time saved exceeds the
+*remaining* wait.
 
 We repeated the [local Zstandard 1.5.7 build](https://github.com/zeroae/ci-runner/blob/3f66cd87e5ec53cc99183adb810863b7b766b90e/scripts/prototype-volumes/local.csv)
 on 20 standalone Fargate On-Demand tasks in us-east-1 on 2027-01-02 UTC.
@@ -142,9 +182,10 @@ each edit recompiled one. All 20 tasks produced identical compressed bytes.
 The first four rows run from ECS task creation through checkout, build,
 output verification and disk flush. The estimate adds each trial's
 observed wait for the first snapshot to its unchanged task time. It
-assumes the next job arrives immediately. GitHub scheduling and broker
-latency remain unmeasured. The actual pairs, from creating the first EBS
-task through flushing the unchanged restore, took 158.0–158.6 s on arm64
+assumes the next job arrives immediately. This benchmark excludes GitHub
+scheduling and [broker latency](#can-the-completion-hook-register-a-pending-save-in-time).
+The actual pairs, from creating the first EBS task through flushing
+the unchanged restore, took 158.0–158.6 s on arm64
 and 168.4–171.3 s on x64 including controller delays and task handoff.
 
 ### Saving the disk
@@ -173,15 +214,15 @@ accepted deletion. Keep cleanup separate from the decision to restore.
 See the [trial data](https://github.com/zeroae/ci-runner/blob/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes/live.csv)
 and [measurement procedure](https://github.com/zeroae/ci-runner/blob/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes/README.md#reading-the-measurements).
 
-### Still to prove with concurrent GitHub jobs
+### Remaining integration checks
 
-Run two writers from one generation and check that only one publishes.
-Repeat with [concurrency and waiting](persistent-volumes.md#waiting-for-a-save).
-Verify the waiting job restores the winner, a terminal snapshot failure
-preserves the previous generation and an expired wait fails setup. Check
-that a launch retry can finish restoring its selected snapshot after a
-replacement publishes. Account for all test tasks, volumes and snapshots
-and remove the disposable resources once no readers remain.
+The production implementation needs lookup by destination, an independent
+publisher, and recovery after interruption between claiming the request,
+creating a snapshot and recording its ID. Test terminal EBS errors and
+expired waits, protecting a selected snapshot through a capacity retry,
+and cleanup with active readers. Exercise invalid and overlapping paths
+through the deployed launcher. Repeat the canary through the shared
+webhook and queue during the [role migration](runbook.md#proposed-broker-role-migration).
 
 ## Documentation deliverables
 
