@@ -14,6 +14,8 @@ const { unpack } = require('./unpack.js');
 const RUNNER = 'runner';
 const MARKER = 'zeroae/volume:v1';
 const WORKSPACE = 'workspace';
+// handoff/start.py exits with EX_CONFIG only when preparing the workspace fails.
+const WORKSPACE_ERROR = 78;
 // The container that makes the volumes writable, in a job that has any, before the
 // services that mount them start. No service can have its name: a service's id, by
 // GitHub's rule, starts with a letter or _.
@@ -349,12 +351,12 @@ const BY_SIGNAL = [137, 143];
 
 // Why the volumes could not be opened, or nothing. If the task is ending, one that was
 // stopped with it, or has no image, as the runner then, leaves the reason to the task.
-function notOpened(task, services) {
+function notOpened(task, about) {
   const { reason, exitCode } = ((task && task.containers) || []).find((c) => c.name === OPENER) || {};
   const ending = task && (task.desiredStatus === 'STOPPED' || task.stopCode);
   const withTask = reason ? reason.startsWith('CannotPull') || isOfTask(reason) : BY_SIGNAL.includes(exitCode);
   if (!(reason || exitCode) || (ending && withTask)) return undefined;
-  return `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? withoutValues(reason, services) : `${OPENER} ended with code ${exitCode}`}`;
+  return `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? ecsReason(reason, about) : `${OPENER} ended with code ${exitCode}`}`;
 }
 
 // Said of a service's image where that may be why it failed, and nothing shows it.
@@ -426,11 +428,21 @@ function withoutValues(reason, services) {
   return shown;
 }
 
-// Of the marker settings only SIZE reaches ECS, as a number. Keep it out of
-// volume errors too, without rewriting unrelated exit codes or retry counts.
-function withoutSize(text, size) {
-  if (!text || !size || !/volume|ebs|gib|size/i.test(text)) return text;
-  return text.replace(/(?<!code )\b\d+(?=\b|GiB)/gi, (n) => n === String(size) ? '[SIZE]' : n);
+// ECS can quote SIZE with units, after the field name or as "Value '…'
+// at 'volumeConfigurations.1.managedEBSVolume.sizeInGiB'". Even the field
+// index may be the same number.
+function ecsReason(reason, { services, sizeInGiB }) {
+  // Redacting a number inside a service setting first could leave the
+  // rest of the setting visible.
+  const text = withoutValues(reason, services);
+  if (!sizeInGiB || isOfPull(reason)) return text;
+  return text.replace(/\b\d+(?=\b|Gi?B\b)/gi, (n, at) => {
+    if (n !== String(sizeInGiB)) return n;
+    const after = text.slice(at + n.length);
+    if (/^['"]?\s*Gi?B\b/i.test(after)) return '[SIZE]';
+    if (/^['")\]]?\s+(?:at|for parameter)\s+\S*\bsize(?:InGiB)?\b/i.test(after)) return '[SIZE]';
+    return /\bsize(?:InGiB)?(?:\s+(?:of|is))?[\s:='"]+$/i.test(text.slice(0, at)) ? '[SIZE]' : n;
+  });
 }
 
 // What a call to AWS answers, or its error, without the values that it quotes.
@@ -510,13 +522,14 @@ const exitOf = ({ name, exitCode, reason, healthStatus }, arch) => `${name} exit
 // is none of the service's. One that isn't `blamed` has no
 // health check and exited, which by itself never fails the job: it may be a one-off
 // that prepares files. So it is only told of if ECS gives a reason.
-function failureOf(c, { arch, checked, services }) {
+function failureOf(c, about) {
+  const { arch, checked, services } = about;
   const exited = Number.isInteger(c.exitCode);
   const blamed = checked.includes(c.name) || !exited;
   const own = c.reason && !isOfTask(c.reason) ? c.reason : '';
   const kind = own ? kindOf(own) : exited ? 'exit' : 'unhealthy';
   if (!own && !(exited ? blamed : c.healthStatus === 'UNHEALTHY')) return undefined;
-  const reason = withoutValues(own, services);
+  const reason = ecsReason(own, about);
   // Any other kind, one that KINDS gets later too, is told in ECS's words.
   const other = (cut) => (exited ? `${exitOf(c, arch)} (${cut(reason)})${blamed ? '' : ', which by itself doesn\'t fail the job'}` : `${c.name}: ${cut(reason)}`);
   const say = {
@@ -620,7 +633,7 @@ function othersUnpulled({ containers = [], maybe = false }, services) {
 // may still run the job. One told to stop may: its runner has not ended yet.
 function endOf(ended, about) {
   if (!ended || !(ended.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(ended.lastStatus))) return undefined;
-  const { arch, services } = about;
+  const { arch, services, sizeInGiB } = about;
   const task = withPullReason(ended, services);
   const containers = task.containers || [];
   const failures = failuresIn(task, about);
@@ -641,7 +654,7 @@ function endOf(ended, about) {
   // Its message lists each service whose image it may be, unless a container has the reason.
   const listed = noVersion && !failures.some((f) => f.kind === 'platform');
   const own = (cut) => {
-    if (!noVersion) return cut(withoutValues(ownReason, services));
+    if (!noVersion) return cut(ecsReason(ownReason, about));
     return listed ? noVersionIn(services, cut) : '';
   };
 
@@ -666,11 +679,13 @@ function endOf(ended, about) {
   const { exitCode } = shown({ name: RUNNER }) || {};
   const what = (cut) => [
     own(cut),
-    ofTask && explained(ofTask, cut(withoutValues(ofTask, services))),
+    ofTask && explained(ofTask, cut(ecsReason(ofTask, about))),
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
     !listed && othersUnpulled(task, services) && 'other images weren\'t pulled either and may be wrong too',
-    ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
-    Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
+    ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(ecsReason(c.reason, about))}`),
+    sizeInGiB && exitCode === WORKSPACE_ERROR
+      ? 'workspace setup failed. Ask the CI runner operator to check the disk mount and ownership, then verify that the launcher and patched runner versions are compatible.'
+      : Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
     stopped,
   ].filter(Boolean).join('; ');
   return messageOf((cut) => `The job's task ended before its first step: ${what(cut)}`.trimEnd(), [...exits, ...reasons.filter((f) => f.ran)], about);
@@ -976,7 +991,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   async function takeover(held, task, { services, sizeInGiB }, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
-    const about = { arch, checked, services, group: env.RUNNER_LOG_GROUP, task };
+    const about = { arch, checked, services, sizeInGiB, group: env.RUNNER_LOG_GROUP, task };
     let released = false;
     // The task as last shown, and why it ended, once it has.
     let seen;
@@ -999,15 +1014,15 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       const shown = await ecs.describeTasks({ cluster: request.cluster, tasks: [task] }, callMs()).then((r) => (r.tasks && r.tasks[0]) || undefined, () => undefined);
       seen = shown || seen;
       if (shown && hadMachine(shown)) placed ??= now();
-      const lack = shown && !placed && withoutSize(lackOf(shown), sizeInGiB);
-      if (!lack) end = withoutSize(endOf(shown, about), sizeInGiB) || end;
+      const lack = shown && !placed && lackOf(shown);
+      if (!lack) end = endOf(shown, about) || end;
       const health = checkedIn(shown, checked);
       if (health.length) waiting = health.filter((c) => c.healthStatus !== 'HEALTHY').map((c) => c.name);
       // ECS shows a service's health up to 10 s late, but not that it started the
       // runner, for which all of them were healthy.
       if (shown && (shown.containers || []).some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING')) waiting = [];
       release();
-      unopened ||= lack ? undefined : notOpened(shown, services);
+      unopened ||= lack ? undefined : notOpened(shown, about);
       const job = await readJob().catch(() => null);
       if (cancelled(job)) return { handoff: 'cancelled' };
       if (started(job) && job.runner_id === runnerId) return { handoff: 'taken over' };
@@ -1063,21 +1078,21 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // and `pause` waits.
   // The launcher's client for this sends each request once: if the SDK repeated it, the
   // last answer could be a refusal of the repeat, and hide that the first had none.
-  async function requestTask(attempt, input, { services, sizeInGiB }, { check, pause, last, lastRepeat, remaining, callMs }) {
+  async function requestTask(attempt, input, layout, { check, pause, last, lastRepeat, remaining, callMs }) {
     for (let wait = GITHUB_MS; ; wait = Math.min(2 * wait, ATTEMPT_MS)) {
       let error;
       try {
         const answer = await ecs.runTask(input, callMs());
         attempt.unsure = undefined;
         if (answer.tasks && answer.tasks[0]) return { task: answer.tasks[0].taskArn };
-        const why = withoutSize(refusalsIn(answer), sizeInGiB);
+        const why = refusalsIn(answer);
         if (kindOf(why) === 'capacity') return { lack: why };
-        throw Object.assign(new Error(`no task launched: ${explained(why, withoutValues(why, services))}`), { answered: true });
+        throw Object.assign(new Error(`no task launched: ${explained(why, ecsReason(why, layout))}`), { answered: true });
       } catch (e) {
         if (e.answered) throw e;
-        const text = withoutSize(String(e.message || e), sizeInGiB);
+        const text = String(e.message || e);
         const kind = kindOf(text);
-        error = explained(text, withoutValues(text, services));
+        error = explained(text, ecsReason(text, layout));
         if (!isRefusal(e)) attempt.unsure = `ECS did not say whether it started the job's task: ${error}`;
         else if (kind === 'capacity' && !attempt.unsure) return { lack: text };
         else if (kind === 'limit' || (kind !== 'capacity' && !isThrottle(e))) throw new Error(error);
@@ -1260,7 +1275,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         if (stopped) throw lack ? short(stopped) : new Error(stopped);
         if (lack && now() >= last) throw short();
         tries++;
-        if (lack) retrying({ no_capacity: launch.capacity, reason: withoutValues(lack, services), attempt: tries, waited_s: Math.round((now() - first) / 1000) });
+        if (lack) retrying({ no_capacity: launch.capacity, reason: ecsReason(lack, layout), attempt: tries, waited_s: Math.round((now() - first) / 1000) });
         const began = now();
         first ??= began;
         const lastly = first + SHORTAGE_MS;

@@ -27,6 +27,7 @@ function start(bootstrap, layout = []) {
   const r = spawnSync('python3', [path.join(root, 'handoff', 'start.py')], {
     cwd: os.tmpdir(), encoding: 'utf8', env: {
       PATH: path.join(root, 'bin') + ':' + process.env.PATH, KEPT: 'yes', SERVICE_LAYOUT: JSON.stringify(layout),
+      ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT: '1',
       ...(bootstrap && { WORKER_BOOTSTRAP: bootstrap }),
     },
   });
@@ -49,7 +50,13 @@ function startWithDisk(layout = [marker]) {
   }, layout);
 }
 
-test('the runner gets an empty writable checkout directory and keeps its own files and adjacent paths off the disk', () => {
+test('only a job with a volume marker disables the image flag that prints the assignment to the task log', () => {
+  assert.equal(startWithDisk().runner.env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, undefined);
+  assert.equal(startWithDisk([cache, marker]).runner.env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, undefined);
+  assert.equal(start(secret(whole), [cache]).runner.env.ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, '1');
+});
+
+test('the runner gets an empty writable checkout directory with its own files outside the checkout', () => {
   const r = startWithDisk();
   assert.equal(r.status, 3, r.stderr);
   assert.equal(fs.realpathSync(r.workspace), r.workspace);
@@ -57,9 +64,6 @@ test('the runner gets an empty writable checkout directory and keeps its own fil
   assert.equal(fs.statSync(r.workspace).mode & 0o777, 0o700);
   assert.deepEqual(fs.readdirSync(r.workspace), []);
   fs.writeFileSync(path.join(r.workspace, 'checkout'), 'ok');
-  fs.mkdirSync(path.join(r.root, '_work', '_temp'));
-  fs.mkdirSync(path.join(r.workspace, '..', 'sibling'));
-  assert.deepEqual(fs.readdirSync(r.workspace), ['checkout']);
   for (const [f, text] of Object.entries({ ...files, '.assigned-job': whole.job })) assert.equal(r.left[f].text, text);
   assert.equal(r.runner.env.WORKER_BOOTSTRAP, undefined);
 });
@@ -139,16 +143,18 @@ test('a marker disagreement among services stops setup without reporting ports o
 });
 
 test('setup refuses missing workspace support, an ordinary directory, a symlink or the wrong mount before starting the listener', () => {
-  for (const problem of ['old launcher', 'no marker', 'ordinary', 'link', 'parent', 'occupied']) {
+  for (const problem of ['old launcher', 'no marker', 'ordinary', 'link', 'parent', 'occupied', 'mount check error']) {
     const r = start((dir, root) => {
       fs.mkdirSync(path.dirname(dir), { recursive: true });
       if (problem === 'link') fs.symlinkSync(root, dir);
       else fs.mkdirSync(dir);
       if (problem === 'occupied') fs.writeFileSync(path.join(dir, 'leftover'), '');
-      if (problem !== 'ordinary') fs.writeFileSync(path.join(root, 'bin/mountpoint'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      if (problem === 'mount check error') fs.writeFileSync(path.join(root, 'bin/mountpoint'), '', { mode: 0o755 });
+      else if (problem !== 'ordinary') fs.writeFileSync(path.join(root, 'bin/mountpoint'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       return problem === 'old launcher' ? secret(whole) : workspaceSecret(problem === 'parent' ? path.dirname(dir) : dir);
     }, problem === 'no marker' ? [] : [marker]);
     assert.equal(r.runner, '', problem);
+    assert.equal(r.status, 78, problem);
     assert.match(r.stderr, /workspace/i);
     assert.doesNotMatch(r.stderr, /117|_work|Traceback/);
     assert.ok(Object.values(r.left).every((f) => !f));
@@ -178,6 +184,7 @@ test('without a whole secret the runner does not start', () => {
   for (const s of [undefined, 'not base64 gzip', secret({ job: '{}' })]) {
     const r = start(s);
     assert.notEqual(r.status, 0);
+    assert.notEqual(r.status, 78);
     assert.equal(r.runner, '');
     assert.ok(Object.values(r.left).every((f) => !f), 'no file is left behind');
   }

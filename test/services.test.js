@@ -422,12 +422,39 @@ test('ECS quoting a requested workspace size cannot put it in a job failure or t
   for (const aws of [
     { run: awsError('ClientException', 400, "Value '137' at 'volumeConfigurations.1.managedEBSVolume.sizeInGiB' failed") },
     { task: { lastStatus: 'STOPPED', stoppedReason: 'Could not provision a volume of 137 GiB' } },
+    { run: refused('Invalid request for 137GB of storage') },
+    { run: refused('Value (137) for parameter size is invalid') },
+    { task: { lastStatus: 'STOPPED', containers: [{ name: 'runner', reason: 'Unable to provision a 137 GB disk' }] } },
   ]) {
     const t = setup({ plan, ...aws });
     await t.deliver();
     assert.match(t.failed(), /SIZE/);
     assert.doesNotMatch(JSON.stringify([t.logs, t.failed()]), /137/);
   }
+});
+
+test('an AWS storage error hides the size but keeps the field index, region and retry count', async () => {
+  const plan = { report: { services: [{ ...marker, env: { SAVE: 'false', SIZE: '1' } }] } };
+  for (const [reason, expected] of [
+    ["Value '1' at 'volumeConfigurations.1.managedEBSVolume.sizeInGiB' failed", "Value '[SIZE]' at 'volumeConfigurations.1.managedEBSVolume.sizeInGiB' failed"],
+    ['EBS volume size 1 failed in us-east-1 after 1 retry', 'EBS volume size [SIZE] failed in us-east-1 after 1 retry'],
+    ['Could not create a 1GiB volume after 1 attempt', 'Could not create a [SIZE]GiB volume after 1 attempt'],
+  ]) {
+    const t = setup({ plan, run: awsError('ClientException', 400, reason) });
+    await t.deliver();
+    assert.equal(t.failed(), expected);
+    assert.equal(t.logs[0].why, expected);
+  }
+});
+
+test('a quoted service setting containing the disk size stays private as a whole', async () => {
+  const cache = { ...redis, command: 'private-50GB' };
+  const plan = { report: { services: [marker, cache] } };
+  const reason = 'ResourceInitializationError: bad argument "private-50GB"';
+  const task = { lastStatus: 'STOPPED', containers: [{ name: 'cache', reason }] };
+  const t = setup({ plan, task, watch: Infinity });
+  await t.deliver();
+  assert.match(t.failed(), /bad argument "\[command of cache\]"/);
 });
 
 test('a marker in any position stays in the worker layout and gives only the runner a disk', async () => {
@@ -1733,6 +1760,26 @@ test('the services have 6 minutes from when their task has its machine, however 
 });
 
 // ECS's words for a task that ends, once it has stopped or is about to.
+test('only the workspace setup exit from a marked runner tells the author to check the mount and versions', async () => {
+  const disk = { ...marker, env: { SAVE: 'false', SIZE: '117' } };
+  const cache = { ...redis, options: '--health-cmd true' };
+  for (const [services, name, exitCode, expected] of [
+    [[disk], 'runner', 78, /workspace.*mount.*version/i],
+    [[cache, disk], 'runner', 1, /runner exited with code 1/],
+    [[cache], 'runner', 78, /runner exited with code 78/],
+    [[cache, disk], 'cache', 78, /cache exited with code 78/],
+  ]) {
+    const task = name === 'runner'
+      ? { lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name, exitCode }] }
+      : failedToStart({ cache: { exitCode, healthStatus: 'UNKNOWN' } });
+    const t = setup({ plan: { report: { services } }, task, watch: Infinity });
+    await t.deliver();
+    assert.match(t.failed(), expected);
+    assert.doesNotMatch(t.failed(), /117|false|_work/);
+    assert.equal(t.logs[0].why, t.failed());
+  }
+});
+
 const OOM = (id) => `${id} exited with code 137 (OutOfMemoryError: container killed), which by itself doesn't fail the job. Its log: ${logOf(id)}`;
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
 const unpulled = (id, why = PULL) => `the image of the service ${id} could not be pulled: ${why}`;
@@ -1997,6 +2044,26 @@ const shownAs = (task, runner, services) => ({ desiredStatus: 'RUNNING', ...task
 ] });
 const waitingFor = (services) => shownAs({ lastStatus: 'PENDING' }, {}, services);
 const failedToStart = (services) => shownAs({ lastStatus: 'STOPPED', desiredStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Task failed to start' }, { lastStatus: 'STOPPED' }, services);
+
+test('workspace SIZE leaves the service name, exit code and CloudWatch link intact', async () => {
+  const disk = { ...marker, env: { SAVE: 'false', SIZE: '1' } };
+  const volume = { ...redis, id: 'volume', options: '--health-cmd true' };
+  const task = failedToStart({ volume: { exitCode: 1, healthStatus: 'UNKNOWN' } });
+  const t = setup({ plan: { report: { services: [disk, volume] } }, task, watch: Infinity });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: Task failed to start; the service volume stopped while the job waited for its services to be healthy:\nvolume exited with code 1. Its log: ${logOf('volume')}`);
+});
+
+test('a pull failure keeps its image tag and retry count even when they match SIZE', async () => {
+  const disk = { ...marker, env: { SAVE: 'false', SIZE: '16' } };
+  const image = 'my-volume:16';
+  const reason = `CannotPullContainerError: pull image manifest has been retried 16 time(s): failed to resolve ref docker.io/library/${image}: not found`;
+  const task = { ...failedToStart({ cache: { image, lastStatus: 'STOPPED' } }), stoppedReason: reason };
+  const t = setup({ plan: { report: { services: [disk, { ...redis, image }] } }, task, watch: Infinity });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: ${unpulled('cache', reason)}`);
+});
+
 const checked = (...ids) => ({ report: { services: ids.map((id, i) => ({ ...redis, id, ports: [`${6000 + i}`], options: '--health-cmd true' })) } });
 // Shows the task as each of these in turn, then as the last one again and again.
 const inTurn = (...shown) => { const left = [...shown]; return () => (left.length > 1 ? left.shift() : left[0]); };
