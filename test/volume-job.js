@@ -31,6 +31,26 @@ function fakeCatalog() {
       reads.push(Key.pk);
       return { Item: structuredClone(items.get(Key.pk)) };
     },
+    async update({ TableName, Key, ExpressionAttributeValues: v }) {
+      assert.equal(TableName, env.VOLUME_TABLE);
+      const old = items.get(Key.pk);
+      if (old?.state !== v[':active'] || old.runner_id !== v[':runner'] || old.runner_name !== v[':name'] || old.task !== v[':task']
+        || old.revision !== v[':revision'] || !old.eligible || !old.save || old.destination !== v[':destination'] || old.claim) {
+        throw Object.assign(new Error('condition failed'), { name: 'ConditionalCheckFailedException' });
+      }
+      items.set(Key.pk, { ...old, state: v[':claiming'], disk: v[':disk'], claim: v[':claim'], started: v[':started'] });
+    },
+    async transactWrite({ TransactItems }) {
+      const [{ Update: attempt }, { Update: index }] = TransactItems;
+      const row = items.get(attempt.Key.pk);
+      const v = attempt.ExpressionAttributeValues;
+      if (row?.state !== v[':claiming'] || row.claim !== v[':claim'] || row.snapshot) throw new Error('transaction cancelled');
+      const pk = index.Key.pk;
+      const attempts = new Set(items.get(pk)?.attempts);
+      for (const id of index.ExpressionAttributeValues[':attempts']) attempts.add(id);
+      items.set(row.pk, { ...row, state: v[':pending'], snapshot: v[':snapshot'] });
+      items.set(pk, { pk, attempts });
+    },
     async put({ TableName, Item, ExpressionAttributeValues: values }) {
       assert.equal(TableName, env.VOLUME_TABLE);
       const old = items.get(Item.pk);
@@ -154,7 +174,7 @@ function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, bra
     const result = await handle({ Records: [{ body, messageId: '1' }] }, { getRemainingTimeInMillis: () => 900e3 });
     assert.deepEqual(result.batchItemFailures, [], JSON.stringify(logs));
   };
-  return { launch, enqueue, github, ecs, catalog, now, plan, delivery, assignment, marker, logs, templates, secrets, sent };
+  return { launch, enqueue, github, secret, ecs, catalog, now, plan, delivery, assignment, marker, logs, templates, secrets, sent };
 }
 
 module.exports = { fakeCatalog, volumeJob };

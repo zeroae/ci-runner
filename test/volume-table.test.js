@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { skip, startEmulator } = require('./aws-emulator.js');
 const { build } = require('../scripts/build-template.js');
+const { volumeBroker } = require('./volume-save.js');
 const { volumeJob } = require('./volume-job.js');
 const { attemptKey, readVolume, matchesJob } = require('../functions/volumes.js');
 
@@ -14,12 +15,13 @@ function mapValues(obj, fn) {
   return Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, fn(v)]));
 }
 const encode = (v) => {
+  if (v instanceof Set) return { SS: [...v] };
   if (v === null) return { NULL: true };
   if (typeof v === 'boolean') return { BOOL: v };
   if (typeof v === 'number') return { N: String(v) };
   return { S: v };
 };
-const decode = (v) => v.NULL ? null : v.N ? Number(v.N) : v.S ?? v.BOOL;
+const decode = (v) => v.SS ? new Set(v.SS) : v.NULL ? null : v.N ? Number(v.N) : v.S ?? v.BOOL;
 
 test('the catalog accepts one runner and a consistent lookup by signed attempt returns its current binding', { skip }, async (t) => {
   const aws = await startEmulator();
@@ -33,7 +35,14 @@ test('the catalog accepts one runner and a consistent lookup by signed attempt r
     KeySchema: [...table.matchAll(/AttributeName: (\w+), KeyType: (\w+)/g)].map(([, AttributeName, KeyType]) => ({ AttributeName, KeyType })),
   });
   while ((await aws.dynamodb('DescribeTable', { TableName })).Table.TableStatus !== 'ACTIVE') await new Promise((r) => setTimeout(r, 20));
+  const update = ({ Key, ExpressionAttributeValues, ...input }) => ({
+    ...input, Key: mapValues(Key, encode), ExpressionAttributeValues: mapValues(ExpressionAttributeValues, encode),
+  });
   const catalog = {
+    update: (input) => aws.dynamodb('UpdateItem', update(input)),
+    transactWrite: ({ TransactItems }) => aws.dynamodb('TransactWriteItems', {
+      TransactItems: TransactItems.map(({ Update }) => ({ Update: update(Update) })),
+    }),
     async get({ Key, ...input }) {
       const { Item } = await aws.dynamodb('GetItem', { ...input, Key: mapValues(Key, encode) });
       return { Item: Item && mapValues(Item, decode) };
@@ -57,4 +66,28 @@ test('the catalog accepts one runner and a consistent lookup by signed attempt r
   assert.equal(matchesJob(row, winner.github.job), true);
   assert.equal(matchesJob(row, stale.github.job), false);
   assert.equal(await readVolume(catalog, TableName, attemptKey({ ...claims, run_attempt: '1' })), undefined);
+
+  await t.test('a concurrent change fences the save, and a receipt makes both keys readable together', async () => {
+    const { handler, request, snapshots } = volumeBroker(winner);
+    const active = { ...row, save: true };
+    const { update } = catalog;
+    for (const change of [{ runner_id: 78 }, { runner_name: 'replacement' }, { task: 'replacement' }, { revision: 3 }, { state: 'ended' }]) {
+      await catalog.put({ TableName, Item: active });
+      catalog.update = async (i) => {
+        await catalog.put({ TableName, Item: { ...active, ...change } });
+        return update(i);
+      };
+      assert.deepEqual(await handler(request()), { error: 'superseded' });
+      assert.equal(snapshots.length, 0);
+    }
+    catalog.update = update;
+    await catalog.put({ TableName, Item: active });
+    const result = await handler(request());
+    assert.equal(result.state, 'pending', JSON.stringify(result));
+    const saved = await readVolume(catalog, TableName, row.pk);
+    assert.equal(saved.claim, result.receipt);
+    assert.equal(saved.snapshot, 'snap-1');
+    assert.deepEqual((await readVolume(catalog, TableName, 'pending/' + row.destination)).attempts, new Set([row.pk]));
+    assert.equal(await readVolume(catalog, TableName, row.destination), undefined);
+  });
 });

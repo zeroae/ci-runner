@@ -252,7 +252,7 @@ test('the launcher can read histories and attempts but may write only attempt re
   assert.match(table, /AttributeName: pk, KeyType: HASH/);
   assert.doesNotMatch(table, /TimeToLiveSpecification|KeyType: RANGE/);
   assert.match(resource('LauncherFunction', built), /VOLUME_TABLE: !Ref VolumeTable\n/);
-  assert.equal(built.match(/!GetAtt VolumeTable\.Arn/g).length, 2);
+  assert.equal(built.match(/!GetAtt VolumeTable\.Arn/g).length, 4);
 });
 
 // Service jobs (#78).
@@ -365,7 +365,7 @@ for (const [role, suffix] of [['ArtifactRole', 'artifact'], ['BrokerInvokerRole'
     ].join('\n'));
   });
 
-  test(`${role} may only invoke the artifact broker`, () => {
+  test(`${role} may only invoke its named private brokers`, () => {
     const r = resource(role, built);
     assert.doesNotMatch(r, /ManagedPolicyArns/);
     const policies = r.split('      Policies:\n')[1].split(/\n {6}\w/)[0].trimEnd();
@@ -376,7 +376,11 @@ for (const [role, suffix] of [['ArtifactRole', 'artifact'], ['BrokerInvokerRole'
       '            Statement:',
       '              - Effect: Allow',
       '                Action: lambda:InvokeFunction',
-      '                Resource: !GetAtt ArtifactBrokerFunction.Arn',
+      ...(role === 'ArtifactRole' ? ['                Resource: !GetAtt ArtifactBrokerFunction.Arn'] : [
+        '                Resource:',
+        '                  - !GetAtt ArtifactBrokerFunction.Arn',
+        '                  - !GetAtt VolumeBrokerFunction.Arn',
+      ]),
     ].join('\n'));
   });
 }
@@ -485,4 +489,41 @@ test('the proof\'s App is created by the same resources as the stack\'s own App'
   const [first, second] = [of(template), of(proof)];
   assert.deepEqual(Object.keys(second), ['AppSecret', 'SetupLogGroup', 'SetupRole', 'SetupFunction', 'SetupUrl', 'SetupUrlPermission', 'SetupUrlInvokePermission']);
   for (const [name, block] of Object.entries(second)) assert.equal(block, first[name], name);
+});
+
+test('only the volume broker role can claim and register a workspace save, with no right to publish', () => {
+  const fn = resource('VolumeBrokerFunction', built);
+  assert.match(fn, /FunctionName: !Sub "\$\{AWS::StackName\}-volume-broker"\n/);
+  assert.match(fn, /Role: !GetAtt VolumeBrokerRole\.Arn\n/);
+  assert.match(fn, /LogGroup: !Ref VolumeBrokerLogGroup\n/);
+  assert.match(fn, /VOLUME_TABLE: !Ref VolumeTable\n/);
+  assert.match(fn, /ACCOUNT_ID: !Ref AWS::AccountId\n/);
+  assert.match(fn, /STACK_NAME: !Ref AWS::StackName\n/);
+  assert.match(fn, /GITHUB_ORG_ID: !Ref GitHubOrgId\n/);
+  assert.match(fn, /SECRET_ARN: !Ref AppSecret\n/);
+  const role = resource('VolumeBrokerRole', built);
+  assert.doesNotMatch(role, /ManagedPolicyArns/);
+  const snapshot = 'Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"';
+  const tags = [
+    'aws:RequestTag/ci-runner:stack: !Ref AWS::StackName', 'aws:RequestTag/ci-runner:purpose: workspace',
+    'StringLike:', 'aws:RequestTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"',
+    'aws:RequestTag/ci-runner:attempt: "attempt/*"', 'aws:RequestTag/ci-runner:claim: "?*"',
+    'ForAllValues:StringEquals:', 'aws:TagKeys: ["ci-runner:stack", "ci-runner:purpose", "ci-runner:runner", "ci-runner:attempt", "ci-runner:claim"]',
+  ];
+  assert.deepEqual(statements(role).map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: [logs:CreateLogStream, logs:PutLogEvents]', 'Resource: !GetAtt VolumeBrokerLogGroup.Arn'],
+    ['Allow', 'Action: secretsmanager:GetSecretValue', 'Resource: !Ref AppSecret'],
+    ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*"]'],
+    ['Allow', 'Action: ecs:DescribeTasks', 'Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"',
+      'Condition:', 'StringEquals:', 'aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName'],
+    ['Allow', 'Action: [ec2:DescribeVolumes, ec2:DescribeSnapshots]', 'Resource: "*"'],
+    ['Allow', 'Action: ec2:CreateSnapshot', 'Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"',
+      'Condition:', 'StringEquals:', 'ec2:ResourceTag/ci-runner:stack: !Ref AWS::StackName',
+      'ec2:ResourceTag/ci-runner:purpose: workspace', 'StringLike:', 'ec2:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"'],
+    ['Allow', 'Action: ec2:CreateSnapshot', snapshot, 'Condition:', 'StringEquals:', ...tags],
+    ['Allow', 'Action: ec2:CreateTags', snapshot, 'Condition:', 'StringEquals:', 'ec2:CreateAction: CreateSnapshot', ...tags],
+  ]);
 });

@@ -48,9 +48,9 @@ test('only the two broker callers and the main-branch publisher trust web identi
   assert.deepEqual(roles.map((r) => r.name).sort(), ['ArtifactRole', 'BrokerInvokerRole', 'ImagePushRole']);
 });
 
-test('the artifact broker has no Function URL or resource policy', () => {
+test('neither broker has a Function URL or resource policy', () => {
   for (const r of resources.filter((r) => ['AWS::Lambda::Url', 'AWS::Lambda::Permission'].includes(r.type))) {
-    assert.doesNotMatch(r.body, /ArtifactBrokerFunction|artifact-broker/, r.name);
+    assert.doesNotMatch(r.body, /(Artifact|Volume)BrokerFunction|(artifact|volume)-broker/, r.name);
   }
 });
 
@@ -73,7 +73,7 @@ const OPTIONAL_ENV = new Set(['IDLE_SECONDS', 'PATH', 'APP_PERMISSIONS']);
 
 test('every env var a function reads is set on that function in the template', () => {
   const fns = resources.filter((r) => r.type === 'AWS::Lambda::Function');
-  assert.equal(fns.length, 6);
+  assert.equal(fns.length, 7);
   for (const fn of fns) {
     const file = fn.body.match(/\/\/@inline (\S+)/)[1];
     const set = new Set([...(fn.body.split(/Variables:\n/)[1] || '').matchAll(/^ {10}([A-Z0-9_]+):/gm)].map((m) => m[1]));
@@ -85,7 +85,7 @@ test('every env var a function reads is set on that function in the template', (
   }
 });
 
-test('the launcher, notifier, sweeper and github.js carry identical copies of the GitHub helpers', () => {
+test('the launcher, notifier, sweeper, volume broker and github.js carry identical copies of the GitHub helpers', () => {
   const pick = (src, re) => (src.match(re) || [])[0];
   const helpers = {
     API: /^const API = .*$/m,
@@ -95,7 +95,7 @@ test('the launcher, notifier, sweeper and github.js carry identical copies of th
   };
   // The patched runner's scripts sign as an App too, but print none of GitHub's answers.
   const proof = 'patched-runner/github.js';
-  const files = ['launcher', 'notifier', 'sweeper'].map((f) => `functions/${f}.js`);
+  const files = ['launcher', 'notifier', 'sweeper', 'volume-github'].map((f) => `functions/${f}.js`);
   for (const [name, re] of Object.entries(helpers)) {
     const [first, ...rest] = [...files, ...(name === 'gh' ? [] : [proof])].map((f) => ({ f, code: pick(read(f), re) }));
     assert.ok(first.code, `${first.f} has no ${name}`);

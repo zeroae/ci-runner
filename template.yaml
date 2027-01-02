@@ -1297,6 +1297,118 @@ Resources:
         ZipFile: |
           //@inline functions/broker.js
 
+  VolumeBrokerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-volume-broker"
+      RetentionInDays: !Ref LogRetentionDays
+
+  VolumeBrokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "PowerUserPB-${AWS::StackName}-volume-broker"
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "PowerUserPB-${AWS::StackName}-volume-broker"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt VolumeBrokerLogGroup.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecret
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*"]
+              # The receipt transaction updates only attempts and the set
+              # of pending writers. Only the publisher may advance history.
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*"]
+              - Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName
+              - Effect: Allow
+                Action: [ec2:DescribeVolumes, ec2:DescribeSnapshots]
+                Resource: "*"
+              # EC2 authorizes the source volume and new snapshot separately.
+              - Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/ci-runner:stack: !Ref AWS::StackName
+                    ec2:ResourceTag/ci-runner:purpose: workspace
+                  StringLike:
+                    ec2:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"
+              - Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/ci-runner:stack: !Ref AWS::StackName
+                    aws:RequestTag/ci-runner:purpose: workspace
+                  StringLike:
+                    aws:RequestTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"
+                    aws:RequestTag/ci-runner:attempt: "attempt/*"
+                    aws:RequestTag/ci-runner:claim: "?*"
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: ["ci-runner:stack", "ci-runner:purpose", "ci-runner:runner", "ci-runner:attempt", "ci-runner:claim"]
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: CreateSnapshot
+                    aws:RequestTag/ci-runner:stack: !Ref AWS::StackName
+                    aws:RequestTag/ci-runner:purpose: workspace
+                  StringLike:
+                    aws:RequestTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"
+                    aws:RequestTag/ci-runner:attempt: "attempt/*"
+                    aws:RequestTag/ci-runner:claim: "?*"
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: ["ci-runner:stack", "ci-runner:purpose", "ci-runner:runner", "ci-runner:attempt", "ci-runner:claim"]
+
+  VolumeBrokerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-volume-broker"
+      Description: Records a pending snapshot of the verified job's attached workspace.
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt VolumeBrokerRole.Arn
+      Timeout: 20
+      MemorySize: 512
+      LoggingConfig:
+        LogGroup: !Ref VolumeBrokerLogGroup
+      Environment:
+        Variables:
+          GITHUB_ORG_ID: !Ref GitHubOrgId
+          STACK_NAME: !Ref AWS::StackName
+          ACCOUNT_ID: !Ref AWS::AccountId
+          SECRET_ARN: !Ref AppSecret
+          VOLUME_TABLE: !Ref VolumeTable
+      Code:
+        ZipFile: |
+          //@inline functions/volume-broker.js
+
   # Keep this role for pinned actions, queued jobs and reruns during the
   # migration to BrokerInvokerRole (CODING_STANDARDS.md, IAM).
   ArtifactRole:
@@ -1358,7 +1470,9 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: lambda:InvokeFunction
-                Resource: !GetAtt ArtifactBrokerFunction.Arn
+                Resource:
+                  - !GetAtt ArtifactBrokerFunction.Arn
+                  - !GetAtt VolumeBrokerFunction.Arn
 
   # The patched runner's published versions, and the pointers to two of them
   # (patched-runner/publish.sh). Not the artifact bucket: that one forgets its
@@ -1440,7 +1554,7 @@ Outputs:
     Description: The role a job assumes (AssumeRoleWithWebIdentity) to invoke the artifact broker.
     Value: !GetAtt ArtifactRole.Arn
   BrokerInvokerRoleArn:
-    Description: The role a job can opt into for artifact uploads and downloads.
+    Description: The role a job assumes to invoke the artifact and volume brokers.
     Value: !GetAtt BrokerInvokerRole.Arn
   ArtifactBrokerFunctionName:
     Description: The artifact broker, which a job invokes for a presigned URL.
