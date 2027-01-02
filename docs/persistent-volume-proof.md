@@ -66,13 +66,14 @@ all 16 deletions to the ECS volume role.
 
 We left one separate blank, encrypted 1 GiB gp3 disk detached. We checked
 for a naming collision and applied the three ownership tags and a unique
-test tag at creation. We observed three scheduled sweeps, timing each
-from disk creation. The sweeper deferred the disk at 41 seconds and
+test tag at creation. For each of three scheduled sweeps, we subtracted
+the disk's EC2 creation time from the sweeper log timestamp and truncated
+the result to whole seconds. The sweeper deferred the disk at 41 seconds and
 10 minutes 42 seconds, then requested deletion at 20 minutes 46 seconds.
 CloudTrail confirmed that the sweeper role requested deletion. EC2
 confirmed the disk was gone. No manual sweep ran.
 
-For the 17 deletions, we recorded when verification began and ended.
+For all 17 disks, we recorded when we had verified deletion.
 We did not retain individual CloudTrail event timestamps.
 
 After the two native proof jobs and 16 workspace jobs, we cleared the
