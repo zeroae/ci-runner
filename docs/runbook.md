@@ -581,6 +581,82 @@ The bucket isn't versioned, so that empties it. A stack created again with
 the same name and account would try to create the same bucket name and fail
 while the old one remains.
 
+## Try the broker invoker role and roll back
+
+Confirm your turn and scope with the milestone coordinator and follow
+[Proving a change live](#proving-a-change-live). `make deploy` executes the
+change set immediately. To review it first, run `make test build` and use
+the `$AWS cloudformation deploy` command in
+[Deploy and update the stack](#deploy-and-update-the-stack) with
+[`--no-execute-changeset`](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/deploy.html)
+in place of the entire `--parameter-overrides` line.
+
+Execute the reviewed change set only if it adds just `BrokerInvokerRole`.
+Stop if it changes `ArtifactRole`, the [artifact broker](stack.md#the-artifact-store)
+or its execution role. After deployment, read the two ARNs and the broker
+name locally.
+
+```bash
+make -s outputs | awk '$1 == "ArtifactRoleArn" || $1 == "BrokerInvokerRoleArn" || $1 == "ArtifactBrokerFunctionName"'
+```
+
+Both actions at v1.0.0 default to the original `ArtifactRoleArn` and
+`ArtifactBrokerFunctionName` of the live `ci-runner` stack. Leave the broker
+name and region at their defaults throughout. In the private canary repo,
+put the workflow below in `.github/workflows/` on a throwaway branch named
+`prove-broker-role`. Push once per row, in order, so each transfer has a
+fresh run ID and can use the same file name.
+
+| Run | What to put in the workflow below |
+|---|---|
+| Defaults | Omit the top-level `env` and both `role-arn` lines. |
+| Opt in | Include both `role-arn` lines and set `ARTIFACT_ROLE_ARN` to the value of `BrokerInvokerRoleArn`. |
+| Roll back | Set `ARTIFACT_ROLE_ARN` to the value of `ArtifactRoleArn` so both actions explicitly use the old ARN, even if the opt-in failed. |
+
+```yaml
+on:
+  push:
+    branches: [prove-broker-role]
+permissions:
+  id-token: write
+env:
+  ARTIFACT_ROLE_ARN: "<paste the selected ARN here>"
+jobs:
+  upload:
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-upload-${{ strategy.job-index }}"]
+    outputs:
+      sha256: ${{ steps.file.outputs.sha256 }}
+    steps:
+      - id: file
+        run: |
+          echo 'broker migration' > scratch.txt
+          echo "sha256=$(sha256sum scratch.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: zeroae/actions/upload-artifact@v1.0.0
+        with:
+          name: scratch.txt
+          path: scratch.txt
+          role-arn: ${{ env.ARTIFACT_ROLE_ARN }}
+  download:
+    needs: upload
+    runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-download-${{ strategy.job-index }}"]
+    steps:
+      - uses: zeroae/actions/download-artifact@v1.0.0
+        with:
+          name: scratch.txt
+          role-arn: ${{ env.ARTIFACT_ROLE_ARN }}
+      - env:
+          EXPECTED: ${{ needs.upload.outputs.sha256 }}
+        run: printf '%s  scratch.txt\n' "$EXPECTED" | sha256sum --check
+```
+
+For each run, record the role selection from the table, numeric run ID,
+attempt and checksum result (`scratch.txt: OK` on success). All three must
+match. Keep private repo names, run links, credentials, tokens and presigned
+URLs out of the record. Clean up the temporary branch, restore any settings
+you changed and report the deployed revision and stack handoff to the
+coordinator. Keep the original role and output for pinned callers, queued
+jobs and reruns.
+
 ## Publish, prove or roll back the patched runner
 
 The **patched runner** is GitHub's runner with our patch, for service jobs

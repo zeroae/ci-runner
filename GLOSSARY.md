@@ -88,5 +88,8 @@ _Avoid_: cache, GitHub artifacts (GitHub's own store, which this stands in for)
 The Lambda a job invokes to use the artifact store. It checks the job's GitHub OIDC token and answers with a presigned S3 URL, or a refusal with a code: a PUT for the job's run attempt, or a GET for the newest attempt up to it that holds the name.
 
 **Artifact role**:
-The IAM role a job of an org repo assumes through STS with its GitHub OIDC token. It may only invoke the artifact broker, and is attached to no runner.
+The original IAM role a job of an org repo assumes through STS with its GitHub OIDC token. It may only invoke the artifact broker, and is attached to no runner.
 _Avoid_: runner role, job role
+
+**Broker invoker role**:
+The IAM role a job can select in place of the artifact role during migration. It trusts the same GitHub OIDC tokens, may only invoke the artifact broker and is attached to no runner.
