@@ -6,7 +6,8 @@ const API = 'https://api.github.com';
 const b64u = (s) => Buffer.from(s).toString('base64url');
 
 function appJwt(appId, pem, nowMs) {
-  const iat = Math.floor(nowMs / 1000) - 60; // GitHub allows for clock drift this way
+  // GitHub allows for clock drift this way
+  const iat = Math.floor(nowMs / 1000) - 60;
   const data = `${b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))}.${b64u(JSON.stringify({ iat, exp: iat + 540, iss: String(appId) }))}`;
   return `${data}.${crypto.sign('sha256', Buffer.from(data), pem).toString('base64url')}`;
 }
