@@ -26,6 +26,7 @@ async function findClaim(env, ec2, row) {
     const page = await ec2.describeSnapshots({
       OwnerIds: ['self'], Filters: [{ Name: 'tag:ci-runner:claim', Values: [row.claim] }], NextToken,
     });
+    if (!Array.isArray(page?.Snapshots)) return;
     for (const found of page.Snapshots) {
       if (snapshot || !ownedSnapshot(env, row, found)) return;
       snapshot = found;

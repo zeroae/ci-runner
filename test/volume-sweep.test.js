@@ -469,3 +469,31 @@ test('a failed deletion is reported by attempt and leaves other abandoned snapsh
   assert.deepEqual(snapshots, []);
   assert.equal(catalog.items.size, 0);
 });
+
+test('a missing snapshot list defers an abandoned claim until a complete lookup', async () => {
+  for (const created of [true, false]) {
+    const { launch, snapshots, advance } = lifecycle();
+    const job = await launch();
+    const { createSnapshot } = job.deps.ec2;
+    job.deps.ec2.createSnapshot = async (input) => {
+      if (created) await createSnapshot(input);
+      throw new Error('unknown outcome');
+    };
+    job.deps.ec2.describeSnapshots = async () => ({});
+    assert.deepEqual(await job.save(), { error: 'uncertain' });
+    assert.deepEqual(await job.save(), { error: 'uncertain' });
+    job.stop();
+    advance(3 * 3600e3);
+    await job.publish();
+    const { describeSnapshots } = job.ec2;
+    job.ec2.describeSnapshots = async () => ({});
+    await job.sweep();
+    assert.equal(job.row().state, 'abandoned');
+    assert.equal(snapshots.length, Number(created));
+    assert.equal(job.logs.at(-1).state, 'deferred');
+    job.ec2.describeSnapshots = describeSnapshots;
+    await job.sweep();
+    assert.equal(job.row(), undefined);
+    assert.deepEqual(snapshots, []);
+  }
+});
