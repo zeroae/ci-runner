@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { volumeJob, fakeCatalog } = require('./volume-job.js');
-const { volumeBroker } = require('./volume-save.js');
+const { volumeBroker, saveOperation } = require('./volume-save.js');
 const { createHandler } = require('../functions/volume-publisher.js');
 
 async function writer({ catalog = fakeCatalog(), snapshots = [], jobs = new Map() } = {}) {
@@ -151,7 +151,7 @@ function interrupt(t, service, operation, after) {
       restore.push(() => { adapter[name] = method; });
       adapter[name] = async (input) => {
         if (!offline) {
-          if (adapter !== service || name !== operation) return method(input);
+          if (adapter !== service || saveOperation(name, input) !== operation) return method(input);
           if (after) await method(input);
           offline = true;
         }
@@ -166,7 +166,7 @@ function interrupt(t, service, operation, after) {
 }
 
 test('a fresh publisher recovers a broker cut at any write without a replay or another snapshot', async () => {
-  for (const stage of ['update', 'createSnapshot', 'transactWrite']) {
+  for (const stage of ['claim', 'createSnapshot', 'receipt']) {
     for (const after of [false, true]) {
       const t = await writer();
       const restart = interrupt(t, stage === 'createSnapshot' ? t.ec2 : t.catalog, stage, after);
@@ -174,14 +174,14 @@ test('a fresh publisher recovers a broker cut at any write without a replay or a
       restart();
       t.finish();
       t.ecs.tasks.clear();
-      const created = (stage === 'createSnapshot' && after) || stage === 'transactWrite';
+      const created = (stage === 'createSnapshot' && after) || stage === 'receipt';
       if (created) t.snapshots[0].State = 'completed';
       await t.publish();
       t.deps.now = () => t.now() + 30 * 60e3;
       await t.publish();
       assert.equal(t.snapshots.length, created ? 1 : 0);
       assert.equal(t.head()?.snapshot, created ? 'snap-1' : undefined, stage);
-      const unclaimed = stage === 'update' && !after;
+      const unclaimed = stage === 'claim' && !after;
       assert.equal(t.attempt().state, created ? 'published' : unclaimed ? 'active' : 'abandoned', stage);
       assert.equal(t.pending(), undefined);
       assert.doesNotMatch(JSON.stringify(t.logs), /ghs_|zeroae|eyJ|raw-assignment/);
@@ -195,14 +195,14 @@ test('interruption around recovery, publication or rejection leaves one durable 
       const t = await writer();
       const claimed = stage === 'recovery' || stage === 'expiry';
       if (claimed) {
-        const restart = interrupt(t, t.catalog, 'transactWrite', false);
+        const restart = interrupt(t, t.catalog, 'receipt', false);
         assert.ok((await t.save()).error);
         restart();
       } else assert.equal((await t.save()).state, 'pending');
       t.finish(stage === 'rejection' ? 'failure' : 'success');
       t.snapshots[0].State = 'completed';
       if (stage === 'expiry') t.deps.now = () => t.now() + 30 * 60e3;
-      const restart = interrupt(t, t.catalog, 'transactWrite', after);
+      const restart = interrupt(t, t.catalog, claimed && stage === 'recovery' ? 'receipt' : 'transactWrite', after);
       await t.publish();
       restart();
       await t.publish();
@@ -328,7 +328,7 @@ test('an in-flight success cannot revive a pending save abandoned by another inv
 
 test('two possible snapshots never turn an interrupted claim into a publication', async () => {
   const t = await writer();
-  const restart = interrupt(t, t.catalog, 'transactWrite', false);
+  const restart = interrupt(t, t.catalog, 'receipt', false);
   assert.ok((await t.save()).error);
   restart();
   t.finish();
@@ -348,4 +348,43 @@ test('two possible snapshots never turn an interrupted claim into a publication'
   assert.equal(t.attempt().snapshot, undefined);
   assert.equal(t.head(), undefined);
   assert.equal(t.pending(), undefined);
+});
+
+test('competing claims share the last place until the final failure, including an interrupted creation', async () => {
+  const a = await writer();
+  const b = await writer(a);
+  const { catalog } = a;
+  const pk = 'quota/123';
+  const histories = new Set(Array.from({ length: 99 }, (_, i) => 'history/123/' + String(i).padStart(64, '0')));
+  catalog.items.set(pk, { pk, histories });
+  b.ec2.createSnapshot = async () => { throw new Error('interrupted'); };
+  const [saved, lost] = await Promise.all([a.save(), b.save()]);
+  assert.equal(saved.state, 'pending');
+  assert.equal(lost.error, 'uncertain');
+  assert.equal(catalog.items.get(pk).histories.size, 100);
+  a.finish('failure');
+  await a.publish();
+  assert.equal(a.attempt().state, 'abandoned');
+  assert.equal(b.attempt().state, 'claiming');
+  assert.equal(catalog.items.get(pk).histories.size, 100);
+  b.deps.now = () => b.now() + 30 * 60e3;
+  await b.publish();
+  assert.equal(b.attempt().state, 'abandoned');
+  assert.deepEqual(catalog.items.get(pk), { pk, histories });
+});
+
+test('publication at the limit keeps the place for replacements and losing writers cannot release it', async () => {
+  const a = await writer();
+  const pk = 'quota/123';
+  const histories = new Set(Array.from({ length: 99 }, (_, i) => 'history/123/' + String(i).padStart(64, '0')));
+  a.catalog.items.set(pk, { pk, histories });
+  for (const [n, conclusion] of ['success', 'success', 'cancelled'].entries()) {
+    const job = n ? await writer(a) : a;
+    assert.equal((await job.save()).state, 'pending');
+    job.snapshots.at(-1).State = 'completed';
+    job.finish(conclusion);
+    await job.publish();
+    assert.equal(job.head().generation, n ? 2 : 1);
+    assert.deepEqual(job.catalog.items.get(pk), { pk, histories: new Set([...histories, job.head().pk]) });
+  }
 });

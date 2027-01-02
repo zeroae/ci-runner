@@ -1,0 +1,414 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { volumeJob, fakeCatalog } = require('./volume-job.js');
+const { volumeBroker } = require('./volume-save.js');
+const { volumeSweep } = require('./volume-sweep.js');
+const { createHandler } = require('../functions/volume-publisher.js');
+
+const week = 7 * 86400e3;
+const quota = 'quota/123';
+
+function lifecycle() {
+  const catalog = fakeCatalog();
+  const snapshots = [];
+  const disks = new Map();
+  const jobs = new Map();
+  let now = Date.parse('2027-01-01T12:00:00Z');
+  const clock = () => now;
+  async function launch(writer = true, options = {}) {
+    const n = jobs.size;
+    const t = volumeJob({ writer, catalog, job: 555 + n, check: 987 + n, runner: 77 + n, start: now, ...options });
+    for (const s of snapshots) t.ec2.snapshots.set(s.SnapshotId, s);
+    jobs.set('/repos/zeroae/app/actions/jobs/' + (555 + n), t.github);
+    await t.launch();
+    const b = volumeBroker(t, { snapshots, diskId: 'vol-' + (n + 1) });
+    disks.set(b.disk.VolumeId, { ...b.disk, CreateTime: new Date(t.now()) });
+    const { fetch } = b.deps;
+    const publish = createHandler({
+      ...b.deps, now: clock,
+      fetch: (url, init) => (jobs.get(new URL(url).pathname)?.fetch || fetch)(url, init),
+    });
+    const save = () => b.handler(b.request());
+    const row = () => catalog.items.get(b.attempt);
+    const { destination } = row();
+    const head = () => catalog.items.get(destination);
+    const stop = (interrupted = false) => {
+      t.ecs.tasks.clear();
+      if (interrupted) Object.assign(disks.get(b.disk.VolumeId), { State: 'available', Attachments: [] });
+      else if (t.ecs.requests.at(-1).volumeConfigurations[0].managedEBSVolume.terminationPolicy.deleteOnTermination) {
+        disks.delete(b.disk.VolumeId);
+      }
+    };
+    const finish = async (conclusion = 'success') => {
+      Object.assign(t.github.job, { status: 'completed', conclusion });
+      stop();
+      for (const s of snapshots) if (s.VolumeId === b.disk.VolumeId) s.State = 'completed';
+      await publish();
+    };
+    return { attempt: b.attempt, outcomes: b.logs, deps: b.deps, setTime: t.setTime, row, head, destination, publish, save, finish, stop,
+      ...volumeSweep(b, clock, disks) };
+  }
+  return { launch, catalog, snapshots, disks, advance: (ms) => { now += ms; } };
+}
+
+test('expiry fences late writers from both the empty and published generations through recreation', async () => {
+  const { launch, advance, catalog } = lifecycle();
+  const empty = await launch();
+  const first = await launch();
+  await first.save();
+  await first.finish();
+  const old = await launch();
+  assert.equal(old.row().generation, 1);
+  advance(week + 60000);
+  for (const t of [old, empty]) {
+    t.setTime(first.head().expiresAt - 1000);
+    assert.equal((await t.save()).state, 'pending');
+  }
+  await first.sweep();
+  assert.equal(first.head()?.snapshot, undefined);
+  assert.deepEqual(catalog.items.get(quota).histories, new Set([first.destination]));
+  await empty.finish();
+  assert.equal(empty.row().state, 'abandoned');
+  assert.equal(empty.outcomes.find((l) => l.attempt === empty.attempt && l.state === 'abandoned').reason, 'superseded');
+  assert.equal(first.head()?.snapshot, undefined);
+  const fresh = await launch();
+  assert.equal(fresh.row().source, null);
+  await fresh.save();
+  await fresh.finish();
+  const winner = structuredClone(fresh.head());
+  assert.ok(winner.generation > 1);
+
+  await old.finish();
+  assert.equal(old.row().state, 'abandoned');
+  assert.equal(old.outcomes.find((l) => l.attempt === old.attempt && l.state === 'abandoned').reason, 'superseded');
+  assert.deepEqual(first.head(), winner);
+});
+
+test('only the winner survives replacement, cancellation and failure, then expiry leaves just the generation fence', async () => {
+  const { launch, advance, catalog, snapshots, disks } = lifecycle();
+  const first = await launch();
+  const receipt = await first.save();
+  await first.finish();
+  for (const conclusion of ['failure', 'cancelled', 'success']) {
+    const t = await launch();
+    assert.equal(t.row().source.snapshot, first.head().snapshot);
+    assert.equal((await t.save()).state, 'pending');
+    await t.finish(conclusion);
+  }
+  assert.equal(first.head().snapshot, 'snap-4');
+  assert.equal(disks.size, 0);
+  await first.sweep();
+  assert.deepEqual(snapshots.map((s) => s.SnapshotId), ['snap-4']);
+  assert.ok(first.logs.some((l) => l.attempt === first.attempt && l.state === 'retired'));
+  assert.ok(first.logs.every((l) => !JSON.stringify(l).includes(receipt.receipt)));
+  assert.deepEqual([...catalog.items.keys()].sort(), ['attempt/123/444/2/990', first.destination, quota]);
+  advance(week);
+  await first.sweep();
+  await first.sweep();
+  assert.deepEqual(snapshots, []);
+  assert.deepEqual([...catalog.items.values()], [{ pk: first.destination, generation: 3 }]);
+});
+
+test('an interrupted creation stays recoverable until abandonment and a complete ownership check', async () => {
+  const { launch, advance, snapshots, catalog, disks } = lifecycle();
+  const job = await launch();
+  const { createSnapshot } = job.deps.ec2;
+  const { describeSnapshots } = job.ec2;
+  job.deps.ec2.createSnapshot = async (input) => {
+    await createSnapshot(input);
+    throw new Error('lost private response');
+  };
+  job.deps.ec2.describeSnapshots = async () => ({ Snapshots: [] });
+  assert.equal((await job.save()).error, 'uncertain');
+  job.stop(true);
+  await job.sweep();
+  assert.equal(disks.size, 1);
+  assert.equal(job.row().state, 'claiming');
+  assert.equal(snapshots.length, 1);
+  advance(31 * 60e3);
+  await job.publish();
+  assert.equal(job.row().state, 'abandoned');
+  assert.equal(job.row().snapshot, undefined);
+  const [snapshot] = snapshots;
+  job.ec2.describeSnapshots = async ({ NextToken }) => NextToken
+    ? { Snapshots: [{ ...snapshot, SnapshotId: 'snap-2' }] } : { Snapshots: [snapshot], NextToken: 'more' };
+  await job.sweep();
+  assert.equal(snapshots.length, 1);
+  assert.equal(disks.size, 0);
+  job.ec2.describeSnapshots = async ({ NextToken }) => {
+    if (NextToken) throw new Error('ghs_private');
+    return { Snapshots: [snapshot], NextToken: 'more' };
+  };
+  await assert.rejects(job.sweep(), /Could not clean/);
+  assert.equal(snapshots.length, 1);
+  job.ec2.describeSnapshots = describeSnapshots;
+  await job.sweep();
+  assert.deepEqual(snapshots, []);
+  assert.equal(catalog.items.size, 0);
+});
+
+test('interrupted launches and abandoned claims without snapshots need quiet task evidence and a grace period', async () => {
+  const { launch, advance, catalog } = lifecycle();
+  const job = await launch();
+  const other = await launch(false);
+  job.deps.ec2.createSnapshot = async () => { throw new Error('offline'); };
+  await job.save();
+  job.stop();
+  other.stop();
+  advance(31 * 60e3);
+  await job.publish();
+  await job.sweep();
+  assert.equal(job.row().state, 'abandoned');
+  assert.equal(other.row().state, 'active');
+  advance(2 * 3600e3);
+  job.deps.ecs.listTasks = async ({ startedBy }) => ({ taskArns: startedBy ? ['late'] : [] });
+  await job.sweep();
+  assert.ok(job.row() && other.row());
+  job.deps.ecs.listTasks = async () => ({ taskArns: [] });
+  await job.sweep();
+  assert.deepEqual([...catalog.items.keys()], []);
+});
+
+test('a publication and sweep during capacity retry preserve the selected disk until takeover or cancellation', async () => {
+  for (const cancel of [false, true]) {
+    const { launch, catalog, snapshots, advance } = lifecycle();
+    const first = await launch();
+    await first.save();
+    await first.finish();
+    const replacement = await launch();
+    await replacement.save();
+    const reader = volumeJob({ catalog, job: 888, check: 888, runner: 888 });
+    reader.ec2.snapshots.set('snap-1', snapshots[0]);
+    const { runTask } = reader.ecs;
+    const requests = [];
+    const guard = 'readers/snap-1';
+    let during, nextExpiry;
+    reader.ecs.runTask = async (i) => {
+      requests.push(i.volumeConfigurations[0].managedEBSVolume.snapshotId);
+      if (requests.length > 1) return runTask(i);
+      await replacement.finish();
+      nextExpiry = first.head().expiresAt;
+      await first.sweep();
+      during = [first.head().snapshot, snapshots.map((s) => s.SnapshotId), catalog.items.get(guard)?.readers?.size];
+      if (cancel) Object.assign(reader.github.job, { status: 'completed', conclusion: 'cancelled' });
+      return { tasks: [], failures: [{ reason: 'Capacity is unavailable at this time' }] };
+    };
+    await reader.launch();
+    assert.deepEqual(during, ['snap-2', ['snap-1', 'snap-2'], 1]);
+    assert.deepEqual(requests, cancel ? ['snap-1'] : ['snap-1', 'snap-1']);
+    assert.equal(reader.logs.find((l) => l.handoff)?.handoff, cancel ? 'cancelled' : 'taken over');
+    assert.equal(catalog.items.get(guard)?.readers, undefined);
+    assert.equal(first.head().expiresAt, nextExpiry);
+    advance(3 * 3600e3);
+    await first.sweep();
+    assert.deepEqual(snapshots.map((s) => s.SnapshotId), ['snap-2']);
+    assert.deepEqual([...catalog.items.keys()].sort(), [replacement.attempt, first.destination, quota]);
+    assert.equal((await launch(false)).row().source.snapshot, 'snap-2');
+  }
+});
+
+test('a reader selected just before expiry can finish and refresh its own generation', async () => {
+  const { launch, catalog, snapshots, advance } = lifecycle();
+  const first = await launch();
+  await first.save();
+  await first.finish();
+  const before = first.head().expiresAt;
+  const reader = volumeJob({ catalog, job: 899, check: 899, runner: 899, start: before - 10000 });
+  reader.ec2.snapshots.set('snap-1', snapshots[0]);
+  const { runTask } = reader.ecs;
+  reader.ecs.runTask = async (input) => {
+    advance(week + 1000);
+    reader.setTime(before + 1000);
+    await first.sweep();
+    return runTask(input);
+  };
+  await reader.launch();
+  assert.equal(reader.logs.find((l) => l.handoff)?.handoff, 'taken over');
+  await first.sweep();
+  assert.ok(first.head().expiresAt > before);
+  assert.equal(first.head().snapshot, 'snap-1');
+  assert.equal(snapshots.length, 1);
+});
+
+test('a replacement published after the scan survives a stale expiry request', async () => {
+  const { launch, catalog, snapshots, advance } = lifecycle();
+  const first = await launch();
+  await first.save();
+  await first.finish();
+  advance(week);
+  const next = await launch();
+  assert.equal(next.row().source, null);
+  await next.save();
+  const { transactWrite } = catalog;
+  catalog.transactWrite = async (input) => {
+    if (input.TransactItems[0].Update?.Key.pk === first.destination) {
+      catalog.transactWrite = transactWrite;
+      await next.finish();
+    }
+    return transactWrite(input);
+  };
+  await first.sweep();
+  await first.sweep();
+  assert.equal(first.head().snapshot, 'snap-2');
+  assert.deepEqual(snapshots.map((s) => s.SnapshotId), ['snap-2']);
+});
+
+test('lost replies before and after each retirement write and EC2 deletion are retryable', async () => {
+  for (const stage of ['retiring', 'deleting', 'clearing']) for (const after of [false, true]) {
+    const { launch, catalog, snapshots } = lifecycle();
+    const job = await launch();
+    await job.save();
+    await job.finish('failure');
+    const { transactWrite } = catalog;
+    const { deleteSnapshot, describeSnapshots } = job.ec2;
+    const cut = async (action) => {
+      if (after) await action();
+      throw new Error('lost ghs_private');
+    };
+    catalog.transactWrite = async (input) => {
+      const first = input.TransactItems[0];
+      if ((stage === 'retiring' && first.ConditionCheck?.Key.pk === job.attempt)
+        || (stage === 'clearing' && first.Delete?.Key.pk === job.attempt)) return cut(() => transactWrite(input));
+      return transactWrite(input);
+    };
+    job.ec2.deleteSnapshot = (input) => stage === 'deleting' ? cut(() => deleteSnapshot(input)) : deleteSnapshot(input);
+    await assert.rejects(job.sweep(), /Could not clean/);
+    assert.equal(snapshots.length, Number(stage === 'retiring' || (stage === 'deleting' && !after)));
+    catalog.transactWrite = transactWrite;
+    job.ec2.deleteSnapshot = deleteSnapshot;
+    job.ec2.describeSnapshots = async (i) => {
+      if (snapshots.length) return describeSnapshots(i);
+      throw Object.assign(new Error('gone'), { name: 'InvalidSnapshot.NotFound' });
+    };
+    await job.sweep();
+    await job.sweep();
+    assert.equal(snapshots.length, 0, stage);
+    assert.deepEqual([...catalog.items.keys()], [], stage);
+    assert.doesNotMatch(JSON.stringify(job.logs), /ghs_|zeroae|eyJ|raw-assignment/);
+  }
+});
+
+test('ownership must be exact and a partial catalog or uncertain task cannot authorize deletion', async () => {
+  const { launch, catalog, snapshots } = lifecycle();
+  const job = await launch();
+  await job.save();
+  await job.finish('cancelled');
+  const [original] = snapshots;
+  const { describeSnapshots } = job.ec2;
+  for (const bad of [
+    { OwnerId: 'other' }, { Encrypted: false }, { VolumeId: 'vol-other' }, { SnapshotId: 'snap-999' },
+    ...original.Tags.map((tag) => ({ Tags: original.Tags.map((t) => t === tag ? { ...t, Value: 'other' } : t) })),
+    { Tags: [...original.Tags, { Key: 'CI-RUNNER:stack', Value: 'other' }] },
+  ]) {
+    job.ec2.describeSnapshots = async () => ({ Snapshots: [{ ...original, ...bad }] });
+    await job.sweep();
+    assert.equal(snapshots.length, 1);
+  }
+  job.ec2.describeSnapshots = async () => ({ Snapshots: [original], NextToken: 'more' });
+  await job.sweep();
+  job.ec2.describeSnapshots = describeSnapshots;
+  const { scan } = catalog;
+  catalog.scan = async (i) => {
+    if (i.ExclusiveStartKey) throw new Error('ghs_private');
+    return { ...await scan(i), LastEvaluatedKey: { pk: job.attempt } };
+  };
+  await assert.rejects(job.sweep(), /Cannot list/);
+  catalog.scan = scan;
+  const { ecs } = job.deps;
+  ecs.listTasks = async () => ({ taskArns: ['task'] });
+  ecs.describeTasks = async () => ({ tasks: [{ taskArn: 'task', lastStatus: 'RUNNING', tags: [] }] });
+  await job.sweep();
+  assert.deepEqual(snapshots, [original]);
+  ecs.describeTasks = async () => ({ tasks: [], failures: [{ reason: 'MISSING' }] });
+  await assert.rejects(job.sweep(), /incomplete DescribeTasks/);
+  assert.deepEqual(snapshots, [original]);
+  ecs.listTasks = async () => ({ taskArns: [] });
+  job.ec2.deleteSnapshot = async () => {
+    snapshots.pop();
+    throw Object.assign(new Error('gone'), { name: 'InvalidSnapshot.NotFound' });
+  };
+  await job.sweep();
+  assert.deepEqual(snapshots, []);
+  assert.equal(catalog.items.size, 0);
+});
+
+test('a reader arriving after discovery or a newly published pointer blocks retirement in the transaction', async () => {
+  for (const race of ['reader', 'publication']) {
+    const { launch, catalog, snapshots } = lifecycle();
+    const job = await launch();
+    await job.save();
+    await job.finish('failure');
+    const { transactWrite } = catalog;
+    const guard = 'readers/snap-1';
+    catalog.transactWrite = async (i) => {
+      if (i.TransactItems[0].ConditionCheck?.Key.pk === job.attempt) {
+        catalog.transactWrite = transactWrite;
+        if (race === 'reader') catalog.items.set(guard, { pk: guard, readers: new Set(['busy']) });
+        else catalog.items.set(job.destination, { pk: job.destination, snapshot: 'snap-1' });
+      }
+      return transactWrite(i);
+    };
+    await job.sweep();
+    assert.equal(snapshots.length, 1);
+    assert.equal(catalog.items.get(guard)?.retiring, undefined);
+    assert.equal(job.row().state, 'abandoned');
+  }
+});
+
+test('after a lost quota release the sweeper cannot free the place from under a new claim', async () => {
+  for (const race of ['new claim', 'no claim']) {
+    const { launch, catalog } = lifecycle();
+    const failed = await launch();
+    await failed.save();
+    const { transactWrite } = catalog;
+    catalog.transactWrite = async (i) => {
+      if (i.TransactItems[0].ConditionCheck?.Key.pk === failed.destination) throw new Error('lost with ghs_private');
+      return transactWrite(i);
+    };
+    await failed.finish('failure');
+    assert.equal(failed.row().state, 'abandoned');
+    assert.deepEqual(catalog.items.get(quota).histories, new Set([failed.destination]));
+    const fresh = await launch();
+    catalog.transactWrite = async (i) => {
+      if (race === 'new claim' && i.TransactItems[0].ConditionCheck?.Key.pk === fresh.destination) {
+        catalog.transactWrite = transactWrite;
+        await fresh.save();
+      }
+      return transactWrite(i);
+    };
+    await failed.sweep();
+    if (race === 'new claim') {
+      assert.equal(fresh.row().state, 'pending');
+      assert.deepEqual(catalog.items.get(quota).histories, new Set([fresh.destination]));
+      await fresh.finish();
+      assert.equal(fresh.head().snapshot, fresh.row().snapshot);
+    } else {
+      assert.equal(catalog.items.get(quota)?.histories, undefined);
+    }
+  }
+});
+
+test('a failed deletion is reported by attempt and leaves other abandoned snapshots reclaimable', async () => {
+  const { launch, snapshots, catalog } = lifecycle();
+  const a = await launch();
+  const b = await launch();
+  for (const job of [a, b]) {
+    await job.save();
+    await job.finish('failure');
+  }
+  const { deleteSnapshot } = a.ec2;
+  a.ec2.deleteSnapshot = (i) => {
+    if (i.SnapshotId === 'snap-1') return Promise.reject(new Error('ghs_private'));
+    return deleteSnapshot(i);
+  };
+  await assert.rejects(a.sweep(), /Could not clean/);
+  assert.deepEqual(snapshots.map((s) => s.SnapshotId), ['snap-1']);
+  assert.ok(a.logs.some((l) => l.attempt === a.attempt && l.state === 'cleanup_failed'));
+  assert.ok(a.logs.some((l) => l.attempt === b.attempt && l.state === 'retired'));
+  assert.doesNotMatch(JSON.stringify(a.logs), /ghs_private/);
+  a.ec2.deleteSnapshot = deleteSnapshot;
+  await a.sweep();
+  assert.deepEqual(snapshots, []);
+  assert.equal(catalog.items.size, 0);
+});

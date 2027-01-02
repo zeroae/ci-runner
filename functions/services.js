@@ -1288,7 +1288,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
       let pending;
       try {
         if (!handed) await volume?.end();
-        if (volume?.source && (outcome.handoff === 'taken over' || finished)) await volume.release();
+        if (volume?.source && (outcome.handoff === 'taken over' || finished)) await volume.release(outcome.handoff === 'taken over');
       } catch {
         pending = true;
       }

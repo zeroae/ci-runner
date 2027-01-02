@@ -2,9 +2,10 @@
 // sweeper: scheduled. Terminates the stack's CI runner instances and stops
 // the cluster's tasks older than MAX_AGE, removes the runner group's
 // registrations that are offline and have no instance or task, and deletes the
-// job stacks and detached workspace disks of finished launches. Inlined into
+// job stacks, detached disks and unused snapshots of finished launches. Inlined into
 // the template by scripts/build-template.js as one dependency-free file.
 const crypto = require('node:crypto');
+const { listCatalog, sweepCatalog } = require('./volume-cleanup.js');
 const { releaseReader } = require('./readers.js');
 
 const MAX_AGE_MS = 2 * 60 * 60 * 1000;
@@ -187,36 +188,31 @@ function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, 
   // RunTask answers. Give it its whole launch window AND the maximum task
   // lifetime before trusting an empty cluster listing. Still check every
   // running and stopping task: a timeout is not evidence that one ended.
-  async function listReaders() {
+  function listReaders(rows) {
     const readers = [];
-    let ExclusiveStartKey;
-    do {
-      const page = await catalog.scan({
-        TableName: env.VOLUME_TABLE, ConsistentRead: true, ExclusiveStartKey,
-        Select: 'SPECIFIC_ATTRIBUTES', ProjectionExpression: 'pk, readers',
-        FilterExpression: 'attribute_exists(readers)',
-      }).catch(() => { throw new Error('Cannot list volume readers.'); });
-      if (!Array.isArray(page.Items)) throw new Error('Incomplete volume reader list.');
-      for (const { pk, readers: names } of page.Items) {
-        const snapshot = /^readers\/(snap-[a-f0-9]+)$/.exec(pk)?.[1];
-        if (!snapshot || !(names instanceof Set)) continue;
-        for (const runner of names) {
-          if (now() - launchTime(runner) > MAX_AGE_MS + GRACE_MS) readers.push({ snapshot, runner });
-        }
+    for (const { pk, readers: names } of rows.values()) {
+      const snapshot = /^readers\/(snap-[a-f0-9]+)$/.exec(pk)?.[1];
+      if (!snapshot || !(names instanceof Set)) continue;
+      for (const runner of names) {
+        if (now() - launchTime(runner) > MAX_AGE_MS + GRACE_MS) readers.push({ snapshot, runner });
       }
-      ExclusiveStartKey = page.LastEvaluatedKey;
-    } while (ExclusiveStartKey);
+    }
     return readers;
+  }
+
+  async function launchGone(runner, live) {
+    if (live.has(runner) || !(now() - launchTime(runner) > MAX_AGE_MS + GRACE_MS)) return false;
+    // A task can appear late, after the cluster inventory. Either view
+    // protects its launch and any reader left behind.
+    const startedBy = jobPrefix + runner.slice(runnerPrefix.length);
+    const found = await ecs.listTasks({ cluster: env.CLUSTER, startedBy })
+      .catch(() => { throw new Error('Cannot confirm the workspace task ended.'); });
+    return Array.isArray(found.taskArns) && !found.taskArns.length && !found.nextToken;
   }
 
   async function sweepReaders(readers, live) {
     for (const { snapshot, runner } of readers) {
-      if (live.has(runner)) continue;
-      // Check once more by the launch itself. A task can appear late,
-      // after the cluster inventory. Either view protects its reader.
-      const startedBy = jobPrefix + runner.slice(runnerPrefix.length);
-      const found = await ecs.listTasks({ cluster: env.CLUSTER, startedBy });
-      if (!Array.isArray(found.taskArns) || found.taskArns.length || found.nextToken) continue;
+      if (!await launchGone(runner, live)) continue;
       await releaseReader(catalog, env.VOLUME_TABLE, snapshot, runner);
       log(`sweeper: released workspace reader ${runner}`);
     }
@@ -369,14 +365,20 @@ function createHandler({ catalog, ec2, ecs, cloudformation, secret, fetch, now, 
     const terminated = await sweepInstances(instances);
     const stacks = await attempt(listJobStacks, []);
     const volumes = await attempt(listWorkspaces, []);
-    const readers = catalog ? await attempt(listReaders, []) : [];
+    const rows = catalog && await attempt(() => listCatalog(catalog, env.VOLUME_TABLE)
+      .catch(() => { throw new Error('Cannot list the volume catalog.'); }));
+    const readers = rows ? listReaders(rows) : [];
     const { tasks, stopped } = await checkTasks('RUNNING');
     const removed = runners ? await attempt(() => sweepRunners(token, runners, instances, tasks, removalsEnd)) : [];
     const over = stacks.filter((s) => s.StackStatus !== 'DELETE_IN_PROGRESS' && now() - new Date(s.CreationTime).getTime() > GRACE_MS);
-    const { live, uncertain } = await liveLaunches(tasks, over.length || volumes.length || readers.length);
+    const { live, uncertain } = await liveLaunches(tasks, over.length || volumes.length || rows?.size);
     const deleted = await attempt(() => sweepJobStacks(over, live));
     const reclaimed = await attempt(() => sweepWorkspaces(volumes, live, uncertain));
-    if (!uncertain) await attempt(() => sweepReaders(readers, live));
+    if (rows && !uncertain) {
+      await attempt(() => sweepReaders(readers, live));
+      await attempt(() => sweepCatalog({ catalog, ec2, env, now, log, launchTime, live, launchGone }, rows)
+        .catch(() => { throw new Error('Could not clean up the volume catalog.'); }));
+    }
     if (failures.length) throw failures[0];
     return { terminated, stopped, removed, deleted, reclaimed };
   };
@@ -414,6 +416,8 @@ exports.handler = async (event) => {
           return out;
         },
         describeVolumes: (i) => ec2c.send(new ec2sdk.DescribeVolumesCommand(i)),
+        describeSnapshots: (i) => ec2c.send(new ec2sdk.DescribeSnapshotsCommand(i)),
+        deleteSnapshot: (i) => ec2c.send(new ec2sdk.DeleteSnapshotCommand(i)),
         deleteVolume: (i) => ec2c.send(new ec2sdk.DeleteVolumeCommand(i)),
         terminate: async (InstanceIds) => { await ec2c.send(new ec2sdk.TerminateInstancesCommand({ InstanceIds })); },
       },

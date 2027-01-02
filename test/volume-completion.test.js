@@ -136,7 +136,7 @@ test('a cold writer flushes after cleanup and waits for a discoverable pending r
   };
   const output = await save.run();
   returned = true;
-  assert.deepEqual(commits, [{ returned: false, status: 'in_progress' }]);
+  assert.deepEqual(commits, Array(2).fill({ returned: false, status: 'in_progress' }));
   assert.match(output, /pending receipt/i);
   assert.match(output, /not yet published/i);
   assert.equal(t.github.job.status, 'in_progress');
@@ -311,4 +311,31 @@ test('a restore-only task archive can start a reader but never a writer, even wi
     assert.doesNotMatch(fs.readFileSync(home + '/arguments', 'utf8'), /signed\.example/);
     assert.equal(fs.readFileSync(home + '/config', 'utf8'), 'url = https://signed.example\n');
   }
+});
+
+test('two new histories race for place 100 and only the excess save warns at completion', async () => {
+  const first = volumeJob({ writer: true });
+  const { catalog } = first;
+  const quota = 'quota/123';
+  const previous = Array.from({ length: 99 }, (_, i) => 'history/123/' + String(i).padStart(64, '0'));
+  catalog.items.set(quota, { pk: quota, histories: new Set(previous) });
+  const second = volumeJob({ writer: true, catalog, job: 556, check: 988, jobId: 'other' });
+  const snapshots = [];
+  const results = await Promise.all([first, second].map(async (t) => {
+    await t.launch();
+    const task = resume(t);
+    const setup = task.prepare(permission);
+    assert.equal(setup.status, 0, setup.stderr);
+    task.cleanup(setup.response);
+    const broker = volumeBroker(t, { snapshots });
+    const output = await completion(task, broker).run();
+    return { output, broker };
+  }));
+  assert.equal(snapshots.length, 1);
+  const winner = results.find(({ output }) => /pending receipt/.test(output));
+  const loser = results.find(({ output }) => /::warning::.*skipped.*100/.test(output));
+  assert.ok(winner && loser);
+  assert.deepEqual(loser.broker.logs, [{ attempt: loser.broker.attempt, state: 'skipped', reason: 'quota' }]);
+  const { destination } = catalog.items.get(winner.broker.attempt);
+  assert.deepEqual(catalog.items.get(quota).histories, new Set([...previous, destination]));
 });

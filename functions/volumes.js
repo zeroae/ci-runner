@@ -6,6 +6,7 @@ const { isDeepStrictEqual } = require('node:util');
 
 const { readerChange, releaseReader } = require('./readers.js');
 
+const RETENTION_MS = 7 * 86400e3;
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 
 function attemptKey({ repository_id, run_id, run_attempt, check_run_id }) {
@@ -161,7 +162,29 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
   return {
     get source() { return row.source; },
     writer: row.save && row.pk,
-    release: () => releaseReader(catalog, table, row.source.snapshot, name, callMs()),
+    async release(restored) {
+      const { destination, generation, snapshot } = row.source;
+      if (restored) {
+        // Refresh before dropping protection. An older reader may finish
+        // after a newer one or after the source has been superseded.
+        const expiry = now() + RETENTION_MS;
+        try {
+          await catalog.update({
+            TableName: table, Key: { pk: destination },
+            UpdateExpression: 'SET expiresAt = :expiry',
+            ConditionExpression: '#generation = :generation AND #snapshot = :snapshot AND expiresAt < :expiry',
+            ExpressionAttributeNames: { '#generation': 'generation', '#snapshot': 'snapshot' },
+            ExpressionAttributeValues: { ':generation': generation, ':snapshot': snapshot, ':expiry': expiry },
+          }, callMs());
+        } catch (e) {
+          if (e.name !== 'ConditionalCheckFailedException') {
+            const current = await readVolume(catalog, table, destination, callMs());
+            if (current?.snapshot === snapshot && current.expiresAt < expiry) throw e;
+          }
+        }
+      }
+      await releaseReader(catalog, table, snapshot, name, callMs());
+    },
     async startColdIfMissing() {
       const source = row.source;
       if (!source || await snapshotState(ec2, source, callMs()) !== 'missing') return false;
@@ -177,4 +200,4 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
   };
 }
 
-module.exports = { volumeLaunch, attemptKey, matchesJob, readVolume };
+module.exports = { RETENTION_MS, volumeLaunch, attemptKey, matchesJob, readVolume };

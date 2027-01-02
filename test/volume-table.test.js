@@ -51,6 +51,11 @@ async function tableFor(t) {
   });
   while ((await aws.dynamodb('DescribeTable', { TableName })).Table.TableStatus !== 'ACTIVE') await new Promise((r) => setTimeout(r, 20));
   return {
+    async scan(input) {
+      const page = await aws.dynamodb('Scan', encodeItem({ ...input, Limit: 10 }));
+      return { Items: page.Items.map((item) => mapValues(item, decode)),
+        LastEvaluatedKey: page.LastEvaluatedKey && mapValues(page.LastEvaluatedKey, decode) };
+    },
     async query(input) {
       const page = await aws.dynamodb('Query', encodeItem(input));
       return { Items: page.Items.map((item) => mapValues(item, decode)),
@@ -91,17 +96,17 @@ test('the catalog accepts one runner and a consistent lookup by signed attempt r
   await t.test('a concurrent change fences the save, and a receipt makes both keys readable together', async (t) => {
     const { handler, request, snapshots, deps } = volumeBroker(winner);
     assert.equal(row.save, true);
-    const { update } = catalog;
+    const { transactWrite } = catalog;
     for (const change of [{ runner_id: 78 }, { runner_name: 'replacement' }, { task: 'replacement' }, { revision: 3 }, { state: 'ended' }]) {
       await catalog.put({ TableName, Item: row });
-      catalog.update = async (i) => {
+      catalog.transactWrite = async (i) => {
         await catalog.put({ TableName, Item: { ...row, ...change } });
-        return update(i);
+        return transactWrite(i);
       };
       assert.deepEqual(await handler(request()), { error: 'superseded' });
       assert.equal(snapshots.length, 0);
     }
-    catalog.update = update;
+    catalog.transactWrite = transactWrite;
     await catalog.put({ TableName, Item: row });
     const result = await handler(request());
     assert.equal(result.state, 'pending', JSON.stringify(result));
@@ -149,6 +154,7 @@ test('a selection transaction adds just this launch to the readers and cannot ra
   await reader.launch();
   assert.deepEqual(during?.readers, new Set(['other', 'ci-runner-20270101120000-556']), JSON.stringify(reader.logs));
   assert.deepEqual((await readGuard()).readers, new Set(['other']));
+  assert.equal((await readVolume(catalog, TableName, destination)).expiresAt, Date.parse(reader.github.job.steps[0].started_at) + 7 * 86400e3);
   await catalog.put({ TableName, Item: { pk: 'readers/' + snapshot, retiring: true } });
   const next = volumeJob({ catalog, job: 557, check: 989 });
   next.ec2.snapshots.set(snapshot, disk);
@@ -203,4 +209,56 @@ test('publication compares the launch generation and removes just the resolved w
   assert.equal((await read(slow.attempt)).state, 'abandoned');
   assert.equal((await read('pending/' + destination))?.attempts, undefined);
   assert.deepEqual(await read(destination), winner);
+});
+
+test('the quota, retirement guard and generation fence hold together in the real table expressions', { skip }, async (t) => {
+  const catalog = await tableFor(t);
+  const read = (pk) => readVolume(catalog, TableName, pk);
+  const quota = 'quota/123';
+  const histories = new Set(Array.from({ length: 99 }, (_, n) => 'history/123/' + String(n).padStart(64, '0')));
+  await catalog.put({ TableName, Item: { pk: quota, histories } });
+  const snapshots = [];
+  const writers = [];
+  for (const [i, jobId] of ['one', 'two', 'one'].entries()) {
+    const job = volumeJob({ writer: true, catalog, jobId, job: 555 + i, check: 987 + i });
+    await job.launch();
+    const broker = volumeBroker(job, { snapshots, diskId: 'vol-' + (i + 1) });
+    writers.push({ job, ...broker });
+  }
+  const [a, b, c] = writers;
+  assert.equal((await a.handler(a.request())).state, 'pending');
+  assert.deepEqual(await b.handler(b.request()), { error: 'quota' });
+  assert.equal((await c.handler(c.request())).state, 'pending');
+  assert.equal(snapshots.length, 2);
+  const { destination } = await read(a.attempt);
+  histories.add(destination);
+  assert.deepEqual((await read(quota)).histories, histories);
+  for (const [writer, conclusion] of [[a, 'success'], [c, 'cancelled']]) {
+    Object.assign(writer.job.github.job, { status: 'completed', conclusion });
+    writer.job.ecs.tasks.clear();
+    snapshots[0].State = 'completed';
+    await require('../functions/volume-publisher.js').createHandler(writer.deps)();
+  }
+  assert.equal((await read(destination)).snapshot, 'snap-1');
+  assert.deepEqual(await read(quota), { pk: quota, histories });
+  // Keep the other 99 places occupied during catalog reconciliation.
+  for (const pk of histories) {
+    if (pk !== destination) await catalog.put({ TableName, Item: { pk, snapshot: 'snap-ff', generation: 1 } });
+  }
+  const { sweep } = require('./volume-sweep.js').volumeSweep(a, () => a.job.now() + 8 * 86400e3);
+  for (const id of ['snap-1', 'snap-2']) {
+    await catalog.put({ TableName, Item: { pk: 'readers/' + id, readers: new Set(['busy']) } });
+  }
+  await sweep();
+  assert.equal(snapshots.length, 2);
+  assert.equal((await read(destination)).generation, 1);
+  for (const id of ['snap-1', 'snap-2']) await catalog.put({ TableName, Item: { pk: 'readers/' + id } });
+  await sweep();
+  assert.deepEqual(snapshots, []);
+  assert.deepEqual(await read(destination), { pk: destination, generation: 2 });
+  histories.delete(destination);
+  assert.deepEqual(await read(quota), { pk: quota, histories });
+  for (const key of [a.attempt, b.attempt, c.attempt, 'readers/snap-1', 'readers/snap-2', 'pending/' + destination]) {
+    assert.equal(await read(key), undefined, key);
+  }
 });

@@ -39,6 +39,7 @@ test('both Fargate capacities and architectures restore the published disk to th
     assert.equal(plan.sizeInGiB, 73);
     assert.equal(plan.path, '/home/runner/_work/renamed/renamed');
     assert.equal(t.catalog.items.get(attempt).save, false);
+    assert.equal(t.catalog.items.get(t.head.pk).expiresAt, Date.parse(t.github.job.steps[0].started_at) + 7 * 86400e3);
     assert.equal(t.logs.find((l) => l.handoff)?.handoff, 'taken over');
   }
 });
@@ -156,6 +157,7 @@ test('a publication or cleanup winning selection cannot leave a reader of a repl
 test('a cancelled launch releases only once ECS has ruled out a live reader, including on a lost reply', async () => {
   for (const when of ['before request', 'refused', 'stopping', 'stopped', 'uncertain']) {
     const t = await reader();
+    const expiry = t.head.expiresAt;
     const cancel = () => Object.assign(t.github.job, { status: 'completed', conclusion: 'cancelled' });
     const { transactWrite } = t.catalog;
     const { runTask, describeTasks } = t.ecs;
@@ -183,6 +185,7 @@ test('a cancelled launch releases only once ECS has ruled out a live reader, inc
     await t.launch();
     assert.equal(t.logs.find((l) => l.handoff)?.handoff, 'cancelled', when);
     assert.equal(t.catalog.items.get(attempt).state, 'ended');
+    assert.equal(t.catalog.items.get(t.head.pk).expiresAt, expiry);
     assert.equal(!!readers(t)?.has(runnerName), ['stopping', 'uncertain'].includes(when), when);
   }
 });
@@ -336,4 +339,25 @@ test('a stopped task from another capacity attempt does not release or replace t
   assert.equal(t.logs.find((l) => l.handoff)?.handoff, 'taken over');
   assert.equal(t.ecs.tasks.size, 1);
   assert.equal(readers(t), undefined);
+});
+
+test('losing the refresh reply still releases a restored reader without rolling a newer expiry back', async () => {
+  const t = await reader();
+  const { update } = t.catalog;
+  let expiry;
+  t.catalog.update = async (input) => {
+    if (!expiry && input.Key.pk === t.head.pk) {
+      await update(input);
+      const current = t.catalog.items.get(t.head.pk);
+      expiry = current.expiresAt + 5000;
+      current.expiresAt = expiry;
+      throw new Error('lost private refresh reply');
+    }
+    return update(input);
+  };
+  await t.launch();
+  assert.equal(t.logs.find((l) => l.handoff)?.handoff, 'taken over');
+  assert.equal(t.catalog.items.get(t.head.pk).expiresAt, expiry);
+  assert.equal(readers(t), undefined);
+  assert.doesNotMatch(JSON.stringify(t.logs), /private refresh/);
 });

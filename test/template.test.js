@@ -239,7 +239,7 @@ test('the launcher keeps the waiting line in its own table, whose lapsed places 
   assert.match(resource('WaitingTable'), /\n {6}TimeToLiveSpecification: \{ AttributeName: until, Enabled: true \}\n/);
 });
 
-test('the launcher can check histories and write only attempts and reader protection in its own catalog', () => {
+test('the launcher records attempts and readers and refreshes only restored history in its own catalog', () => {
   const grants = statements(resource('LauncherRole', built)).filter((s) => /dynamodb:/.test(s) && !/WaitingTable/.test(s));
   assert.deepEqual(grants.map((s) => s.trim().split(/\n +/)), [
     ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
@@ -250,6 +250,9 @@ test('the launcher can check histories and write only attempts and reader protec
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*"]'],
     ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["readers/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*"]',
+      'ForAllValues:StringEquals:', 'dynamodb:Attributes: [pk, generation, snapshot, expiresAt]'],
   ]);
   assert.match(resource('LauncherRole', built), /Action: ec2:DescribeSnapshots\n +Resource: "\*"/);
   assert.doesNotMatch(resource('LauncherRole', built), /ec2:(Create|Delete|Modify)Snapshot/);
@@ -261,15 +264,38 @@ test('the launcher can check histories and write only attempts and reader protec
   assert.doesNotMatch(table, /TimeToLiveSpecification|KeyType: RANGE/);
   assert.match(resource('LauncherFunction', built), /VOLUME_TABLE: !Ref VolumeTable\n/);
   assert.match(resource('SweeperFunction', built), /VOLUME_TABLE: !Ref VolumeTable\n/);
-  const sweeper = statements(resource('SweeperRole', built)).filter((s) => /dynamodb:/.test(s));
+});
+
+test('only the sweeper retires snapshots and deletes stale catalog records', () => {
+  assert.match(resource('SweeperFunction', built), /ACCOUNT_ID: !Ref AWS::AccountId\n/);
+  const role = resource('SweeperRole', built);
+  const snapshots = statements(role).filter((s) => /ec2:.*Snapshot/.test(s));
+  assert.deepEqual(snapshots.map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: ec2:DescribeSnapshots', 'Resource: "*"'],
+    ['Allow', 'Action: ec2:DeleteSnapshot', 'Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"',
+      'Condition:', 'StringEquals:', 'ec2:Owner: !Ref AWS::AccountId',
+      'aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName', 'aws:ResourceTag/ci-runner:purpose: workspace',
+      'StringLike:', 'aws:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"',
+      'aws:ResourceTag/ci-runner:attempt: "attempt/?*/?*/?*/?*"', 'aws:ResourceTag/ci-runner:claim: "?*"'],
+  ]);
+  assert.equal(built.match(/ec2:DeleteSnapshot\b/g).length, 1);
+  const sweeper = statements(role).filter((s) => /dynamodb:/.test(s));
   assert.deepEqual(sweeper.map((s) => s.trim().split(/\n +/)), [
     ['Allow', 'Action: dynamodb:Scan', 'Resource: !GetAtt VolumeTable.Arn',
-      'Condition:', 'ForAllValues:StringEquals:', 'dynamodb:Attributes: [pk, readers]',
+      'Condition:', 'ForAllValues:StringEquals:', 'dynamodb:Attributes: [pk, readers, retiring, snapshot, generation, expiresAt, histories, attempts, state, claim, disk, runner_name, destination]',
       'StringEquals:', 'dynamodb:Select: SPECIFIC_ATTRIBUTES'],
     ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["readers/*"]'],
+    ['Allow', 'Action: dynamodb:ConditionCheckItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "history/*", "readers/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*", "quota/*"]',
+      'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
+    ['Allow', 'Action: dynamodb:DeleteItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "quota/*", "readers/*"]',
+      'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
   ]);
-  assert.equal(built.match(/!GetAtt VolumeTable\.Arn/g).length, 11);
+  assert.equal(built.match(/!GetAtt VolumeTable\.Arn/g).length, 16);
 });
 
 // Service jobs (#78).
@@ -531,9 +557,10 @@ test('only the volume broker role can claim and register a workspace save, with 
     ['Allow', 'Action: [logs:CreateLogStream, logs:PutLogEvents]', 'Resource: !GetAtt VolumeBrokerLogGroup.Arn'],
     ['Allow', 'Action: secretsmanager:GetSecretValue', 'Resource: !Ref AppSecret'],
     ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
-      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*"]'],
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "quota/*"]'],
     ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
-      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*"]'],
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "quota/*"]',
+      'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
     ['Allow', 'Action: ecs:DescribeTasks', 'Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"',
       'Condition:', 'StringEquals:', 'aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName'],
     ['Allow', 'Action: [ec2:DescribeVolumes, ec2:DescribeSnapshots]', 'Resource: "*"'],
@@ -567,8 +594,10 @@ test('only the schedule invokes the volume publisher and it can resolve saves wi
       'Condition:', 'ForAllValues:StringEquals:', 'dynamodb:LeadingKeys: ["pending", "claiming"]'],
     ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "history/*"]'],
+    ['Allow', 'Action: dynamodb:ConditionCheckItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*"]'],
     ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
-      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "history/*"]',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "history/*", "quota/*"]',
       'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
     ['Allow', 'Action: ec2:DescribeSnapshots', 'Resource: "*"'],
   ]);

@@ -71,6 +71,10 @@ function createHandler(deps) {
         const disk = await workspace(row, env.STACK_NAME, ecs, ec2);
         if (!disk) return refuse('workspace');
         saved = await save(row, disk);
+        if (saved?.skipped === 'quota') {
+          log(JSON.stringify({ attempt, state: 'skipped', reason: 'quota' }));
+          return { error: 'quota' };
+        }
         if (!saved || !['pending', 'claiming'].includes(saved.state) || !eligible(saved, claims, attempt)) return refuse('superseded');
       } else if (row.state === 'claiming' || row.state === 'pending') {
         saved = await follow(row);

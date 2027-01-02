@@ -6,6 +6,9 @@ const { claims, sign, JWKS_URL, fakeFetch } = require('./oidc.js');
 const { createHandler } = require('../functions/volume-broker.js');
 const { attemptKey } = require('../functions/volumes.js');
 
+// Deleting an older snapshot must never recycle another snapshot's ID.
+const sequences = new WeakMap();
+
 function volumeBroker(t, { snapshots = [], diskId = 'vol-0123456789abcdef0' } = {}) {
   const { assignment, secret, now, github, catalog, ecs } = t;
   const env = { STACK_NAME: 'ci-runner', GITHUB_ORG_ID: '11018406', VOLUME_TABLE: 'ci-runner-volumes', ACCOUNT_ID: '123456789012' };
@@ -39,8 +42,10 @@ function volumeBroker(t, { snapshots = [], diskId = 'vol-0123456789abcdef0' } = 
     async createSnapshot({ VolumeId, TagSpecifications }) {
       assert.equal(VolumeId, disk.VolumeId);
       assert.equal(TagSpecifications[0].ResourceType, 'snapshot');
+      const id = (sequences.get(snapshots) ?? snapshots.length) + 1;
+      sequences.set(snapshots, id);
       const snapshot = {
-        SnapshotId: 'snap-' + (snapshots.length + 1), VolumeId, Encrypted: disk.Encrypted, VolumeSize: disk.Size,
+        SnapshotId: 'snap-' + id, VolumeId, Encrypted: disk.Encrypted, VolumeSize: disk.Size,
         State: 'pending', OwnerId: env.ACCOUNT_ID, Tags: TagSpecifications[0].Tags,
       };
       snapshots.push(snapshot);
@@ -59,4 +64,12 @@ function volumeBroker(t, { snapshots = [], diskId = 'vol-0123456789abcdef0' } = 
   return { snapshots, attempt, task, disk, ec2, deps, logs, request, handler: createHandler(deps) };
 }
 
-module.exports = { volumeBroker };
+// Both writes now use transactions. Identify the cut by its observable
+// effect on the launch, so a retry exercises the same failure.
+function saveOperation(name, input) {
+  if (name !== 'transactWrite') return name;
+  const values = input.TransactItems[0].Update?.ExpressionAttributeValues;
+  return values?.[':active'] ? 'claim' : values?.[':pending'] ? 'receipt' : name;
+}
+
+module.exports = { volumeBroker, saveOperation };

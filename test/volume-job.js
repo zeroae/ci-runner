@@ -46,11 +46,19 @@ function fakeCatalog() {
       const rows = [...items.values()];
       const start = ExclusiveStartKey ? rows.findIndex((r) => r.pk === ExclusiveStartKey.pk) + 1 : 0;
       const page = rows.slice(start, start + 2);
-      const Items = page.filter((r) => r.readers).map(({ pk, readers }) => ({ pk, readers: new Set(readers) }));
+      const Items = structuredClone(page);
       return { Items, ...(start + 2 < rows.length && { LastEvaluatedKey: { pk: page[1].pk } }) };
     },
     async update({ TableName, Key, ExpressionAttributeValues: v }) {
       assert.equal(TableName, env.VOLUME_TABLE);
+      if (Key.pk.startsWith('history/')) {
+        const head = items.get(Key.pk);
+        if (head?.generation !== v[':generation'] || head.snapshot !== v[':snapshot'] || head.expiresAt >= v[':expiry']) {
+          throw Object.assign(new Error('changed'), { name: 'ConditionalCheckFailedException' });
+        }
+        items.set(Key.pk, { ...head, expiresAt: v[':expiry'] });
+        return;
+      }
       if (Key.pk.startsWith('readers/')) {
         const guard = items.get(Key.pk);
         if (!guard?.readers) throw Object.assign(new Error('gone'), { name: 'ConditionalCheckFailedException' });
@@ -58,14 +66,52 @@ function fakeCatalog() {
         if (!guard.readers.size) delete guard.readers;
         return;
       }
-      const old = items.get(Key.pk);
-      if (old?.state !== v[':active'] || old.runner_id !== v[':runner'] || old.runner_name !== v[':name'] || old.task !== v[':task']
-        || old.revision !== v[':revision'] || !old.eligible || !old.save || old.destination !== v[':destination'] || old.claim) {
-        throw Object.assign(new Error('condition failed'), { name: 'ConditionalCheckFailedException' });
-      }
-      items.set(Key.pk, { ...old, state: v[':claiming'], disk: v[':disk'], claim: v[':claim'], started: v[':started'] });
+      assert.fail('unexpected update');
     },
     async transactWrite({ TransactItems }) {
+      const conflict = () => Object.assign(new Error('transaction cancelled'), { name: 'TransactionCanceledException' });
+      const [{ Delete: remove, ConditionCheck: terminal }] = TransactItems;
+      if (remove) {
+        const row = items.get(remove.Key.pk);
+        const entries = remove.ExpressionAttributeNames['#entries'];
+        const v = remove.ExpressionAttributeValues;
+        if (entries ? row?.[entries] || row?.retiring : row?.state !== v[':state'] || row.snapshot !== v[':snapshot']
+          || (v[':runner'] ? row.runner_name !== v[':runner'] : row.claim !== v[':claim'])) throw conflict();
+        const guard = TransactItems[1]?.Delete;
+        if (guard && items.get(guard.Key.pk)?.retiring !== v[':claim']) throw conflict();
+        if (guard) items.delete(guard.Key.pk);
+        items.delete(remove.Key.pk);
+        return;
+      }
+      if (terminal?.Key.pk.startsWith('attempt/')) {
+        const [, { ConditionCheck: check }, { Update: mark }] = TransactItems;
+        const row = items.get(terminal.Key.pk);
+        const v = terminal.ExpressionAttributeValues;
+        const guard = items.get(mark.Key.pk);
+        if (row?.state !== v[':state'] || row.claim !== v[':claim'] || row.destination !== v[':destination']
+          || row.snapshot !== v[':snapshot'] || items.get(check.Key.pk)?.snapshot === check.ExpressionAttributeValues[':snapshot']
+          || guard?.readers || (guard?.retiring && guard.retiring !== row.claim)) throw conflict();
+        items.set(mark.Key.pk, { ...mark.Key, retiring: row.claim });
+        return;
+      }
+      if (TransactItems[0].Update?.Key.pk.startsWith('history/')) {
+        const [{ Update: expiry }, { ConditionCheck: guard }] = TransactItems;
+        const head = items.get(expiry.Key.pk);
+        const v = expiry.ExpressionAttributeValues;
+        if (head?.generation !== v[':previous'] || head.snapshot !== v[':snapshot'] || head.expiresAt > v[':now']
+          || items.get(guard.Key.pk)?.readers) throw conflict();
+        items.set(head.pk, { pk: head.pk, generation: v[':next'] });
+        return;
+      }
+      if (TransactItems[0].ConditionCheck && TransactItems[1].Update) {
+        const [{ ConditionCheck: check }, { Update: release }] = TransactItems;
+        const quota = items.get(release.Key.pk);
+        const dest = check.Key.pk;
+        if (items.get(dest)?.snapshot || quota?.[dest] || !quota?.histories?.has(dest)) throw conflict();
+        quota.histories.delete(dest);
+        if (!quota.histories.size) delete quota.histories;
+        return;
+      }
       if (TransactItems[0].ConditionCheck) {
         const [{ ConditionCheck: check }, { Put: put }, { Update: update }] = TransactItems;
         const head = items.get(check.Key.pk);
@@ -84,9 +130,26 @@ function fakeCatalog() {
       const [{ Update: attempt }, { Update: index } = {}] = TransactItems;
       const row = items.get(attempt.Key.pk);
       const v = attempt.ExpressionAttributeValues;
+      if (v[':active']) {
+        const q = index.ExpressionAttributeValues;
+        const quota = structuredClone(items.get(index.Key.pk) ?? index.Key);
+        quota.histories ??= new Set();
+        const dest = q[':destination'];
+        if (row?.state !== v[':active'] || row.runner_id !== v[':runner'] || row.runner_name !== v[':name'] || row.task !== v[':task']
+          || row.revision !== v[':revision'] || !row.eligible || !row.save || row.destination !== v[':destination'] || row.claim
+          || (quota.histories.size >= q[':limit'] && !quota.histories.has(dest))) {
+          throw Object.assign(new Error('condition failed'), { name: 'TransactionCanceledException' });
+        }
+        quota.histories.add(dest);
+        (quota[dest] ??= new Set()).add(v[':claim']);
+        items.set(quota.pk, quota);
+        items.set(row.pk, { ...row, state: v[':claiming'], disk: v[':disk'], claim: v[':claim'], started: v[':started'] });
+        return;
+      }
       if (v[':result']) {
-        const history = TransactItems[2]?.Update;
-        const conflict = () => Object.assign(new Error('transaction cancelled'), { name: 'TransactionCanceledException' });
+        const quota = items.get(TransactItems.at(-1).Update.Key.pk);
+        const history = TransactItems.find(({ Update }) => Update.Key.pk.startsWith('history/'))?.Update;
+        if (!quota?.[row?.destination]?.has(v[':claim'])) throw conflict();
         if (row?.state !== v[':from'] || row.claim !== v[':claim'] || row.snapshot !== v[':snapshot']) throw conflict();
         if (history) {
           const values = history.ExpressionAttributeValues;
@@ -97,7 +160,9 @@ function fakeCatalog() {
             repo: values[':repo'], expiresAt: values[':expiry'],
           });
         }
-        if (index) {
+        quota[row.destination].delete(row.claim);
+        if (!quota[row.destination].size) delete quota[row.destination];
+        if (index?.Key.pk.startsWith('pending/')) {
           const pending = items.get(index.Key.pk);
           for (const pk of index.ExpressionAttributeValues[':attempts']) pending.attempts.delete(pk);
           if (!pending.attempts.size) delete pending.attempts;
@@ -126,10 +191,10 @@ function fakeCatalog() {
 
 function volumeJob({ catalog = fakeCatalog(), writer = false, repo = 'zeroae/app', id = 123, branch = 'main', arch = 'x64',
   capacity = 'ci-fargate', cpu = 2, workflow = 'build.yml', jobId = 'compile', markerId = 'disk',
-  runId = 444, attempt = 2, job = 555, check = 987, runner = 77, sha = 'a'.repeat(40) } = {}) {
+  start = Date.parse('2027-01-01T12:00:00Z'), runId = 444, attempt = 2, job = 555, check = 987, runner = 77, sha = 'a'.repeat(40) } = {}) {
   const tmp = temp('volume-');
   const seen = path.join(tmp, 'seen');
-  let clock = Date.parse('2027-01-01T12:00:00Z');
+  let clock = start;
   const now = () => clock;
   const logs = [], sent = [], requests = [], templates = [], secrets = [];
   const log = (line) => logs.push(JSON.parse(line));
@@ -245,7 +310,7 @@ function volumeJob({ catalog = fakeCatalog(), writer = false, repo = 'zeroae/app
     const result = await handle({ Records: [{ body, messageId: '1' }] }, { getRemainingTimeInMillis: () => 900e3 });
     assert.deepEqual(result.batchItemFailures, [], JSON.stringify(logs));
   };
-  return { launch, enqueue, github, secret, ec2, ecs, catalog, now, plan, delivery, assignment, marker, logs, templates, secrets, sent };
+  return { launch, enqueue, github, secret, ec2, ecs, catalog, now, setTime: (ms) => { clock = ms; }, plan, delivery, assignment, marker, logs, templates, secrets, sent };
 }
 
 module.exports = { fakeCatalog, volumeJob };

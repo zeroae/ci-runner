@@ -1,7 +1,9 @@
 'use strict';
+const { settle, releaseSlot } = require('./volume-quota.js');
 const { createJobReader } = require('./volume-github.js');
-const { createSaves, isWriter, ownedSnapshot } = require('./volume-save.js');
-const { readVolume } = require('./volumes.js');
+const { ownedSnapshot } = require('./volume-snapshots.js');
+const { createSaves, isWriter } = require('./volume-save.js');
+const { RETENTION_MS, readVolume } = require('./volumes.js');
 
 // Count from the broker's claim, including time spent waiting for EC2 to
 // show the snapshot or an invocation to finish registering its identity.
@@ -44,10 +46,11 @@ function createHandler(deps) {
         ExpressionAttributeValues: {
           ...(row.generation !== null && { ':previous': row.generation }),
           ':next': generation, ':snapshot': row.snapshot, ':size': snapshot.VolumeSize,
-          ':expiry': now() + 7 * 86400e3, ':repo': row.repo,
+          ':expiry': now() + RETENTION_MS, ':repo': row.repo,
         },
       },
     });
+    TransactItems.push(settle(TableName, row));
     try {
       await catalog.transactWrite({ TransactItems });
     } catch (error) {
@@ -64,6 +67,7 @@ function createHandler(deps) {
       if (current.state !== state) return;
     }
     log(JSON.stringify({ attempt: row.pk, state, ...(reason ? { reason } : { generation }) }));
+    if (reason) await releaseSlot(catalog, TableName, row.destination);
   }
 
   async function check(pk) {

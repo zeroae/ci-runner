@@ -32,6 +32,7 @@ async function complete({ env, exec, fetch, timeout = 30000, controller = new Ab
     if (identity === token) throw new Error();
     problem = 'no pending receipt was confirmed';
     const reply = await invoke(save, identity, token, run);
+    if (reply.error === 'quota') return `::warning::${label} skipped. This repository has reached its limit of 100 volume histories.`;
     if (reply.error) return `::warning::${label} was refused by the volume broker.`;
     if (reply.state !== 'pending' || typeof reply.receipt !== 'string' || !reply.receipt) throw new Error();
     return `${label} has a pending receipt. The generation is not yet published.`;

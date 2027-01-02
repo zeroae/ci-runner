@@ -1683,6 +1683,41 @@ caller-supplied volume ID is needed. See the
 [role migration](runbook.md#proposed-broker-role-migration) for the
 temporary overlap with `ArtifactRole`.
 
+### Retention and cleanup on the Spec #123 branch
+
+These paths await the combined live proof. The broker reserves a place in
+`quota/<repository id>` in the transaction that claims a save, before asking
+EC2 for a snapshot. Claims for the same destination share one of the 100
+places. At capacity the job gets a warning and can finish. The publisher
+removes a claim when it publishes or abandons the attempt. The publisher or
+sweeper can give the place back only when the destination has neither a
+publication nor another claim.
+
+A publication and a confirmed worker takeover after restore each set the
+source history's expiry to seven days later. A pending replacement leaves
+the previous snapshot readable until it expires. The sweeper checks expiry,
+generation and snapshot again and requires an empty reader set. It clears
+the publication and advances the counter. Keep the counter even after the
+last snapshot is gone. Otherwise a delayed writer could match a second
+empty history or another generation 1.
+
+The sweeper checks the source disk, encryption, account and all five
+ownership tags. It claims retirement in one transaction that checks the
+terminal attempt, the unpublished snapshot and absence of readers. It
+keeps the claim across a failed delete. A later sweep can finish the same
+deletion. An interrupted launch keeps its reader through the launch window
+and maximum task lifetime. The sweeper checks running and stopping tasks
+and looks up the launch by `startedBy` again before releasing it.
+
+Match JSON log lines by `attempt` (`attempt/<repository id>/<run id>/<run attempt>/<check run id>`).
+The volume broker logs `state=pending` with a receipt, `state=skipped` with
+`reason=quota`, or `refused` with a code. A request without verified IDs
+has no attempt in the log. The volume publisher reports `retry`, `abandoned`
+with a reason, or `published` with the generation. The sweeper logs
+`retired` for a removed snapshot, `cleared` for a stale attempt without
+one, `deferred` for uncertain ownership and `cleanup_failed` for a failed
+cleanup call. Only `published` establishes that the generation was ready.
+
 ## The artifact store
 
 A job of a private org repo, on a CI runner, saves a file to the stack's

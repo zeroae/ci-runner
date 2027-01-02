@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { claims, fakeFetch, sign, stranger, NOW } = require('./oidc.js');
 const { volumeJob } = require('./volume-job.js');
-const { volumeBroker } = require('./volume-save.js');
+const { volumeBroker, saveOperation } = require('./volume-save.js');
 const { createHandler } = require('../functions/volume-broker.js');
 
 test('only a signed, private org token for this volume broker can identify an attempt', async () => {
@@ -123,21 +123,21 @@ test('a receipt identifies one tagged pending snapshot by attempt and destinatio
   assert.equal(saved.generation, null);
   assert.ok(saved.started >= row.created);
   assert.deepEqual(catalog.items.get('pending/' + destination), { pk: 'pending/' + destination, attempts: new Set([attempt]) });
-  assert.equal(catalog.items.size, 2);
+  assert.equal(catalog.items.size, 3);
   assert.deepEqual(logs, [{ attempt, state: 'pending', receipt: result.receipt }]);
 });
 
 test('a changed binding after verification invalidates the claim even if all other fields match', async () => {
   const { catalog, request, handler, snapshots, attempt, row } = await writer();
-  const { update } = catalog;
+  const { transactWrite } = catalog;
   for (const change of [
     { state: 'ended' }, { task: 'another-task' }, { revision: 3 }, { runner_name: 'replacement' }, { runner_id: 78 }, { save: false },
     { eligible: false }, { destination: 'history/123/another' },
   ]) {
     const newer = { ...row, ...change };
-    catalog.update = async (i) => {
+    catalog.transactWrite = async (i) => {
       catalog.items.set(attempt, newer);
-      return update(i);
+      return transactWrite(i);
     };
     assert.deepEqual(await handler(request()), { error: 'superseded' }, JSON.stringify(change));
     assert.deepEqual([...catalog.items.values()], [newer]);
@@ -158,12 +158,12 @@ test('concurrent requests and a lost acknowledgement all recover the same receip
   assert.deepEqual(await handler(request({ sha: 'b'.repeat(40) })), { error: 'ineligible' });
   assert.deepEqual(catalog.items, saved);
   assert.equal(catalog.items.get(attempt).claim, replies[0].receipt);
-  assert.equal(catalog.items.size, 2);
+  assert.equal(catalog.items.size, 3);
   assert.equal(snapshots.length, 1);
 });
 
 test('a cold retry after interruption at either side of every write only adopts a proven snapshot', async () => {
-  for (const operation of ['update', 'createSnapshot', 'transactWrite']) {
+  for (const operation of ['claim', 'createSnapshot', 'receipt']) {
     for (const after of [false, true]) {
       const { request, handler, deps, catalog, ec2, row, attempt, snapshots, logs } = await writer();
       const history = { pk: row.destination, generation: 42, snapshot: 'snap-previous', sizeInGiB: 50 };
@@ -174,13 +174,14 @@ test('a cold retry after interruption at either side of every write only adopts 
       const calls = [];
       // Simulate the Lambda going away. Keep only the writes that reached
       // the service, and start a fresh handler against that durable state.
-      for (const [service, op] of [[catalog, 'get'], [catalog, 'update'], [catalog, 'transactWrite'],
+      for (const [service, op] of [[catalog, 'get'], [catalog, 'transactWrite'],
         [ec2, 'createSnapshot'], [ec2, 'describeSnapshots']]) {
         const call = service[op];
         service[op] = async (i) => {
           if (!offline) {
-            calls.push(op);
-            if (op !== operation || calls.filter((v) => v === op).length > 1) return call(i);
+            const step = saveOperation(op, i);
+            calls.push(step);
+            if (step !== operation || calls.filter((v) => v === step).length > 1) return call(i);
             if (after) await call(i);
             offline = true;
           }
@@ -192,23 +193,23 @@ test('a cold retry after interruption at either side of every write only adopts 
       offline = false;
       const reply = await createHandler(deps)(request());
       const current = catalog.items.get(attempt);
-      const noEvidence = (operation === 'update' && after) || (operation === 'createSnapshot' && !after);
+      const noEvidence = (operation === 'claim' && after) || (operation === 'createSnapshot' && !after);
       if (noEvidence) {
         assert.deepEqual(reply, { error: 'uncertain' }, stage);
         assert.equal(current.state, 'claiming');
         assert.ok(current.disk && current.claim && current.started);
         assert.equal(current.snapshot, undefined);
         assert.equal(snapshots.length, 0);
-        assert.equal(catalog.items.size, 2);
+        assert.equal(catalog.items.size, 3);
       } else {
         assert.deepEqual(reply, { state: 'pending', receipt: current.claim }, stage);
         assert.equal(current.state, 'pending');
         assert.equal(snapshots.length, 1);
         assert.equal(current.snapshot, snapshots[0].SnapshotId);
         assert.deepEqual(catalog.items.get('pending/' + row.destination).attempts, new Set([attempt]));
-        assert.equal(catalog.items.size, 3);
+        assert.equal(catalog.items.size, 4);
       }
-      if (noEvidence || operation === 'createSnapshot' || operation === 'transactWrite' && !after) {
+      if (noEvidence || operation === 'createSnapshot' || operation === 'receipt' && !after) {
         assert.ok(calls.includes('describeSnapshots'), stage);
       }
       assert.ok(calls.filter((v) => v === 'createSnapshot').length <= 1, stage);
@@ -220,20 +221,22 @@ test('a cold retry after interruption at either side of every write only adopts 
 });
 
 test('a lost service response, including a repeated conditional claim, can return a durable receipt', async () => {
-  for (const operation of ['update', 'createSnapshot', 'transactWrite']) {
+  for (const operation of ['claim', 'createSnapshot', 'receipt']) {
     const { request, handler, catalog, ec2, snapshots, attempt } = await writer();
     const service = operation === 'createSnapshot' ? ec2 : catalog;
-    const call = service[operation];
-    service[operation] = async (i) => {
+    const name = service === ec2 ? operation : 'transactWrite';
+    const call = service[name];
+    service[name] = async (i) => {
+      if (saveOperation(name, i) !== operation) return call(i);
       await call(i);
-      if (operation === 'update') return call(i);
+      if (operation === 'claim') return call(i);
       throw new Error('lost reply');
     };
     const result = await handler(request());
     assert.equal(result.state, 'pending', operation);
     assert.equal(result.receipt, catalog.items.get(attempt).claim);
     assert.equal(catalog.items.get(attempt).snapshot, 'snap-1');
-    assert.equal(catalog.items.size, 2);
+    assert.equal(catalog.items.size, 3);
     assert.equal(snapshots.length, 1);
   }
 });
@@ -242,7 +245,10 @@ test('the publisher can recover exactly one owned snapshot across pages after th
   const { createSaves } = require('../functions/volume-save.js');
   const { request, handler, deps, catalog, ec2, attempt, snapshots, task } = await writer();
   const { transactWrite } = catalog;
-  catalog.transactWrite = async () => { throw new Error('unavailable'); };
+  catalog.transactWrite = async (i) => {
+    if (saveOperation('transactWrite', i) === 'receipt') throw new Error('unavailable');
+    return transactWrite(i);
+  };
   assert.ok((await handler(request())).error);
   const claimed = structuredClone(catalog.items.get(attempt));
   assert.equal(claimed.state, 'claiming');
@@ -261,7 +267,9 @@ test('the publisher can recover exactly one owned snapshot across pages after th
   ec2.describeSnapshots = async ({ NextToken }) => NextToken
     ? { Snapshots: [other] } : { Snapshots: [snapshot], NextToken: 'more' };
   assert.equal((await recover(claimed)).state, 'claiming');
-  assert.deepEqual([...catalog.items.values()], [claimed]);
+  assert.deepEqual([...catalog.items.values()], [claimed, {
+    pk: 'quota/123', histories: new Set([claimed.destination]), [claimed.destination]: new Set([claimed.claim]),
+  }]);
   ec2.describeSnapshots = async ({ NextToken }) => NextToken
     ? { Snapshots: [snapshot] } : { Snapshots: [], NextToken: 'last' };
   const pending = await recover(claimed);
@@ -270,7 +278,7 @@ test('the publisher can recover exactly one owned snapshot across pages after th
   assert.deepEqual(await recover(claimed), pending);
   assert.deepEqual(catalog.items.get(attempt), pending);
   assert.equal(snapshots.length, 1);
-  assert.equal(catalog.items.size, 2);
+  assert.equal(catalog.items.size, 3);
 });
 
 test('the bundled Lambda never lets the SDK retry a lost CreateSnapshot response', async () => {
@@ -319,7 +327,7 @@ test('two jobs can each register a pending save for the same destination', async
   assert.notEqual(a.receipt, b.receipt);
   const { items } = first.catalog;
   assert.deepEqual(items.get('pending/' + first.row.destination).attempts, new Set([first.attempt, other.attempt]));
-  assert.equal(items.size, 3);
+  assert.equal(items.size, 4);
   assert.equal(first.snapshots.length, 2);
   for (const { attempt, disk } of [first, other]) {
     const snapshot = first.snapshots.find((s) => s.SnapshotId === items.get(attempt).snapshot);
@@ -332,15 +340,30 @@ test('a late receipt cannot revive an abandoned claim', async () => {
   const { request, handler, catalog, attempt, snapshots } = await writer();
   const { transactWrite } = catalog;
   catalog.transactWrite = (i) => {
-    catalog.items.get(attempt).state = 'abandoned';
+    if (saveOperation('transactWrite', i) === 'receipt') catalog.items.get(attempt).state = 'abandoned';
     return transactWrite(i);
   };
   assert.ok((await handler(request())).error);
   assert.deepEqual(await handler(request()), { error: 'ineligible' });
-  assert.equal(catalog.items.size, 1);
+  assert.equal(catalog.items.size, 2);
   const abandoned = catalog.items.get(attempt);
   assert.equal(abandoned.state, 'abandoned');
   assert.equal(abandoned.snapshot, undefined);
   assert.equal(snapshots.length, 1);
   assert.ok(snapshots[0].Tags.some((tag) => tag.Key === 'ci-runner:claim' && tag.Value === abandoned.claim));
+});
+
+test('a transient conflict on repository quota retries the same conditional claim without repeating snapshot creation', async () => {
+  const { catalog, handler, request, snapshots, row } = await writer();
+  const { transactWrite } = catalog;
+  catalog.transactWrite = async (i) => {
+    catalog.transactWrite = transactWrite;
+    throw Object.assign(new Error('conflict'), {
+      name: 'TransactionCanceledException', CancellationReasons: [{ Code: 'None' }, { Code: 'TransactionConflict' }],
+    });
+  };
+  const result = await handler(request());
+  assert.equal(result.state, 'pending');
+  assert.deepEqual([...catalog.items.get('quota/123')[row.destination]], [result.receipt]);
+  assert.equal(snapshots.length, 1);
 });

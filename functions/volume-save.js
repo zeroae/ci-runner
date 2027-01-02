@@ -1,4 +1,6 @@
 'use strict';
+const { snapshotTags, findClaim } = require('./volume-snapshots.js');
+const { LIMIT, reserve } = require('./volume-quota.js');
 const { attemptKey, readVolume } = require('./volumes.js');
 
 function isWriter(row, attempt) {
@@ -6,24 +8,6 @@ function isWriter(row, attempt) {
     && row.eligible === true && row.save === true && row.destination?.startsWith(`history/${row.repository_id}/`)
     && row.event_name === 'push' && row.default_branch && row.ref === 'refs/heads/' + row.default_branch
     && row.task && row.runner_id && row.runner_name && row.family;
-}
-
-// The claim freezes the launcher's binding. A pending save changes neither
-// the observed generation on the attempt nor the published history.
-function snapshotTags(stack, row) {
-  return [
-    { Key: 'ci-runner:stack', Value: stack }, { Key: 'ci-runner:purpose', Value: 'workspace' },
-    { Key: 'ci-runner:runner', Value: row.runner_name }, { Key: 'ci-runner:attempt', Value: row.pk },
-    { Key: 'ci-runner:claim', Value: row.claim },
-  ];
-}
-
-function ownedSnapshot(env, row, snapshot) {
-  return snapshot?.SnapshotId && snapshot.VolumeId === row.disk && snapshot.OwnerId === env.ACCOUNT_ID
-    && snapshot.Encrypted === true && snapshotTags(env.STACK_NAME, row).every(({ Key, Value }) => {
-      const tags = snapshot.Tags?.filter((tag) => tag.Key === Key);
-      return tags?.length === 1 && tags[0].Value === Value;
-    });
 }
 
 function createSaves({ env, catalog, ec2, randomUUID, now, sleep }) {
@@ -62,19 +46,8 @@ function createSaves({ env, catalog, ec2, randomUUID, now, sleep }) {
   // The independent publisher can keep reconciling after the task is gone.
   async function recover(row) {
     if (row.state !== 'claiming' || !row.claim || !row.disk) return row;
-    let snapshot, NextToken;
-    do {
-      const page = await ec2.describeSnapshots({
-        OwnerIds: ['self'], Filters: [{ Name: 'tag:ci-runner:claim', Values: [row.claim] }], NextToken,
-      });
-      for (const found of page.Snapshots) {
-        if (snapshot) return row;
-        snapshot = found;
-      }
-      NextToken = page.NextToken;
-    } while (NextToken);
-    if (!ownedSnapshot(env, row, snapshot)) return row;
-    return pending(row, snapshot.SnapshotId);
+    const found = await findClaim(env, ec2, row);
+    return found?.snapshot ? pending(row, found.snapshot.SnapshotId) : row;
   }
 
   async function follow(row) {
@@ -89,10 +62,11 @@ function createSaves({ env, catalog, ec2, randomUUID, now, sleep }) {
   }
 
   async function save(row, disk) {
+    if (!env.ACCOUNT_ID) throw new Error('Missing snapshot owner.');
     const claim = randomUUID();
     const started = now();
     try {
-      await catalog.update({
+      const binding = {
         TableName, Key: { pk: row.pk },
         UpdateExpression: 'SET #state = :claiming, #claim = :claim, #disk = :disk, #started = :started',
         ConditionExpression: '#state = :active AND runner_id = :runner AND runner_name = :name AND #revision = :revision AND #task = :task'
@@ -105,12 +79,30 @@ function createSaves({ env, catalog, ec2, randomUUID, now, sleep }) {
           ':active': 'active', ':runner': row.runner_id, ':name': row.runner_name, ':revision': row.revision, ':task': row.task,
           ':yes': true, ':destination': row.destination, ':claiming': 'claiming', ':claim': claim, ':disk': disk, ':started': started,
         },
-      });
+      };
+      const reservation = { TransactItems: [{ Update: binding }, reserve(TableName, row, claim)] };
+      // Writers to different destinations still touch one repository item.
+      // DynamoDB can reject the transaction before evaluating its conditions.
+      for (const delay of [50, 150, 0]) {
+        try {
+          await catalog.transactWrite(reservation);
+          break;
+        } catch (e) {
+          if (!delay || !e.CancellationReasons?.some((r) => r.Code === 'TransactionConflict')) throw e;
+          await sleep(delay);
+        }
+      }
     } catch (e) {
       const current = await readVolume(catalog, TableName, row.pk);
       if (!current || current.runner_id !== row.runner_id || current.runner_name !== row.runner_name || current.task !== row.task
         || current.revision !== row.revision || current.destination !== row.destination || !current.eligible || !current.save) return;
-      if (current.state === 'active') throw e;
+      if (current.state === 'active') {
+        if (e.name === 'TransactionCanceledException') {
+          const quota = await readVolume(catalog, TableName, 'quota/' + row.repository_id);
+          if (quota?.histories?.size >= LIMIT && !quota.histories.has(row.destination)) return { skipped: 'quota' };
+        }
+        throw e;
+      }
       // Only this invocation knows this new UUID and it hasn't called EC2
       // yet. An SDK retry of a committed update fails its own condition.
       if (current.state !== 'claiming' || current.claim !== claim || current.disk !== disk) return follow(current);
@@ -131,4 +123,4 @@ function createSaves({ env, catalog, ec2, randomUUID, now, sleep }) {
   return { save, follow, recover };
 }
 
-module.exports = { createSaves, isWriter, ownedSnapshot };
+module.exports = { createSaves, isWriter };

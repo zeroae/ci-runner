@@ -357,6 +357,15 @@ Resources:
                 Condition:
                   ForAllValues:StringLike:
                     dynamodb:LeadingKeys: ["readers/*"]
+              # Refresh only after takeover, conditional on the selected source.
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*"]
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes: [pk, generation, snapshot, expiresAt]
               - Effect: Allow
                 Action: ec2:DescribeSnapshots
                 Resource: "*"
@@ -595,7 +604,7 @@ Resources:
                 Resource: !GetAtt VolumeTable.Arn
                 Condition:
                   ForAllValues:StringEquals:
-                    dynamodb:Attributes: [pk, readers]
+                    dynamodb:Attributes: [pk, readers, retiring, snapshot, generation, expiresAt, histories, attempts, state, claim, disk, runner_name, destination]
                   StringEquals:
                     dynamodb:Select: SPECIFIC_ATTRIBUTES
               - Effect: Allow
@@ -604,6 +613,45 @@ Resources:
                 Condition:
                   ForAllValues:StringLike:
                     dynamodb:LeadingKeys: ["readers/*"]
+              - Effect: Allow
+                Action: dynamodb:ConditionCheckItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "history/*", "readers/*"]
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*", "quota/*"]
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: ["TransactWriteItems"]
+              - Effect: Allow
+                Action: dynamodb:DeleteItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "quota/*", "readers/*"]
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: ["TransactWriteItems"]
+              - Effect: Allow
+                Action: ec2:DescribeSnapshots
+                Resource: "*"
+              # Snapshot ARNs have no account field. Check ownership and
+              # require all five tags that the broker supplies on creation.
+              - Effect: Allow
+                Action: ec2:DeleteSnapshot
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+                Condition:
+                  StringEquals:
+                    ec2:Owner: !Ref AWS::AccountId
+                    aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName
+                    aws:ResourceTag/ci-runner:purpose: workspace
+                  StringLike:
+                    aws:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"
+                    aws:ResourceTag/ci-runner:attempt: "attempt/?*/?*/?*/?*"
+                    aws:ResourceTag/ci-runner:claim: "?*"
               # Neither describe action supports resource-level permissions.
               - Effect: Allow
                 Action: [ec2:DescribeInstances, ec2:DescribeVolumes]
@@ -669,7 +717,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-sweeper"
-      Description: Ends CI runner instances and tasks over 2 hours old and removes orphan registrations, job stacks and workspace disks.
+      Description: Ends CI runner instances and tasks over 2 hours old and reclaims registrations, job stacks, disks and snapshots.
       Runtime: nodejs22.x
       Handler: index.handler
       Role: !GetAtt SweeperRole.Arn
@@ -685,6 +733,7 @@ Resources:
           RUNNER_GROUP: !Ref RunnerGroup
           CLUSTER: !Ref RunnerCluster
           VOLUME_TABLE: !Ref VolumeTable
+          ACCOUNT_ID: !Ref AWS::AccountId
       Code:
         ZipFile: |
           //@inline functions/sweeper.js
@@ -1368,15 +1417,16 @@ Resources:
                 Resource: !GetAtt VolumeTable.Arn
                 Condition:
                   ForAllValues:StringLike:
-                    dynamodb:LeadingKeys: ["attempt/*"]
-              # The receipt transaction updates only attempts and the set
-              # of pending writers. Only the publisher may advance history.
+                    dynamodb:LeadingKeys: ["attempt/*", "quota/*"]
+              # Reserve a place with the claim. Only the publisher can publish.
               - Effect: Allow
                 Action: dynamodb:UpdateItem
                 Resource: !GetAtt VolumeTable.Arn
                 Condition:
                   ForAllValues:StringLike:
-                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*"]
+                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "quota/*"]
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: ["TransactWriteItems"]
               - Effect: Allow
                 Action: ecs:DescribeTasks
                 Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"
@@ -1492,11 +1542,17 @@ Resources:
                   ForAllValues:StringLike:
                     dynamodb:LeadingKeys: ["attempt/*", "history/*"]
               - Effect: Allow
+                Action: dynamodb:ConditionCheckItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*"]
+              - Effect: Allow
                 Action: dynamodb:UpdateItem
                 Resource: !GetAtt VolumeTable.Arn
                 Condition:
                   ForAllValues:StringLike:
-                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "history/*"]
+                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "history/*", "quota/*"]
                   ForAnyValue:StringEquals:
                     dynamodb:EnclosingOperation: ["TransactWriteItems"]
               - Effect: Allow
