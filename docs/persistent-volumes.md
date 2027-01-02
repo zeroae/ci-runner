@@ -253,6 +253,8 @@ resolve within 40 hops. Keep the top-level `.git` a real directory and
 avoid symlinks in Git metadata. The completion hook checks these paths
 before requesting credentials. If the check fails, the hook warns and
 skips the save. It leaves your files and any earlier publication alone.
+If the warning says `could not verify the workspace`, the check itself
+failed. Ask the operator to check the runner installation.
 
 ## If setup fails
 

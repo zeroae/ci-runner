@@ -1734,8 +1734,10 @@ for a token. The token proves identity and cannot establish completion.
    `ACTIONS_RUNNER_HOOK_JOB_COMPLETED`. After action posts and
    `cleanup_job` it checks the cleanup marker and original mount, then
    runs the startup path check via `start.py --check-workspace` in an
-   isolated Python process with an empty environment. A failed check
-   skips the save. Otherwise the hook flushes with `sync -f`, requests
+   isolated Python process with an empty environment. Exit 78 reports
+   rejected contents. Other check failures report that verification
+   failed, with a separate warning on timeout or interruption. All skip
+   the save. Otherwise the hook flushes with `sync -f`, requests
    two OIDC tokens and invokes the broker.
    One **30 s** deadline covers these operations, including STS and the
    CLI call. The CLI uses a private temporary home in `/dev/shm` removed

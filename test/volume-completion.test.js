@@ -2,7 +2,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { spawn, spawnSync } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
+const { promisify } = require('node:util');
 const { once } = require('node:events');
 const http = require('node:http');
 const { bootstrap, resume, completion, permission } = require('./volume-worker.js');
@@ -244,6 +245,26 @@ test('a failed flush, lost reply, refusal or invalid acknowledgement warns witho
     assert.equal(broker.snapshots.length, received ? 1 : 0);
     assert.equal(t.catalog.items.has(row.destination), false);
   }
+});
+
+test('a crashed workspace check or missing interpreter warns without blaming contents or requesting tokens', async () => {
+  const { task, save, broker } = await writer();
+  task.cleanup(task.prepare(permission).response);
+  fs.writeFileSync(task.root + '/handoff/start.py', 'raise RuntimeError("private failure")\n');
+  const result = spawnSync(process.execPath, [task.runner.env.ACTIONS_RUNNER_HOOK_JOB_COMPLETED], {
+    env: { ...task.runner.env, GITHUB_WORKSPACE: task.workspace }, encoding: 'utf8',
+  });
+  assert.equal(result.status, 0);
+  assert.equal(result.stderr, '');
+  const warning = `::warning::Workspace save (${attempt}) failed, could not verify the workspace.`;
+  assert.equal(result.stdout.trim(), warning);
+  assert.equal(await save.run(), warning);
+  const { exec } = save.deps;
+  save.deps.exec = (file, args, options) => file === '/usr/bin/python3'
+    ? promisify(execFile)(task.root + '/missing-python', args, options) : exec(file, args, options);
+  assert.equal(await save.run(), warning);
+  assert.deepEqual(save.events, []);
+  assert.deepEqual(broker.snapshots, []);
 });
 
 test('one deadline covers preflight, flush, both token requests and the invocation, including a hung reply', { timeout: 8000 }, async () => {

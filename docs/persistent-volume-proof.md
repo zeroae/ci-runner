@@ -2,12 +2,39 @@
 
 ## Workspace reuse on default branch pushes
 
-**Spec #123, local checks only, 2027-01-02.** The first review fixes
+**Spec #123, local checks only, 2027-01-02.** The second review fixes
 await combined re-review, checks on the exact reviewed revision and a
 separate, scoped coordinator handoff.
 No deployment, candidate change or private canary run is recorded for
 this proof. The earlier empty-disk and prototype results below cover
 different paths.
+
+### Second review checks
+
+- With shared fakes, a writer starting after the old expiry but before
+  the next sweep inherited the recorded restore's 100 GiB snapshot.
+  A cold writer that saw expiry before confirmation lost publication
+  when a restore refreshed either record. The DynamoDB emulator checked
+  both records at commit and allowed a genuinely expired replacement.
+  Repeated sweeps reclaimed the losing snapshots and stale readers.
+- A refresh or replacement after the scan left the winner intact.
+  A transaction conflict or missing cancellation reason kept the
+  affected reader protected while another stale reader was released.
+- Ran the [log query](runbook.md#diagnose-a-missing-volume-save) locally
+  with launcher events and simulated CLI responses. It showed all three
+  skip reasons on matching attempts and excluded unrelated attempts,
+  unknown reasons and private values. Opt-outs and ineligible jobs
+  produced no launcher skip.
+- The completion hook distinguished rejected contents from a failed
+  check and a missing interpreter. The local version inputs give
+  `2.339.1-78e1b4b7a4cf`. With simulated upstream inputs, both task
+  archives included the changed hook. Checkout v6.1.0 passed again
+  with simulated capacity. Native checks on the final reviewed revision
+  and actual filesystem growth on both architectures remain pending.
+- The built resource changes against `565089e` and the decoded notifier
+  comparison match the first review checks below. The launcher now reads
+  reader records and the publisher can check them in a transaction.
+  The two job roles matched `c32887d`.
 
 ### First review checks
 

@@ -29,7 +29,7 @@ async function complete({ env, exec, fetch, timeout = 30000, controller = new Ab
     try {
       await run('/usr/bin/python3', ['-I', path.join(__dirname, 'start.py'), '--check-workspace', dir], { env: {} });
     } catch (error) {
-      if (signal.aborted) throw error;
+      if (signal.aborted || error.code !== 78) throw error;
       return `::warning::${label} skipped. Keep unsafe links, special files and unreadable directories outside the workspace.`;
     }
     problem = 'could not flush the disk';
