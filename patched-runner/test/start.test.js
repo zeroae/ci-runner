@@ -39,14 +39,14 @@ function start(bootstrap, layout = []) {
 const marker = { id: 'disk', image: 'zeroae/volume:v1', ports: [], env: ['SAVE', 'SIZE'] };
 const workspaceSecret = (dir) => secret({ ...whole, workspace: { path: dir, env: { SAVE: 'false', SIZE: '117' } } });
 
-function startWithDisk() {
+function startWithDisk(layout = [marker]) {
   return start((dir, root) => {
     fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
     fs.chmodSync(dir, 0o555);
     // Simulate the OS mount table. Only the checkout is a mount.
     fs.writeFileSync(path.join(root, 'bin/mountpoint'), `#!/bin/sh\ntest "$3" = "${dir}"\n`, { mode: 0o755 });
     return workspaceSecret(dir);
-  }, [marker]);
+  }, layout);
 }
 
 test('the runner gets an empty writable checkout directory and keeps its own files and adjacent paths off the disk', () => {
@@ -64,31 +64,78 @@ test('the runner gets an empty writable checkout directory and keeps its own fil
   assert.equal(r.runner.env.WORKER_BOOTSTRAP, undefined);
 });
 
-test('the worker checks the volume marker and GitHub workspace against startup before the first step', () => {
-  const { runner, root, workspace } = startWithDisk();
+const workerMarker = { image: marker.image, portMappings: [], environmentVariables: { SIZE: '117', SAVE: 'false' } };
+
+function prepare({ runner, root, workspace }, services, dir = workspace) {
   const responseFile = path.join(root, 'response');
-  const prepare = (change = {}, dir = workspace) => {
-    fs.writeFileSync(responseFile, '');
-    const services = [{ image: marker.image, portMappings: [], environmentVariables: { SIZE: '117', SAVE: 'false' }, ...change }];
-    const input = JSON.stringify({ command: 'prepare_job', responseFile, args: { services } });
-    return spawnSync(process.execPath, [runner.env.ACTIONS_RUNNER_CONTAINER_HOOKS], {
-      input, encoding: 'utf8', env: { ...runner.env, GITHUB_WORKSPACE: dir },
-    });
-  };
-  const good = prepare();
+  fs.writeFileSync(responseFile, '');
+  const input = JSON.stringify({ command: 'prepare_job', responseFile, args: { services } });
+  const { status, stderr } = spawnSync(process.execPath, [runner.env.ACTIONS_RUNNER_CONTAINER_HOOKS], {
+    input, encoding: 'utf8', env: { ...runner.env, GITHUB_WORKSPACE: dir },
+  });
+  const text = fs.readFileSync(responseFile, 'utf8');
+  return { status, stderr, response: text && JSON.parse(text) };
+}
+
+test('the worker checks the volume marker and GitHub workspace against startup before the first step', () => {
+  const task = startWithDisk();
+  const good = prepare(task, [workerMarker]);
   assert.equal(good.status, 0, good.stderr);
-  assert.deepEqual(JSON.parse(fs.readFileSync(responseFile)).context.services, [{ id: 'disk', network: 'task', ports: {} }]);
+  assert.deepEqual(good.response.context.services, [{ id: 'disk', network: 'task', ports: {} }]);
   for (const [change, dir] of [
-    [{}, root], [{ image: 'hidden' }], [{ createOptions: 'hidden' }], [{ portMappings: ['hidden'] }],
+    [{}, task.root], [{ image: 'hidden' }], [{ createOptions: 'hidden' }], [{ portMappings: ['hidden'] }],
     [{ environmentVariables: { SAVE: 'hidden', SIZE: '117' } }], [{ environmentVariables: { SAVE: 'false', SIZE: 'hidden' } }],
     [{ environmentVariables: { SAVE: 'false', hidden: '117' } }], [{ userMountVolumes: [{ userProvidedValue: 'hidden' }] }],
   ]) {
-    const r = prepare(change, dir);
+    const r = prepare(task, [{ ...workerMarker, ...change }], dir);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /workspace|volume marker/i);
     assert.doesNotMatch(r.stderr, /hidden|117|_work/);
-    assert.equal(fs.readFileSync(responseFile, 'utf8'), '');
+    assert.equal(r.response, '');
   }
+});
+
+const cache = { id: 'cache', image: 'redis', ports: ['6379:6379'], env: [], volumes: ['workspace:/data'] };
+const web = { id: 'web', image: 'nginx', ports: ['80/tcp'], env: [] };
+const workerCache = { image: 'redis', portMappings: ['6379:6379'], userMountVolumes: [{ userProvidedValue: 'workspace:/data' }] };
+const workerWeb = { image: 'nginx', portMappings: ['80/tcp'] };
+
+test('each service keeps its ports in the job context wherever the marker appears', () => {
+  // The worker assigns each response to the service at that index.
+  const db = { id: 'cache', network: 'task', ports: { 6379: '6379' } };
+  const disk = { id: 'disk', network: 'task', ports: {} };
+  const http = { id: 'web', network: 'task', ports: { 80: '80' } };
+  for (const [layout, services, expected] of [
+    [[marker, cache, web], [workerMarker, workerCache, workerWeb], [disk, db, http]],
+    [[cache, marker, web], [workerCache, workerMarker, workerWeb], [db, disk, http]],
+    [[cache, web, marker], [workerCache, workerWeb, workerMarker], [db, http, disk]],
+  ]) {
+    const task = startWithDisk(layout);
+    assert.equal(task.status, 3, task.stderr);
+    const r = prepare(task, services);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.response.context.services, expected);
+  }
+});
+
+test('a marker disagreement among services stops setup without reporting ports or marker values', () => {
+  const task = startWithDisk([cache, marker, web]);
+  for (const services of [
+    [workerMarker, workerCache, workerWeb],
+    [workerCache, workerWeb, workerMarker],
+    [workerCache, { ...workerMarker, environmentVariables: { SAVE: 'false', SIZE: 'hidden' } }, workerWeb],
+    [workerCache, { ...workerMarker, registry: { username: 'hidden', password: 'hidden' } }, workerWeb],
+  ]) {
+    const r = prepare(task, services);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /volume marker/i);
+    assert.doesNotMatch(r.stderr, /hidden|117|_work/);
+    assert.equal(r.response, '');
+  }
+  const changed = prepare(task, [workerCache, workerMarker, { ...workerWeb, portMappings: ['81'] }]);
+  assert.equal(changed.status, 1);
+  assert.match(changed.stderr, /web.*ports/);
+  assert.equal(changed.response, '');
 });
 
 test('setup refuses missing workspace support, an ordinary directory, a symlink or the wrong mount before starting the listener', () => {

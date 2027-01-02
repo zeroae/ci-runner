@@ -292,7 +292,6 @@ function refusal({ container, error, declaration, services, marker, sizeInGiB },
     if (declaration.length - services.length > 1) return 'Use only one volume marker per job.';
     const problem = markerProblem(marker, repo, sizeInGiB, env.WORKSPACE_MAX_GIB);
     if (problem) return problem;
-    if (services.length) return 'A volume marker cannot run alongside other services yet.';
   }
   const why = () => {
     if (container) return 'container: needs Docker';
@@ -727,10 +726,14 @@ function jobTemplate(name, version, { declaration, services, marker }, { arch, r
     { id, image, ports, env: Object.keys(values), options, command, entrypoint, volumes }));
   // With no host path, a volume is new for the task and goes with it.
   const volumes = [...new Set(services.flatMap((s) => s.volumes || []).map((v) => volumeOf(v).name))];
+  // In a marked job reserve the ECS name 'workspace' for the runner. Give
+  // every ordinary volume its own index so no workflow name can collide.
+  // The hook and /mnt/services still use the names from the declaration.
+  const sources = new Map(volumes.map((v, i) => [v, marker ? `service-${i}` : v]));
   // As GitHub's runner does on EC2 (DockerCommandManager.DockerCreate).
   const always = (names) => [{ Name: 'GITHUB_ACTIONS', Value: 'true' }, ...(names.includes('CI') ? [] : [{ Name: 'CI', Value: 'true' }])];
-  const mountPoints = volumes.map((v) => ({ SourceVolume: v, ContainerPath: inRunner(v) }));
-  const disks = volumes.map((Name) => ({ Name }));
+  const mountPoints = volumes.map((v) => ({ SourceVolume: sources.get(v), ContainerPath: inRunner(v) }));
+  const disks = volumes.map((v) => ({ Name: sources.get(v) }));
   const runnerMounts = [...mountPoints];
   if (marker) {
     disks.push({ Name: WORKSPACE, ConfiguredAtLaunch: true });
@@ -776,7 +779,7 @@ function jobTemplate(name, version, { declaration, services, marker }, { arch, r
               ...(service.entrypoint && { EntryPoint: [service.entrypoint] }),
               ...(words.length && { Command: words }),
               ...(service.volumes?.length && { MountPoints: service.volumes.map(volumeOf)
-                .map(({ name: v, target, readOnly }) => ({ SourceVolume: v, ContainerPath: target, ReadOnly: readOnly })),
+                .map(({ name: v, target, readOnly }) => ({ SourceVolume: sources.get(v), ContainerPath: target, ReadOnly: readOnly })),
               DependsOn: [{ ContainerName: OPENER, Condition: 'SUCCESS' }] }),
               ...(check && { HealthCheck: check }) };
           }),

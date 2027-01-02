@@ -35,13 +35,15 @@ const asEcs = (x) => {
 
 const tags = { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': 'ci-runner-20261224120000-555', 'ci-runner:job-id': '555', 'ci-runner:job-name': 'build _x64_ a_' };
 
-// Launches one job of two services or a marker; `steps` are its steps on GitHub, and
+const marker = { id: 'disk', image: 'zeroae/volume:v1', ports: [], settings: [], env: { SAVE: 'false' }, workspace: '/home/runner/_work/app/app' };
+
+// Launches one job; `steps` are its steps on GitHub, and
 // `running` is called with the task once it is started, and answers what GitHub
 // says of the job from then on, if that changes. `arch` is the job's architecture.
-async function launchJob(jobId, steps, running = async () => {}, arch = 'x64', marker) {
+async function launchJob(jobId, steps, running = async () => {}, arch = 'x64', declaration) {
   const tmp = temp('services-');
   const seen = path.join(tmp, 'seen');
-  const services = marker ? [marker] : [
+  const services = declaration ?? [
     { id: 'cache', image: 'redis:7-alpine', ports: ['6379:6379'], settings: [], env: { 'a.dotted-name': 'x', EMPTY: '' }, options: '--health-cmd "redis-cli ping" --health-interval 5s',
       entrypoint: 'docker-entrypoint.sh', command: 'redis-server --dir "/my data"', volumes: ['shared:/my data', 'only-1:/x:ro'] },
     { id: '_web-1', image: 'public.ecr.aws/nginx/nginx', ports: ['80'], settings: [], volumes: ['shared:/usr/share/nginx/html:ro'] },
@@ -94,14 +96,30 @@ async function launchJob(jobId, steps, running = async () => {}, arch = 'x64', m
 }
 
 test('AWS accepts the marker-only stack and task request with a volume configured at launch', { skip }, async () => {
-  const marker = { id: 'disk', image: 'zeroae/volume:v1', ports: [], settings: [], env: { SAVE: 'false' }, workspace: '/home/runner/_work/app/app' };
-  const { r } = await launchJob(562, [{ started_at: '2026-12-24T12:00:50Z' }], undefined, 'arm64', marker);
+  const { r } = await launchJob(562, [{ started_at: '2026-12-24T12:00:50Z' }], undefined, 'arm64', [marker]);
   assert.equal(r.handoff, 'taken over', r.why || r.failure);
   const [task] = (await aws.ecs('DescribeTasks', { cluster: 'ci-runner', tasks: [r.task] })).tasks;
   assert.deepEqual(task.containers.map((c) => c.name), ['runner']);
   const { taskDefinition: d } = await aws.ecs('DescribeTaskDefinition', { taskDefinition: task.taskDefinitionArn });
   assert.deepEqual(d.volumes, [{ name: 'workspace', configuredAtLaunch: true }]);
   assert.equal(d.containerDefinitions[0].mountPoints[0].containerPath, marker.workspace);
+});
+
+test('ECS starts the runner with a private disk beside a service volume named workspace', { skip }, async () => {
+  const cache = { id: 'cache', image: 'redis:7-alpine', ports: ['6379'], settings: [], volumes: ['workspace:/data'] };
+  const { r } = await launchJob(563, [{ started_at: '2026-12-24T12:00:50Z' }], undefined, 'x64', [cache, marker]);
+  assert.equal(r.handoff, 'taken over', r.why || r.failure);
+  const [task] = (await aws.ecs('DescribeTasks', { cluster: 'ci-runner', tasks: [r.task] })).tasks;
+  assert.deepEqual(task.containers.map((c) => c.name).sort(), ['0-volumes', 'cache', 'runner']);
+  const { taskDefinition: d } = await aws.ecs('DescribeTaskDefinition', { taskDefinition: task.taskDefinitionArn });
+  const disk = d.volumes.find((v) => v.configuredAtLaunch).name;
+  const shared = d.volumes.find((v) => !v.configuredAtLaunch).name;
+  assert.notEqual(disk, shared);
+  assert.deepEqual(d.containerDefinitions.map((c) => c.mountPoints.map((m) => [m.sourceVolume, m.containerPath])), [
+    [[shared, '/mnt/services/workspace'], [disk, marker.workspace]],
+    [[shared, '/mnt/services/workspace']],
+    [[shared, '/data']],
+  ]);
 });
 
 test('AWS accepts a job stack and starts its task, with the services beside the runner', { skip }, async () => {
