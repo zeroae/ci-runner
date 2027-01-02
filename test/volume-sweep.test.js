@@ -16,11 +16,12 @@ function lifecycle() {
   const jobs = new Map();
   let now = Date.parse('2027-01-01T12:00:00Z');
   const clock = () => now;
-  async function launch(writer = true, options = {}) {
+  async function launch(writer = true, options = {}, configure = () => {}) {
     const n = jobs.size;
     const t = volumeJob({ writer, catalog, job: 555 + n, check: 987 + n, runner: 77 + n, start: now, ...options });
     for (const s of snapshots) t.ec2.snapshots.set(s.SnapshotId, s);
     jobs.set('/repos/zeroae/app/actions/jobs/' + (555 + n), t.github);
+    configure(t);
     await t.launch();
     const b = volumeBroker(t, { snapshots, diskId: 'vol-' + (n + 1) });
     disks.set(b.disk.VolumeId, { ...b.disk, CreateTime: new Date(t.now()) });
@@ -46,7 +47,7 @@ function lifecycle() {
       for (const s of snapshots) if (s.VolumeId === b.disk.VolumeId) s.State = 'completed';
       await publish();
     };
-    return { attempt: b.attempt, outcomes: b.logs, deps: b.deps, setTime: t.setTime, row, head, destination, publish, save, finish, stop,
+    return { job: t, attempt: b.attempt, outcomes: b.logs, deps: b.deps, setTime: t.setTime, row, head, destination, publish, save, finish, stop,
       ...volumeSweep(b, clock, disks) };
   }
   return { launch, catalog, snapshots, disks, advance: (ms) => { now += ms; } };
@@ -495,5 +496,48 @@ test('a missing snapshot list defers an abandoned claim until a complete lookup'
     await job.sweep();
     assert.equal(job.row(), undefined);
     assert.deepEqual(snapshots, []);
+  }
+});
+
+test('an uncertain source lets a writer build cold but cannot replace a larger published disk', async () => {
+  const { launch, snapshots, advance, catalog } = lifecycle();
+  const first = await launch(true, {}, (t) => { t.marker.env = { SIZE: '100' }; });
+  await first.save();
+  await first.finish();
+  const original = structuredClone(first.head());
+  assert.equal(original.sizeInGiB, 100);
+  for (const reason of ['throttle', 'incomplete', 'selection exhausted', 'missing']) {
+    const { transactWrite } = catalog;
+    const writer = await launch(true, {}, (t) => {
+      if (reason === 'throttle') t.ec2.describeSnapshots = async () => { throw new Error('throttled'); };
+      if (reason === 'incomplete') t.ec2.describeSnapshots = async () => ({});
+      if (reason === 'selection exhausted') catalog.transactWrite = async () => {
+        throw Object.assign(new Error(), { name: 'TransactionCanceledException' });
+      };
+      if (reason === 'missing') {
+        snapshots.pop();
+        t.ec2.snapshots.clear();
+      }
+    });
+    catalog.transactWrite = transactWrite;
+    const { job } = writer;
+    assert.equal(job.logs.find((l) => l.handoff)?.handoff, 'taken over');
+    assert.equal(job.ecs.requests[0].volumeConfigurations[0].managedEBSVolume.sizeInGiB, 50);
+    const plan = require('./volume-worker.js').bootstrap(job).workspace;
+    assert.equal(plan.restore, false);
+    const result = await writer.save();
+    await writer.finish();
+    advance(3 * 3600e3);
+    await writer.sweep();
+    if (reason === 'missing') {
+      assert.equal(result.state, 'pending');
+      assert.equal(writer.head().sizeInGiB, 50);
+      assert.equal(writer.head().generation, 2);
+    } else {
+      assert.deepEqual(writer.head(), original, reason);
+      assert.equal(plan.save, false);
+      assert.deepEqual(result, { error: 'ineligible' });
+      assert.deepEqual(snapshots.map((s) => s.SnapshotId), [original.snapshot]);
+    }
   }
 });

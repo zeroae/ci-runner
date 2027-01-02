@@ -62,9 +62,9 @@ async function readVolume(catalog, table, pk, ms) {
 // lookup is never authority to remove either one.
 async function snapshotState(ec2, { snapshot, sizeInGiB }, ms) {
   try {
-    const { Snapshots } = await ec2.describeSnapshots({ OwnerIds: ['self'], SnapshotIds: [snapshot] }, ms);
+    const { Snapshots, NextToken } = await ec2.describeSnapshots({ OwnerIds: ['self'], SnapshotIds: [snapshot] }, ms);
     const disk = Snapshots?.[0];
-    if (Snapshots?.length === 1 && disk.SnapshotId === snapshot && disk.State === 'completed'
+    if (!NextToken && Array.isArray(Snapshots) && Snapshots.length === 1 && disk.SnapshotId === snapshot && disk.State === 'completed'
       && disk.Encrypted === true && disk.VolumeSize === sizeInGiB && disk.StorageTier !== 'archive') return 'ready';
   } catch (error) {
     if (error.name === 'InvalidSnapshot.NotFound') return 'missing';
@@ -143,10 +143,16 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     }
     row.generation = head?.generation ?? null;
     row.source = null;
-    if (tries < 2 && row.generation !== null && head.snapshot && positive(head.sizeInGiB)
-      && head.expiresAt > now() && await snapshotState(ec2, head, callMs()) === 'ready') {
-      row.source = { destination, generation: row.generation, snapshot: head.snapshot, sizeInGiB: head.sizeInGiB };
-      if (head.repo && head.repo !== row.repo) row.source.rename = { from: head.repo, to: row.repo };
+    // A cold disk may be smaller than a publication we couldn't verify.
+    // Withhold the broker's authority as well as the worker's save hook.
+    if (tries >= 2 || (head && !positive(row.generation))) {
+      row.save = false;
+    } else if (head?.snapshot && !(head.expiresAt <= now())) {
+      const state = positive(head.sizeInGiB) && head.expiresAt > now() && await snapshotState(ec2, head, callMs());
+      if (state === 'ready') {
+        row.source = { destination, generation: row.generation, snapshot: head.snapshot, sizeInGiB: head.sizeInGiB };
+        if (head.repo && head.repo !== row.repo) row.source.rename = { from: head.repo, to: row.repo };
+      } else if (state !== 'missing') row.save = false;
     }
     if (await write(row, { ConditionExpression: 'attribute_not_exists(pk)' }, !!row.source)) break;
   }
