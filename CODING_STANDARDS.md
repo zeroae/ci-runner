@@ -42,8 +42,12 @@ container shares the instance's network, and a job can start a container that
 does too through the Docker socket, so a job reaches the instance metadata
 service; an instance profile would hand its credentials to any job.
 
-The one role a job can reach is the **artifact role**
-([ADR-0005](docs/adr/0005-artifacts-go-through-a-role-a-job-can-reach.md)),
-through STS with the job's GitHub OIDC token, from repos of the org only. It
-may only invoke the artifact broker, which checks the job's token again before
-it signs anything.
+Keep one role for jobs to invoke brokers. During the
+[migration](docs/runbook.md#try-the-broker-invoker-role-and-roll-back) only,
+allow both `ArtifactRole` and `BrokerInvokerRole` so pinned actions, queued
+jobs and reruns can still use the original ARN. Both trust only GitHub OIDC
+tokens for STS from repos of the org. Each grants only `lambda:InvokeFunction`
+on the exact artifact broker ARN. The broker checks a second token before
+signing anything ([ADR-0005](docs/adr/0005-artifacts-go-through-a-role-a-job-can-reach.md)).
+Any wider trust or grant needs owner review first. Retire `ArtifactRole` and
+restore the single-role check when the migration ends.

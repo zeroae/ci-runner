@@ -25,7 +25,10 @@ test('every IAM role and policy is PowerUserPB-${AWS::StackName}-*, and every ro
     const names = [...r.body.matchAll(/(?:RoleName|ManagedPolicyName|PolicyName): (.*)/g)].map((m) => m[1]);
     assert.ok(names.length > 0, `${r.name} has no explicit name`);
     for (const n of names) assert.match(n, /^!Sub "PowerUserPB-\$\{AWS::StackName\}-[\w-]+"$/, `${r.name}: ${n}`);
-    if (r.type === 'AWS::IAM::Role') {
+    if (r.type === 'AWS::IAM::ManagedPolicy') {
+      // A managed policy can attach itself from outside the role's own resource.
+      assert.doesNotMatch(r.body, /\b(ArtifactRole|BrokerInvokerRole)\b/, 'keep grants to the broker callers inline');
+    } else {
       // PowerUserAccess allows no iam:PassRole, so a role that passes one has
       // the account's ZAEPowerUserBoundary: PowerUserAccess plus PassRole on
       // PowerUserPB* roles only.
@@ -36,6 +39,18 @@ test('every IAM role and policy is PowerUserPB-${AWS::StackName}-*, and every ro
     }
   }
   assert.match(read('Makefile'), /--capabilities CAPABILITY_NAMED_IAM/);
+});
+
+test('only the two broker callers and the main-branch publisher trust web identities', () => {
+  // Retire ArtifactRole from this list when pinned callers, queued jobs and reruns have migrated.
+  const roles = resources.filter((r) => r.type === 'AWS::IAM::Role' && /Federated:|sts:AssumeRoleWithWebIdentity/.test(r.body));
+  assert.deepEqual(roles.map((r) => r.name).sort(), ['ArtifactRole', 'BrokerInvokerRole', 'ImagePushRole']);
+});
+
+test('the artifact broker has no Function URL or resource policy', () => {
+  for (const r of resources.filter((r) => ['AWS::Lambda::Url', 'AWS::Lambda::Permission'].includes(r.type))) {
+    assert.doesNotMatch(r.body, /ArtifactBrokerFunction|artifact-broker/, r.name);
+  }
 });
 
 test('no runner has a role a job can reach (CODING_STANDARDS.md, IAM)', () => {
