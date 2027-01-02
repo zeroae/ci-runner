@@ -1733,6 +1733,26 @@ test('the services have 6 minutes from when their task has its machine, however 
 });
 
 // ECS's words for a task that ends, once it has stopped or is about to.
+test('only the workspace setup exit from a marked runner tells the author to check the mount and versions', async () => {
+  const disk = { ...marker, env: { SAVE: 'false', SIZE: '117' } };
+  const cache = { ...redis, options: '--health-cmd true' };
+  for (const [services, name, exitCode, expected] of [
+    [[disk], 'runner', 78, /workspace.*mount.*version/i],
+    [[cache, disk], 'runner', 1, /runner exited with code 1/],
+    [[cache], 'runner', 78, /runner exited with code 78/],
+    [[cache, disk], 'cache', 78, /cache exited with code 78/],
+  ]) {
+    const task = name === 'runner'
+      ? { lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name, exitCode }] }
+      : failedToStart({ cache: { exitCode, healthStatus: 'UNKNOWN' } });
+    const t = setup({ plan: { report: { services } }, task, watch: Infinity });
+    await t.deliver();
+    assert.match(t.failed(), expected);
+    assert.doesNotMatch(t.failed(), /117|false|_work/);
+    assert.equal(t.logs[0].why, t.failed());
+  }
+});
+
 const OOM = (id) => `${id} exited with code 137 (OutOfMemoryError: container killed), which by itself doesn't fail the job. Its log: ${logOf(id)}`;
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
 const unpulled = (id, why = PULL) => `the image of the service ${id} could not be pulled: ${why}`;

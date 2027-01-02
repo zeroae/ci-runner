@@ -14,6 +14,8 @@ const { unpack } = require('./unpack.js');
 const RUNNER = 'runner';
 const MARKER = 'zeroae/volume:v1';
 const WORKSPACE = 'workspace';
+// handoff/start.py exits with EX_CONFIG only when preparing the workspace fails.
+const WORKSPACE_ERROR = 78;
 // The container that makes the volumes writable, in a job that has any, before the
 // services that mount them start. No service can have its name: a service's id, by
 // GitHub's rule, starts with a letter or _.
@@ -670,7 +672,9 @@ function endOf(ended, about) {
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
     !listed && othersUnpulled(task, services) && 'other images weren\'t pulled either and may be wrong too',
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
-    Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
+    about.workspace && exitCode === WORKSPACE_ERROR
+      ? 'workspace setup failed. Ask the CI runner operator to check the disk mount and ownership, then verify that the launcher and patched runner versions are compatible.'
+      : Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
     stopped,
   ].filter(Boolean).join('; ');
   return messageOf((cut) => `The job's task ended before its first step: ${what(cut)}`.trimEnd(), [...exits, ...reasons.filter((f) => f.ran)], about);
@@ -976,7 +980,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   async function takeover(held, task, { services, sizeInGiB }, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
-    const about = { arch, checked, services, group: env.RUNNER_LOG_GROUP, task };
+    const about = { arch, checked, services, workspace: Boolean(sizeInGiB), group: env.RUNNER_LOG_GROUP, task };
     let released = false;
     // The task as last shown, and why it ended, once it has.
     let seen;

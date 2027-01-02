@@ -13,9 +13,16 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 CONFIGURATION = ('.runner', '.credentials', '.credentials_rsaparams')
 MARKER = 'zeroae/volume:v1'
+
+
+def workspace_error(message):
+    # The launcher can see the runner container's exit status, not its log.
+    print(message, file=sys.stderr)
+    raise SystemExit(os.EX_CONFIG)
 
 
 def prepare_workspace(workspace, layout):
@@ -23,7 +30,7 @@ def prepare_workspace(workspace, layout):
     if not markers and workspace is None:
         return
     if len(markers) != 1 or not workspace or sorted(markers[0]['env']) != sorted(workspace['env']):
-        raise SystemExit('Workspace layout mismatch. Check launcher and patched runner compatibility.')
+        workspace_error('Workspace layout mismatch. Check launcher and patched runner compatibility.')
 
     directory = Path(workspace['path'])
     work = Path.cwd() / '_work'
@@ -31,7 +38,7 @@ def prepare_workspace(workspace, layout):
     if (directory.parent.parent != work or directory.name != directory.parent.name
             or directory.resolve() != directory or not directory.is_dir()
             or subprocess.call(['mountpoint', '-q', '--', directory]) != 0):
-        raise SystemExit('The workspace needs a fresh disk mounted at the checkout directory.')
+        workspace_error('The workspace needs a fresh disk mounted at the checkout directory.')
 
     # ECS can create all three directories as root. The runner writes tracking
     # files and temporary files under _work, outside the mounted checkout.
@@ -41,7 +48,7 @@ def prepare_workspace(workspace, layout):
                        check=True, stderr=subprocess.DEVNULL)
     directory.chmod(0o700)
     if any(directory.iterdir()) or not all(os.access(p, os.W_OK | os.X_OK) for p in paths):
-        raise SystemExit('The workspace must be empty and writable by the runner.')
+        workspace_error('The workspace must be empty and writable by the runner.')
 
 
 here = Path(__file__).resolve().parent
@@ -52,7 +59,7 @@ bootstrap = json.loads(gzip.decompress(base64.b64decode(os.environ.pop('WORKER_B
 try:
     prepare_workspace(bootstrap.get('workspace'), json.loads(os.environ.get('SERVICE_LAYOUT', '[]')))
 except (KeyError, ValueError, TypeError, OSError, RuntimeError, subprocess.CalledProcessError):
-    raise SystemExit('Could not prepare the workspace disk. Check the mount and launcher version.') from None
+    workspace_error('Could not prepare the workspace disk. Check the mount and launcher version.')
 files = {name: base64.b64decode(bootstrap[name]) for name in CONFIGURATION}
 files['.assigned-job'] = bootstrap['job'].encode()
 if bootstrap.get('workspace'):

@@ -143,16 +143,18 @@ test('a marker disagreement among services stops setup without reporting ports o
 });
 
 test('setup refuses missing workspace support, an ordinary directory, a symlink or the wrong mount before starting the listener', () => {
-  for (const problem of ['old launcher', 'no marker', 'ordinary', 'link', 'parent', 'occupied']) {
+  for (const problem of ['old launcher', 'no marker', 'ordinary', 'link', 'parent', 'occupied', 'mount check error']) {
     const r = start((dir, root) => {
       fs.mkdirSync(path.dirname(dir), { recursive: true });
       if (problem === 'link') fs.symlinkSync(root, dir);
       else fs.mkdirSync(dir);
       if (problem === 'occupied') fs.writeFileSync(path.join(dir, 'leftover'), '');
-      if (problem !== 'ordinary') fs.writeFileSync(path.join(root, 'bin/mountpoint'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      if (problem === 'mount check error') fs.writeFileSync(path.join(root, 'bin/mountpoint'), '', { mode: 0o755 });
+      else if (problem !== 'ordinary') fs.writeFileSync(path.join(root, 'bin/mountpoint'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       return problem === 'old launcher' ? secret(whole) : workspaceSecret(problem === 'parent' ? path.dirname(dir) : dir);
     }, problem === 'no marker' ? [] : [marker]);
     assert.equal(r.runner, '', problem);
+    assert.equal(r.status, 78, problem);
     assert.match(r.stderr, /workspace/i);
     assert.doesNotMatch(r.stderr, /117|_work|Traceback/);
     assert.ok(Object.values(r.left).every((f) => !f));
@@ -182,6 +184,7 @@ test('without a whole secret the runner does not start', () => {
   for (const s of [undefined, 'not base64 gzip', secret({ job: '{}' })]) {
     const r = start(s);
     assert.notEqual(r.status, 0);
+    assert.notEqual(r.status, 78);
     assert.equal(r.runner, '');
     assert.ok(Object.values(r.left).every((f) => !f), 'no file is left behind');
   }
