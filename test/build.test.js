@@ -70,7 +70,7 @@ test('the real template embeds every function, each runnable alone, under the S3
   assert.doesNotMatch(out, /^ *\/\/@inline /m);
   const zips = zipFiles(out);
   assert.equal(zips.length, (fs.readFileSync(path.join(root, 'template.yaml'), 'utf8').match(/^ *\/\/@inline functions\//gm) || []).length);
-  for (const fn of ['setup', 'webhook', 'launcher', 'sweeper']) {
+  for (const fn of ['setup', 'webhook', 'launcher', 'sweeper', 'artifact-broker', 'volume-broker']) {
     // The function's own resource: from its FunctionName to the next resource.
     const own = out.split(`FunctionName: !Sub "\${AWS::StackName}-${fn}"`)[1].split(/\n  \w+:\n    Type: /)[0];
     const [zip] = zipFiles(own);

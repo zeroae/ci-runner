@@ -2,70 +2,15 @@
 // A job of a private org repo invokes the artifact broker through the
 // artifact role or the broker invoker role. It presents a second GitHub OIDC
 // token and gets a presigned S3 URL for a PUT in this attempt or a GET of
-// an artifact saved by this run. The build inlines this file, so keep it
-// one dependency-free CommonJS module.
-const crypto = require('node:crypto');
+// an artifact saved by this run.
+const { createVerifier } = require('./oidc.js');
 
-const ISSUER = 'https://token.actions.githubusercontent.com';
-const JWKS_URL = `${ISSUER}/.well-known/jwks`;
 const URL_SECONDS = 15 * 60;
-const SKEW_SECONDS = 60;
 const MAX_SIZE = 5 * 1024 ** 3;
 const NAME = /^(?!\.)[A-Za-z0-9._-]{1,128}$/;
 
 function createHandler({ fetch, s3, now, env, log }) {
-  const audience = `${env.STACK_NAME}-artifacts`;
-
-  // GitHub's signing keys by kid, fetched once. A kid not among them fetches
-  // them again, once for that token, since GitHub rotates its keys.
-  let keys;
-  async function fetchKeys() {
-    const res = await fetch(JWKS_URL, { signal: AbortSignal.timeout(5000) });
-    if (!res.ok) throw new Error(`GitHub's keys: HTTP ${res.status}`);
-    keys = new Map((await res.json()).keys.map((k) => [k.kid, k]));
-  }
-  async function keyFor(kid) {
-    if (!keys || !keys.has(kid)) await fetchKeys();
-    return keys.get(kid);
-  }
-
-  // Logs its own refusals. Those before the org check, but for the missing
-  // ids' bad_token, carry no job fields: the claims aren't trusted yet.
-  async function verify(token) {
-    const parts = typeof token === 'string' ? token.split('.') : [];
-    let head, claims;
-    // Not JSON: head or claims stays undefined, and is refused below.
-    try {
-      head = JSON.parse(Buffer.from(parts[0], 'base64url'));
-      claims = JSON.parse(Buffer.from(parts[1], 'base64url'));
-    } catch {}
-    const refused = (job, error, message) => ({ refusal: refuse(job, error, message) });
-    if (parts.length !== 3 || !head || !claims) return refused({}, 'bad_token', 'the token is not a JWT');
-    if (head.alg !== 'RS256') return refused({}, 'bad_token', 'the token is not signed with RS256');
-    const jwk = await keyFor(head.kid);
-    if (!jwk) return refused({}, 'bad_token', 'the token\'s key is not one of GitHub\'s');
-    const signed = crypto.verify('RSA-SHA256', Buffer.from(`${parts[0]}.${parts[1]}`),
-      crypto.createPublicKey({ key: jwk, format: 'jwk' }), Buffer.from(parts[2], 'base64url'));
-    if (!signed) return refused({}, 'bad_token', 'the token\'s signature does not verify');
-    const seconds = now() / 1000;
-    if (claims.iss !== ISSUER) return refused({}, 'bad_token', `the token's issuer is not ${ISSUER}`);
-    // Not sts.amazonaws.com: the token the job gave STS can't be replayed here.
-    if (claims.aud !== audience) return refused({}, 'bad_token', `the token's audience is not ${audience}`);
-    if (!(claims.exp + SKEW_SECONDS > seconds)) return refused({}, 'bad_token', 'the token has expired');
-    if (claims.nbf > seconds + SKEW_SECONDS) return refused({}, 'bad_token', 'the token is not valid yet');
-    const job = { repository_id: claims.repository_id, repository: claims.repository, run_id: claims.run_id, run_attempt: claims.run_attempt };
-    if (String(claims.repository_owner_id) !== env.GITHUB_ORG_ID) {
-      return refused(job, 'wrong_org', 'the token is not from a repo of this org');
-    }
-    if (claims.repository_visibility !== 'private') {
-      return refused(job, 'public_repo', 'only private repos may use the artifact store');
-    }
-    // The key is built from these, so each must be a plain number.
-    if (![claims.repository_id, claims.run_id, claims.run_attempt].every((id) => /^\d+$/.test(id))) {
-      return refused(job, 'bad_token', 'the token lacks the repo, run and attempt ids');
-    }
-    return { job };
-  }
+  const verify = createVerifier({ fetch, now, env, audience: `${env.STACK_NAME}-artifacts` });
 
   // Logged so the owner can see which job was turned away; the caller gets only the code and why.
   function refuse(job, error, message, extra = {}) {
@@ -121,7 +66,7 @@ function createHandler({ fetch, s3, now, env, log }) {
   return async (req) => {
     if (!req || !Object.hasOwn(ops, req.op)) return refuse({}, 'bad_request', 'op must be "upload" or "download"', { op: req && req.op });
     const { job, refusal } = await verify(req.token);
-    if (refusal) return refusal;
+    if (refusal) return refuse(job, refusal.error, refusal.message);
     if (typeof req.name !== 'string' || !NAME.test(req.name)) {
       return refuse(job, 'bad_name', 'a name is 1 to 128 characters of [A-Za-z0-9._-], not starting with "."', { name: req.name });
     }

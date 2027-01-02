@@ -39,25 +39,47 @@ function fakeCatalog() {
       const Items = page.filter((r) => r.readers).map(({ pk, readers }) => ({ pk, readers: new Set(readers) }));
       return { Items, ...(start + 2 < rows.length && { LastEvaluatedKey: { pk: page[1].pk } }) };
     },
-    async transactWrite({ TransactItems }) {
-      const [{ ConditionCheck: check }, { Put: put }, { Update: update }] = TransactItems;
-      const head = items.get(check.Key.pk);
-      const values = check.ExpressionAttributeValues;
-      const guard = items.get(update.Key.pk);
-      if (!head || head.generation !== values[':generation'] || head.snapshot !== values[':snapshot']
-        || head.sizeInGiB !== values[':size'] || head.expiresAt <= values[':now']
-        || items.has(put.Item.pk) || (guard && Object.hasOwn(guard, 'retiring'))) {
-        throw Object.assign(new Error('condition failed'), { name: 'TransactionCanceledException' });
+    async update({ TableName, Key, ExpressionAttributeValues: v }) {
+      assert.equal(TableName, env.VOLUME_TABLE);
+      if (Key.pk.startsWith('readers/')) {
+        const guard = items.get(Key.pk);
+        if (!guard?.readers) throw Object.assign(new Error('gone'), { name: 'ConditionalCheckFailedException' });
+        for (const reader of v[':reader']) guard.readers.delete(reader);
+        if (!guard.readers.size) delete guard.readers;
+        return;
       }
-      const readers = new Set([...(guard?.readers || []), ...update.ExpressionAttributeValues[':reader']]);
-      items.set(update.Key.pk, { ...guard, ...update.Key, readers });
-      items.set(put.Item.pk, structuredClone(put.Item));
+      const old = items.get(Key.pk);
+      if (old?.state !== v[':active'] || old.runner_id !== v[':runner'] || old.runner_name !== v[':name'] || old.task !== v[':task']
+        || old.revision !== v[':revision'] || !old.eligible || !old.save || old.destination !== v[':destination'] || old.claim) {
+        throw Object.assign(new Error('condition failed'), { name: 'ConditionalCheckFailedException' });
+      }
+      items.set(Key.pk, { ...old, state: v[':claiming'], disk: v[':disk'], claim: v[':claim'], started: v[':started'] });
     },
-    async update({ Key, ExpressionAttributeValues: values }) {
-      const guard = items.get(Key.pk);
-      if (!guard?.readers) throw Object.assign(new Error('gone'), { name: 'ConditionalCheckFailedException' });
-      for (const reader of values[':reader']) guard.readers.delete(reader);
-      if (!guard.readers.size) delete guard.readers;
+    async transactWrite({ TransactItems }) {
+      if (TransactItems[0].ConditionCheck) {
+        const [{ ConditionCheck: check }, { Put: put }, { Update: update }] = TransactItems;
+        const head = items.get(check.Key.pk);
+        const values = check.ExpressionAttributeValues;
+        const guard = items.get(update.Key.pk);
+        if (!head || head.generation !== values[':generation'] || head.snapshot !== values[':snapshot']
+          || head.sizeInGiB !== values[':size'] || head.expiresAt <= values[':now']
+          || items.has(put.Item.pk) || (guard && Object.hasOwn(guard, 'retiring'))) {
+          throw Object.assign(new Error('condition failed'), { name: 'TransactionCanceledException' });
+        }
+        const readers = new Set([...(guard?.readers || []), ...update.ExpressionAttributeValues[':reader']]);
+        items.set(update.Key.pk, { ...guard, ...update.Key, readers });
+        items.set(put.Item.pk, structuredClone(put.Item));
+        return;
+      }
+      const [{ Update: attempt }, { Update: index }] = TransactItems;
+      const row = items.get(attempt.Key.pk);
+      const v = attempt.ExpressionAttributeValues;
+      if (row?.state !== v[':claiming'] || row.claim !== v[':claim'] || row.snapshot) throw new Error('transaction cancelled');
+      const pk = index.Key.pk;
+      const attempts = new Set(items.get(pk)?.attempts);
+      for (const id of index.ExpressionAttributeValues[':attempts']) attempts.add(id);
+      items.set(row.pk, { ...row, state: v[':pending'], snapshot: v[':snapshot'] });
+      items.set(pk, { pk, attempts });
     },
     async put({ TableName, Item, ExpressionAttributeValues: values }) {
       assert.equal(TableName, env.VOLUME_TABLE);
@@ -191,7 +213,7 @@ function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, bra
     const result = await handle({ Records: [{ body, messageId: '1' }] }, { getRemainingTimeInMillis: () => 900e3 });
     assert.deepEqual(result.batchItemFailures, [], JSON.stringify(logs));
   };
-  return { launch, enqueue, github, ec2, ecs, catalog, now, plan, delivery, assignment, marker, logs, templates, secrets, sent };
+  return { launch, enqueue, github, secret, ec2, ecs, catalog, now, plan, delivery, assignment, marker, logs, templates, secrets, sent };
 }
 
 module.exports = { fakeCatalog, volumeJob };
