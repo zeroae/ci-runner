@@ -479,3 +479,26 @@ test('runner housekeeping cannot clear a marked checkout before its first step',
   await ordinary.launch();
   assert.equal(ordinary.logs.find((l) => l.handoff)?.handoff, 'taken over');
 });
+
+test('matrix contention retries selection, expiry refresh and reader release without losing the publication', async () => {
+  const t = await reader();
+  const { transactWrite, update } = t.catalog;
+  let selections = 0;
+  t.catalog.transactWrite = async (i) => {
+    if (++selections <= 2) throw Object.assign(new Error('busy'), {
+      name: 'TransactionCanceledException',
+      CancellationReasons: [{ Code: 'None' }, { Code: 'None' }, { Code: 'TransactionConflict' }],
+    });
+    return transactWrite(i);
+  };
+  const busy = new Set([t.head.pk, guard]);
+  t.catalog.update = async (i) => {
+    if (busy.delete(i.Key.pk)) throw Object.assign(new Error('busy'), { name: 'TransactionConflictException' });
+    return update(i);
+  };
+  await t.launch();
+  assert.equal(disk(t.ecs.requests[0]).snapshotId, snapshot);
+  assert.equal(t.catalog.items.get(t.head.pk).expiresAt, Date.parse(t.github.job.steps[0].started_at) + 7 * 86400e3);
+  assert.equal(readers(t), undefined);
+  assert.equal(t.logs.find((l) => l.handoff)?.volumeCleanupPending, undefined);
+});

@@ -12,9 +12,9 @@ function readerChange(TableName, snapshot, runner, add) {
   };
 }
 
-async function releaseReader(catalog, table, snapshot, runner, ms) {
+async function releaseReader(catalog, table, snapshot, runner, retry = (operation) => operation()) {
   try {
-    await catalog.update(readerChange(table, snapshot, runner, false), ms);
+    await retry((ms) => catalog.update(readerChange(table, snapshot, runner, false), ms));
   } catch (err) {
     // A repeated release, including the SDK retrying after a lost response.
     if (err.name !== 'ConditionalCheckFailedException') throw new Error('Could not release the volume reader.');

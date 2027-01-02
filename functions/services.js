@@ -1345,7 +1345,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
         confirm(job);
         volume = await volumeLaunch({
           catalog, table: env.VOLUME_TABLE, ec2, launch: timed, assignment: report.assignment, marker, job,
-          family: stackName, now,
+          family: stackName, now, sleep, canRetry: () => remaining() > WATCH_MARGIN_MS,
         });
       }
       const coldSize = layout.sizeInGiB;

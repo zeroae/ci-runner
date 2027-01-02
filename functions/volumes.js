@@ -72,7 +72,7 @@ async function snapshotState(ec2, { snapshot, sizeInGiB }, ms) {
   return 'unavailable';
 }
 
-async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, job, family, now }) {
+async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, job, family, now, sleep, canRetry }) {
   const { queued, runnerId, name, arch, request, callMs } = launch;
   const evidence = queued.volume;
   const pk = attemptKey(assignment);
@@ -102,6 +102,26 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
     ...(eligible && { event_name: 'push', ref: assignment.ref, default_branch: evidence.default_branch }),
     task: null, state: 'launching', revision: 0,
   });
+
+  // A busy reader set says nothing about whether a generation changed.
+  // Retry only confirmed contention on selection. Refresh and release
+  // are idempotent, so a transient failure there can also be retried.
+  async function retry(operation, selecting = false) {
+    for (const delay of [50, 150, 0]) {
+      try {
+        return await operation(callMs());
+      } catch (error) {
+        const reasons = error.CancellationReasons?.filter((r) => r.Code !== 'None');
+        const conflict = error.name === 'TransactionConflictException' || (error.name === 'TransactionCanceledException'
+          && reasons?.length && reasons.every((r) => r.Code === 'TransactionConflict'));
+        if (selecting && !conflict) throw error;
+        if (!delay || !canRetry() || error.name === 'ConditionalCheckFailedException') throw error;
+        await sleep(delay);
+        if (!canRetry()) throw error;
+      }
+    }
+  }
+
   // A new runner cannot take over an attempt. Once active, the broker
   // claims it by changing state with the same runner, revision and task.
   // Retrying the launch may never overwrite that claim.
@@ -116,11 +136,14 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
           TableName: table, Key: { pk: destination },
           ConditionExpression: '#generation = :generation AND #snapshot = :snapshot AND sizeInGiB = :size AND expiresAt > :now',
           ExpressionAttributeNames: { '#generation': 'generation', '#snapshot': 'snapshot' },
-          ExpressionAttributeValues: { ':generation': generation, ':snapshot': source.snapshot, ':size': source.sizeInGiB, ':now': now() },
+          ExpressionAttributeValues: { ':generation': generation, ':snapshot': source.snapshot, ':size': source.sizeInGiB },
         };
-        await catalog.transactWrite({ TransactItems: [
-          { ConditionCheck: check }, { Put: put }, { Update: readerChange(table, source.snapshot, name, true) },
-        ] }, callMs());
+        await retry((ms) => {
+          check.ExpressionAttributeValues[':now'] = now();
+          return catalog.transactWrite({ TransactItems: [
+            { ConditionCheck: check }, { Put: put }, { Update: readerChange(table, source.snapshot, name, true) },
+          ] }, ms);
+        }, true);
       } else {
         await catalog.put(put, callMs());
       }
@@ -186,13 +209,13 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
         // after a newer one or after the source has been superseded.
         const expiry = now() + RETENTION_MS;
         try {
-          await catalog.update({
+          await retry((ms) => catalog.update({
             TableName: table, Key: { pk: destination },
             UpdateExpression: 'SET expiresAt = :expiry',
             ConditionExpression: '#generation = :generation AND #snapshot = :snapshot AND expiresAt < :expiry',
             ExpressionAttributeNames: { '#generation': 'generation', '#snapshot': 'snapshot' },
             ExpressionAttributeValues: { ':generation': generation, ':snapshot': snapshot, ':expiry': expiry },
-          }, callMs());
+          }, ms));
         } catch (e) {
           if (e.name !== 'ConditionalCheckFailedException') {
             const current = await readVolume(catalog, table, destination, callMs());
@@ -200,7 +223,7 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
           }
         }
       }
-      await releaseReader(catalog, table, snapshot, name, callMs());
+      await releaseReader(catalog, table, snapshot, name, retry);
     },
     async startColdIfMissing() {
       const source = row.source;
@@ -208,7 +231,7 @@ async function volumeLaunch({ catalog, table, ec2, launch, assignment, marker, j
       // There is no task left to read this snapshot. Keep generation for
       // conditional publication, even if another job has already replaced it.
       await move('launching', null, null);
-      await releaseReader(catalog, table, source.snapshot, name, callMs());
+      await releaseReader(catalog, table, source.snapshot, name, retry);
       return true;
     },
     matches: (current) => matchesJob(row, current) && (!eligible || current.head_branch === row.default_branch),
