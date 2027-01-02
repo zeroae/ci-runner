@@ -7,11 +7,11 @@ and [workflow guide](persistent-volumes.md) describe the implementation
 on this branch. Follow the [rollout procedure](runbook.md#prove-a-private-workspace)
 before enabling it.
 
-**Local checks.** At `0e70621`, the patched runner files for upstream
+**Local checks.** At `24638c1`, the patched runner files for upstream
 `2.339.1` give candidate `2.339.1-9ef516219aa2`. Recheck the release and
 version before deployment. The example workflows passed actionlint
-1.7.12. Their labels and declarations went
-through the webhook and launcher handlers with a fake listener and
+1.7.12. Their labels and declarations went through the webhook and
+launcher handlers with a fake listener and
 GitHub and AWS adapters. The runner-only example requested 100 GiB and
 the mixed example requested the default 50 GiB.
 

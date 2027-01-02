@@ -55,8 +55,9 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     return strays;
   }
 
-  // The cluster's tasks with their tags: those not yet told to stop (RUNNING),
-  // or those told to (STOPPED), which ECS lists for an hour after they stopped.
+  // List tasks with their tags and stop overdue ones only in the RUNNING list.
+  // Those in the STOPPED list have already been told to stop. ECS lists
+  // them for an hour after they stop.
   async function checkTasks(desiredStatus) {
     const out = [];
     let incomplete = false;
@@ -93,6 +94,7 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     return strays;
   }
 
+  const runnerPrefix = `${env.STACK_NAME}-`;
   const jobPrefix = `${env.STACK_NAME}-job-`;
   const stackRunner = (name) => `${env.STACK_NAME}-${name.slice(jobPrefix.length)}`;
   const jobName = new RegExp(`^${env.STACK_NAME}-(\\d{14})-([1-9]\\d*)$`);
@@ -258,7 +260,8 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
   }
 
   function minted(name) {
-    const m = STAMP.exec(name);
+    // The stack name can itself contain a 14-digit token.
+    const m = STAMP.exec(name.startsWith(runnerPrefix) ? name.slice(runnerPrefix.length) : name);
     if (!m) return;
     const time = Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6]);
     // Date.UTC rolls impossible months, days and times into later dates.

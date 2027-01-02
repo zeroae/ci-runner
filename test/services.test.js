@@ -424,6 +424,9 @@ test('ECS quoting a requested workspace size cannot put it in a job failure or t
     { task: { lastStatus: 'STOPPED', stoppedReason: 'Could not provision a volume of 137 GiB' } },
     { run: refused('Invalid request for 137GB of storage') },
     { run: refused('Value (137) for parameter size is invalid') },
+    { run: refused('Value (137) for parameter volumeSize is invalid') },
+    { run: refused("Invalid value '137' for sizeInGiB") },
+    { run: refused('Volume size (137) exceeds the limit') },
     { task: { lastStatus: 'STOPPED', containers: [{ name: 'runner', reason: 'Unable to provision a 137 GB disk' }] } },
   ]) {
     const t = setup({ plan, ...aws });
@@ -1759,7 +1762,6 @@ test('the services have 6 minutes from when their task has its machine, however 
   }
 });
 
-// ECS's words for a task that ends, once it has stopped or is about to.
 test('only the workspace setup exit from a marked runner tells the author to check the mount and versions', async () => {
   const disk = { ...marker, env: { SAVE: 'false', SIZE: '117' } };
   const cache = { ...redis, options: '--health-cmd true' };
@@ -1780,6 +1782,7 @@ test('only the workspace setup exit from a marked runner tells the author to che
   }
 });
 
+// ECS's words for a task that ends, once it has stopped or is about to.
 const OOM = (id) => `${id} exited with code 137 (OutOfMemoryError: container killed), which by itself doesn't fail the job. Its log: ${logOf(id)}`;
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
 const unpulled = (id, why = PULL) => `the image of the service ${id} could not be pulled: ${why}`;

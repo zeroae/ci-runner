@@ -1370,10 +1370,11 @@ even after the job stack is gone.
    `available` with zero attachments, and every matching task has reached
    `lastStatus=STOPPED` or no attempt is listed. A stop request alone
    leaves a task running or deprovisioning.
-   Any live task in the cluster with a missing, invalid or ambiguous runner
-   tag or a conflicting `startedBy` defers all disk deletions. An incomplete
-   ECS task list or description fails the sweep before disk or job stack
-   deletion. Leave the disk alone and check launch tags and ECS lookup errors.
+   Any live task in the cluster with a missing, malformed or ambiguous runner
+   tag or a conflicting `startedBy` defers all disk deletions.
+   An incomplete ECS task list or description fails the sweep before disk
+   or job stack deletion. For uncertain ownership or an incomplete lookup,
+   leave the disk alone and check the launch tags and ECS lookup errors.
    Never retag a disk to make it eligible.
 4. `deleting workspace disk` and `reclaimed` mean EC2 accepted the request.
    `already gone` means another deletion won the race. For `not deleted`

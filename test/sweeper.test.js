@@ -280,6 +280,18 @@ test('a registration minted in the last 20 minutes is left alone, even with no i
   assert.deepEqual(gh.deleted, [21, 24, 25, 26]);
 });
 
+test('a 14-digit token in the stack name does not set the age of a registration', async () => {
+  const stack = 'ci-20269912000000';
+  const gh = fakeGitHub([
+    runner(1, `${stack}-20261112115959-42`),
+    runner(2, `${stack}-hand-20261112115959`),
+    runner(3, `${stack}-20261112113000-43`),
+    runner(4, 'other-20261112115959'),
+  ]);
+  await sweepStacks({ env: { ...env, STACK_NAME: stack }, secret: app, fetch: gh.fetch });
+  assert.deepEqual(gh.deleted, [3]);
+});
+
 test('pages through a group with more than 100 runners', async () => {
   const many = Array.from({ length: 150 }, (_, i) => runner(1000 + i, `ci-runner-x${i}`));
   const gh = fakeGitHub(many);
@@ -551,13 +563,13 @@ test('deletes no job stack when the tasks can\'t be listed, but still removes th
 });
 
 // --- workspace disks --------------------------------------------------------
-function workspace(job, more = {}) {
+function workspace(job, { stack = env.STACK_NAME, ...more } = {}) {
   return {
     VolumeId: `vol-${job}`, State: 'available', Attachments: [], CreateTime: ago(60),
     Tags: [
-      { Key: 'ci-runner:stack', Value: 'ci-runner' },
+      { Key: 'ci-runner:stack', Value: stack },
       { Key: 'ci-runner:purpose', Value: 'workspace' },
-      { Key: 'ci-runner:runner', Value: `ci-runner-20261112100000-${job}` },
+      { Key: 'ci-runner:runner', Value: `${stack}-20261112100000-${job}` },
     ],
     ...more,
   };
@@ -721,6 +733,16 @@ test('a malformed provisioning task defers disk cleanup, while a hand-run task k
     await sweepStacks({ ec2, ecs, secret: app, fetch: gh.fetch });
     assert.deepEqual(gh.deleted, []);
     assert.deepEqual(ec2.deleted, name === hand ? ['vol-1'] : [], name);
+  }
+});
+
+test('an invalid hand launch date defers disk cleanup even with a valid timestamp in the stack name', async () => {
+  const stack = 'ci-20261112100000';
+  for (const [stamp, expected] of [['20260230000000', []], ['20261112115500', ['vol-1']]]) {
+    const ec2 = fakeEc2([], [workspace(1, { stack })]);
+    const ecs = fakeEcs([task('hand', 5, { tags: { 'ci-runner:runner': `${stack}-hand-${stamp}` } })]);
+    await sweepStacks({ env: { ...env, STACK_NAME: stack }, ec2, ecs });
+    assert.deepEqual(ec2.deleted, expected, stamp);
   }
 });
 

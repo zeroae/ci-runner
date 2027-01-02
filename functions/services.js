@@ -441,7 +441,10 @@ function ecsReason(reason, { services, sizeInGiB }) {
     const after = text.slice(at + n.length);
     if (/^['"]?\s*Gi?B\b/i.test(after)) return '[SIZE]';
     if (/^['")\]]?\s+(?:at|for parameter)\s+\S*\bsize(?:InGiB)?\b/i.test(after)) return '[SIZE]';
-    return /\bsize(?:InGiB)?(?:\s+(?:of|is))?[\s:='"]+$/i.test(text.slice(0, at)) ? '[SIZE]' : n;
+    if (/^['")]\s+for (?:parameter volumeSize|sizeInGiB)\b/i.test(after)) return '[SIZE]';
+    const before = text.slice(0, at);
+    if (after.startsWith(')') && /\bvolume size \($/i.test(before)) return '[SIZE]';
+    return /\bsize(?:InGiB)?(?:\s+(?:of|is))?[\s:='"]+$/i.test(before) ? '[SIZE]' : n;
   });
 }
 
