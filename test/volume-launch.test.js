@@ -8,6 +8,12 @@ const task = 'arn:aws:ecs:us-east-1:1:task/ci-runner/new1';
 
 test('a signed default branch push binds its empty history to the assigned runner and task before takeover', async () => {
   const t = volumeJob();
+  const { put } = t.catalog;
+  let boundAt;
+  t.catalog.put = (i) => {
+    if (i.Item.pk === attempt && i.Item.state === 'launching') boundAt ??= t.now();
+    return put(i);
+  };
   await t.launch();
   assert.equal(t.logs.find((l) => l.handoff)?.handoff, 'taken over', JSON.stringify(t.logs));
   const row = t.catalog.items.get(attempt);
@@ -19,7 +25,7 @@ test('a signed default branch push binds its empty history to the assigned runne
     default_branch: 'main', arch: 'x64', eligible: true, save: false, destination: row.destination,
     generation: null, source: null, runner_id: 77, runner_name: 'ci-runner-20270101120000-555',
     family: 'ci-runner-job-20270101120000-555', cluster: 'ci-runner', task, state: 'active',
-    created: Date.parse('2027-01-01T12:00:00Z'), revision: 1,
+    created: boundAt, revision: 1,
   });
   assert.deepEqual(t.catalog.reads, [row.destination]);
 });
