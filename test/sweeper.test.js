@@ -600,6 +600,12 @@ test('keeps attached and non-available disks, EC2 root disks and disks with unce
   assert.doesNotMatch(logs.join('\n'), /do-not-log/);
 });
 
+test('only a canonical positive job ID can identify a workspace disk', async () => {
+  const ec2 = fakeEc2([], [workspace('042'), workspace(0), workspace('9007199254740993'), workspace(43)]);
+  await sweepStacks({ ec2, ecs: fakeEcs([jobTask(42, 60)]) });
+  assert.deepEqual(ec2.deleted, ['vol-43']);
+});
+
 test('the launch window protects workspace disks between capacity attempts, even with only a stopped task', async () => {
   const stamp = '20261112115500';
   const name = `ci-runner-${stamp}-1`;
@@ -655,6 +661,23 @@ test('a task changing to desired STOPPED during discovery still protects its wor
   assert.deepEqual(ec2.deleted, ['vol-1']);
 });
 
+test('a partial task description still stops known overdue tasks but cannot authorize cleanup', async () => {
+  for (const desiredStatus of ['RUNNING', 'STOPPED']) {
+    const known = jobTask(1, 180, { desiredStatus });
+    const missing = jobTask(2, 180, { desiredStatus });
+    const ecs = fakeEcs([known, missing]);
+    ecs.describeTasks = async () => ({ tasks: [known], failures: [{ arn: missing.taskArn, reason: 'MISSING' }] });
+    const ec2 = fakeEc2([], [workspace(2)]);
+    const cloudformation = fakeCloudFormation([jobStack(2, 60)]);
+    const gh = fakeGitHub([runner(71, 'ci-runner-orphan')]);
+    await assert.rejects(sweepStacks({ ec2, ecs, cloudformation, secret: app, fetch: gh.fetch }), /incomplete DescribeTasks/);
+    assert.deepEqual(ecs.stopped, desiredStatus === 'RUNNING' ? [known.taskArn] : []);
+    assert.deepEqual(gh.deleted, desiredStatus === 'RUNNING' ? [] : [71]);
+    assert.deepEqual(cloudformation.deleted, []);
+    assert.deepEqual(ec2.deleted, []);
+  }
+});
+
 test('an incomplete or failed task lookup cannot authorize workspace disk deletion', async () => {
   for (const desiredStatus of ['RUNNING', 'STOPPED']) {
     const t = jobTask(1, 60, { desiredStatus });
@@ -688,6 +711,19 @@ test('a live task with missing or ambiguous launch tags defers disk cleanup', as
   }
 });
 
+test('a malformed provisioning task defers disk cleanup, while a hand-run task keeps just its registration', async () => {
+  const hand = 'ci-runner-hand-20261112100000';
+  for (const name of ['unknown', 'ci-runner-20260230000000-1', 'ci-runner-20261112100000-042',
+    'ci-runner-20261112100000-9007199254740993', 'ci-runner-hand-20261112106000', hand]) {
+    const ec2 = fakeEc2([], [workspace(1)]);
+    const ecs = fakeEcs([task('starting', 5, { lastStatus: 'PROVISIONING', tags: { 'ci-runner:runner': name } })]);
+    const gh = fakeGitHub([runner(1, name)]);
+    await sweepStacks({ ec2, ecs, secret: app, fetch: gh.fetch });
+    assert.deepEqual(gh.deleted, []);
+    assert.deepEqual(ec2.deleted, name === hand ? ['vol-1'] : [], name);
+  }
+});
+
 test('ECS removing a workspace disk between discovery and deletion is success on a repeated sweep', async () => {
   const ec2 = fakeEc2([], [workspace(1)]);
   const logs = [];
@@ -718,6 +754,17 @@ test('a failed workspace disk deletion logs only the ID and error code and retri
   assert.deepEqual((await sweep([])).reclaimed, ['vol-1']);
 });
 
+test('an incomplete volume page discards earlier candidates without blocking job stack cleanup', async () => {
+  for (const Volumes of [undefined, {}, 'bad', [null]]) {
+    const ec2 = fakeEc2([]);
+    ec2.describeVolumes = async ({ NextToken }) => NextToken ? { Volumes } : { Volumes: [workspace(1)], NextToken: 'next' };
+    const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
+    await assert.rejects(sweepStacks({ ec2, cloudformation }), /incomplete DescribeVolumes/);
+    assert.deepEqual(ec2.deleted, []);
+    assert.deepEqual(cloudformation.deleted, [stackOf(1)]);
+  }
+});
+
 test('a failed page of workspace discovery defers every disk, keeps job stack cleanup running and hides error details', async () => {
   const ec2 = fakeEc2([], [workspace(1), workspace(2), workspace(3)]);
   const { describeVolumes } = ec2;
@@ -733,11 +780,15 @@ test('a failed page of workspace discovery defers every disk, keeps job stack cl
   assert.doesNotMatch(logs.join('\n'), /do-not-log/);
 });
 
-test('a service task still protects the workspace named by startedBy if the runner tag disagrees', async () => {
-  const ec2 = fakeEc2([], [workspace(1), workspace(2)]);
-  const ecs = fakeEcs([{ ...jobTask(2, 60), startedBy: stackOf(1) }]);
-  await sweepStacks({ ec2, ecs });
-  assert.deepEqual(ec2.deleted, []);
+test('an ambiguous or malformed startedBy defers reclamation and protects both named stacks', async () => {
+  for (const startedBy of [stackOf(1), stackOf('02'), 'changed']) {
+    const ec2 = fakeEc2([], [workspace(1), workspace(2), workspace(3)]);
+    const ecs = fakeEcs([{ ...jobTask(2, 60), startedBy }]);
+    const cloudformation = fakeCloudFormation([jobStack(1, 60), jobStack(2, 60)]);
+    await sweepStacks({ ec2, ecs, cloudformation });
+    assert.deepEqual(ec2.deleted, []);
+    assert.deepEqual(cloudformation.deleted, startedBy === stackOf(1) ? [] : [stackOf(1)]);
+  }
 });
 
 // --- the template ------------------------------------------------------------

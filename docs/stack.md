@@ -193,15 +193,21 @@ terminated.
    `ci-runner:stack=<stack>` and `ci-runner:purpose=workspace` before looking up
    tasks. It checks both tags again and requires a unique `ci-runner:runner`
    of the form `<stack>-<UTC YYYYmmddHHMMSS>-<job id>` minted by the time
-   EC2 created the disk. The disk must be over **20 minutes** old,
+   EC2 created the disk. The ID must be a positive safe integer with no
+   leading zeros. The disk must be over **20 minutes** old,
    `available` and have no attachments. This also covers a failed launch
    whose job stack is already gone.
 
 The two task lists in steps 3 and 5 protect both job stacks and disks. Each capacity
 attempt has the same runner name and `startedBy` (the job stack name). Any
 attempt still starting, running or stopping protects every disk of that
-launch. A live task with a missing or ambiguous runner tag defers disk cleanup.
+launch. Both the stack name and its runner tag are checked against live
+launches. A missing, malformed or ambiguous task runner tag, or a conflicting
+`startedBy`, defers disk cleanup. A hand-run task may use
+`<stack>-hand-<UTC YYYYmmddHHMMSS>` without `startedBy`.
 An incomplete task list or description fails the sweep before either deletion.
+If ECS describes only some tasks, the sweeper still stops the overdue ones
+it could identify in the `RUNNING` list.
 
 CloudFormation deletes a stack after the run has ended. If that fails, the stack
 is `DELETE_FAILED`: the next run deletes it again, and its log line names the

@@ -57,8 +57,9 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
 
   // The cluster's tasks with their tags: those not yet told to stop (RUNNING),
   // or those told to (STOPPED), which ECS lists for an hour after they stopped.
-  async function listTasks(desiredStatus) {
+  async function checkTasks(desiredStatus) {
     const out = [];
+    let incomplete = false;
     let nextToken;
     do {
       const r = await ecs.listTasks({ cluster: env.CLUSTER, desiredStatus, nextToken });
@@ -66,15 +67,20 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
       if (r.taskArns.length) {
         const { tasks, failures } = await ecs.describeTasks({ cluster: env.CLUSTER, tasks: r.taskArns, include: ['TAGS'] });
         // A missing task could still be using its secret or waiting for its disk.
-        const described = new Set(tasks?.filter((t) => t.lastStatus).map((t) => t.taskArn));
-        if (failures?.length || tasks?.length !== r.taskArns.length || r.taskArns.some((arn) => !described.has(arn))) {
-          throw new Error(`incomplete DescribeTasks (${desiredStatus})`);
+        const missing = new Set(r.taskArns);
+        for (const t of tasks || []) {
+          if (t.lastStatus && missing.delete(t.taskArn)) out.push(t);
+          else incomplete = true;
         }
-        out.push(...tasks);
+        if (failures?.length || missing.size) incomplete = true;
       }
       nextToken = r.nextToken;
     } while (nextToken);
-    return out;
+    // Enforce the age limit even when a different task could not be
+    // described. Finish paging before changing the RUNNING list.
+    const stopped = desiredStatus === 'RUNNING' ? await sweepTasks(out) : [];
+    if (incomplete) throw new Error(`incomplete DescribeTasks (${desiredStatus})`);
+    return { tasks: out, stopped };
   }
 
   // Every task in the stack's cluster is the stack's, a hand-run one too.
@@ -89,20 +95,33 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
 
   const jobPrefix = `${env.STACK_NAME}-job-`;
   const stackRunner = (name) => `${env.STACK_NAME}-${name.slice(jobPrefix.length)}`;
+  const jobName = new RegExp(`^${env.STACK_NAME}-(\\d{14})-([1-9]\\d*)$`);
+  const handName = new RegExp(`^${env.STACK_NAME}-hand-\\d{14}$`);
+
+  function launchTime(name) {
+    const match = jobName.exec(name);
+    if (match && Number.isSafeInteger(Number(match[2]))) return minted(match[1]);
+  }
 
   // List desired STOPPED after RUNNING so a task told to stop in between
   // is in at least one list. StopTask doesn't mean it has finished.
   async function liveLaunches(tasks, checkStopping) {
-    const stopping = checkStopping ? (await listTasks('STOPPED')).filter((t) => t.lastStatus !== 'STOPPED') : [];
+    const stopping = checkStopping ? (await checkTasks('STOPPED')).tasks.filter((t) => t.lastStatus !== 'STOPPED') : [];
     const live = new Set();
     let uncertain = false;
     for (const t of [...tasks, ...stopping]) {
       const names = (t.tags || []).filter((tag) => tag.key === RUNNER_TAG);
-      if (names.length !== 1 || !names[0].value) uncertain = true;
+      const name = names[0]?.value;
+      const hand = t.startedBy === undefined && handName.test(name) && minted(name) !== undefined;
+      if (names.length !== 1 || (!hand && launchTime(name) === undefined)) uncertain = true;
       for (const tag of names) live.add(tag.value);
       // A service task also names its launch in startedBy. Protect both
       // launches if someone has changed the task's tag.
-      if (t.startedBy?.startsWith(jobPrefix)) live.add(stackRunner(t.startedBy));
+      if (t.startedBy !== undefined) {
+        const runner = t.startedBy?.startsWith(jobPrefix) && stackRunner(t.startedBy);
+        if (runner) live.add(runner);
+        if (!runner || runner !== name) uncertain = true;
+      }
     }
     return { live, uncertain };
   }
@@ -133,6 +152,7 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
       const r = await ec2.describeVolumes({ Filters, NextToken, MaxResults: 100 }).catch((err) => {
         throw new Error(`DescribeVolumes failed: ${err.name}`);
       });
+      if (!Array.isArray(r?.Volumes) || r.Volumes.some((v) => !v?.VolumeId)) throw new Error('incomplete DescribeVolumes');
       for (const volume of r.Volumes) {
         const { VolumeId, State, Attachments, CreateTime } = volume;
         const runner = workspaceRunner(volume);
@@ -157,10 +177,7 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     };
     if (tag(STACK_TAG) !== env.STACK_NAME || tag(PURPOSE_TAG) !== 'workspace') return;
     const runner = tag(RUNNER_TAG);
-    const stamp = new RegExp(`^${env.STACK_NAME}-(\\d{14})-\\d+$`).exec(runner)?.[1];
-    if (!stamp) return;
-    const start = minted(stamp);
-    if (start <= new Date(volume.CreateTime).getTime()) return runner;
+    if (launchTime(runner) <= new Date(volume.CreateTime).getTime()) return runner;
   }
 
   async function sweepWorkspaces(volumes, live, uncertain) {
@@ -309,8 +326,7 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     const terminated = await sweepInstances(instances);
     const stacks = await attempt(listJobStacks, []);
     const volumes = await attempt(listWorkspaces, []);
-    const tasks = await listTasks('RUNNING');
-    const stopped = await sweepTasks(tasks);
+    const { tasks, stopped } = await checkTasks('RUNNING');
     const removed = runners ? await attempt(() => sweepRunners(token, runners, instances, tasks, removalsEnd)) : [];
     const over = stacks.filter((s) => s.StackStatus !== 'DELETE_IN_PROGRESS' && now() - new Date(s.CreationTime).getTime() > GRACE_MS);
     const { live, uncertain } = await liveLaunches(tasks, over.length || volumes.length);
