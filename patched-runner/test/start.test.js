@@ -15,21 +15,98 @@ const files = { '.runner': '{"agentId":7}', '.credentials': '{"scheme":"OAuth"}'
 const whole = { job: '{"jobId":"é"}', ...Object.fromEntries(Object.entries(files).map(([k, v]) => [k, b64(v)])) };
 
 // A published version's layout, whose runner reports what it was started with.
-function start(bootstrap) {
+function start(bootstrap, layout = []) {
   const root = temp('start-');
   fs.mkdirSync(path.join(root, 'bin'));
   fs.mkdirSync(path.join(root, 'handoff'));
-  fs.copyFileSync(path.join(__dirname, '..', 'start.py'), path.join(root, 'handoff', 'start.py'));
+  for (const file of ['start.py', 'hook.js']) fs.copyFileSync(path.join(__dirname, '..', file), path.join(root, 'handoff', file));
+  const workspace = path.join(fs.realpathSync(root), '_work', 'app', 'app');
+  if (typeof bootstrap === 'function') bootstrap = bootstrap(workspace, root);
   fs.writeFileSync(path.join(root, 'bin', 'Runner.Listener'),
     `#!${process.execPath}\nconsole.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), env: process.env }));\nprocess.exit(3);\n`, { mode: 0o755 });
   const r = spawnSync('python3', [path.join(root, 'handoff', 'start.py')], {
-    cwd: os.tmpdir(), encoding: 'utf8', env: { PATH: process.env.PATH, KEPT: 'yes', ...(bootstrap && { WORKER_BOOTSTRAP: bootstrap }) },
+    cwd: os.tmpdir(), encoding: 'utf8', env: {
+      PATH: path.join(root, 'bin') + ':' + process.env.PATH, KEPT: 'yes', SERVICE_LAYOUT: JSON.stringify(layout),
+      ...(bootstrap && { WORKER_BOOTSTRAP: bootstrap }),
+    },
   });
   const read = (f) => fs.existsSync(path.join(root, f)) && { text: fs.readFileSync(path.join(root, f), 'utf8'), mode: fs.statSync(path.join(root, f)).mode & 0o777 };
   const left = Object.fromEntries([...Object.keys(files), '.assigned-job'].map((f) => [f, read(f)]));
   const realRoot = fs.realpathSync(root);
-  return { ...r, left, root: realRoot, runner: r.stdout && JSON.parse(r.stdout) };
+  return { ...r, left, root: realRoot, workspace, runner: r.stdout && JSON.parse(r.stdout) };
 }
+
+const marker = { id: 'disk', image: 'zeroae/volume:v1', ports: [], env: ['SAVE', 'SIZE'] };
+const workspaceSecret = (dir) => secret({ ...whole, workspace: { path: dir, env: { SAVE: 'false', SIZE: '117' } } });
+
+function startWithDisk() {
+  return start((dir, root) => {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+    fs.chmodSync(dir, 0o555);
+    // Simulate the OS mount table. Only the checkout is a mount.
+    fs.writeFileSync(path.join(root, 'bin/mountpoint'), `#!/bin/sh\ntest "$3" = "${dir}"\n`, { mode: 0o755 });
+    return workspaceSecret(dir);
+  }, [marker]);
+}
+
+test('the runner gets an empty writable checkout directory and keeps its own files and adjacent paths off the disk', () => {
+  const r = startWithDisk();
+  assert.equal(r.status, 3, r.stderr);
+  assert.equal(fs.realpathSync(r.workspace), r.workspace);
+  assert.equal(fs.statSync(r.workspace).uid, process.getuid());
+  assert.equal(fs.statSync(r.workspace).mode & 0o777, 0o700);
+  assert.deepEqual(fs.readdirSync(r.workspace), []);
+  fs.writeFileSync(path.join(r.workspace, 'checkout'), 'ok');
+  fs.mkdirSync(path.join(r.root, '_work', '_temp'));
+  fs.mkdirSync(path.join(r.workspace, '..', 'sibling'));
+  assert.deepEqual(fs.readdirSync(r.workspace), ['checkout']);
+  for (const [f, text] of Object.entries({ ...files, '.assigned-job': whole.job })) assert.equal(r.left[f].text, text);
+  assert.equal(r.runner.env.WORKER_BOOTSTRAP, undefined);
+});
+
+test('the worker checks the volume marker and GitHub workspace against startup before the first step', () => {
+  const { runner, root, workspace } = startWithDisk();
+  const responseFile = path.join(root, 'response');
+  const prepare = (change = {}, dir = workspace) => {
+    fs.writeFileSync(responseFile, '');
+    const services = [{ image: marker.image, portMappings: [], environmentVariables: { SIZE: '117', SAVE: 'false' }, ...change }];
+    const input = JSON.stringify({ command: 'prepare_job', responseFile, args: { services } });
+    return spawnSync(process.execPath, [runner.env.ACTIONS_RUNNER_CONTAINER_HOOKS], {
+      input, encoding: 'utf8', env: { ...runner.env, GITHUB_WORKSPACE: dir },
+    });
+  };
+  const good = prepare();
+  assert.equal(good.status, 0, good.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(responseFile)).context.services, [{ id: 'disk', network: 'task', ports: {} }]);
+  for (const [change, dir] of [
+    [{}, root], [{ image: 'hidden' }], [{ createOptions: 'hidden' }], [{ portMappings: ['hidden'] }],
+    [{ environmentVariables: { SAVE: 'hidden', SIZE: '117' } }], [{ environmentVariables: { SAVE: 'false', SIZE: 'hidden' } }],
+    [{ environmentVariables: { SAVE: 'false', hidden: '117' } }], [{ userMountVolumes: [{ userProvidedValue: 'hidden' }] }],
+  ]) {
+    const r = prepare(change, dir);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /workspace|volume marker/i);
+    assert.doesNotMatch(r.stderr, /hidden|117|_work/);
+    assert.equal(fs.readFileSync(responseFile, 'utf8'), '');
+  }
+});
+
+test('setup refuses missing workspace support, an ordinary directory, a symlink or the wrong mount before starting the listener', () => {
+  for (const problem of ['old launcher', 'no marker', 'ordinary', 'link', 'parent', 'occupied']) {
+    const r = start((dir, root) => {
+      fs.mkdirSync(path.dirname(dir), { recursive: true });
+      if (problem === 'link') fs.symlinkSync(root, dir);
+      else fs.mkdirSync(dir);
+      if (problem === 'occupied') fs.writeFileSync(path.join(dir, 'leftover'), '');
+      if (problem !== 'ordinary') fs.writeFileSync(path.join(root, 'bin/mountpoint'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      return problem === 'old launcher' ? secret(whole) : workspaceSecret(problem === 'parent' ? path.dirname(dir) : dir);
+    }, problem === 'no marker' ? [] : [marker]);
+    assert.equal(r.runner, '', problem);
+    assert.match(r.stderr, /workspace/i);
+    assert.doesNotMatch(r.stderr, /117|_work|Traceback/);
+    assert.ok(Object.values(r.left).every((f) => !f));
+  }
+});
 
 test('the runner resumes the job from its secret, with the task\'s status its own', () => {
   const r = start(secret({ ...whole, archive: 'https://signed.example/ignored' }));

@@ -44,6 +44,12 @@ Parameters:
     Type: Number
     Default: 8
     Description: Most vCPUs the Fargate On-Demand CI runners hold at once, both architectures (soft). Draws on the Fargate On-Demand vCPU quota.
+  WorkspaceMaxGiB:
+    Type: Number
+    Default: 200
+    MinValue: 50
+    MaxValue: 16384
+    Description: Largest gp3 workspace a Fargate job can request in GiB. The default workspace needs 50 GiB.
   ExistingOidcProviderArn:
     Type: String
     Default: ""
@@ -280,10 +286,10 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub "PowerUserPB-${AWS::StackName}-launcher"
-      # RunTask passes the execution role, and PowerUserAccess allows no
+      # RunTask passes the execution and volume roles. PowerUserAccess allows no
       # iam:PassRole. The account's ZAEPowerUserBoundary is PowerUserAccess
       # plus PassRole on PowerUserPB* roles; the policy below narrows that to
-      # the execution role.
+      # these two roles and their respective services.
       PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/ZAEPowerUserBoundary"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -416,6 +422,13 @@ Resources:
                 Condition:
                   StringEquals:
                     iam:PassedToService: ecs-tasks.amazonaws.com
+              # ECS manages the disk itself, outside the task.
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt WorkspaceVolumeRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs.amazonaws.com
               - Effect: Allow
                 Action: ecs:TagResource
                 Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${RunnerCluster}/*"
@@ -486,6 +499,8 @@ Resources:
           RUNNER_IMAGE: !Sub "${ImageRepository.RepositoryUri}:latest"
           RUNNER_LOG_GROUP: !Ref RunnerTaskLogGroup
           EXECUTION_ROLE_ARN: !GetAtt RunnerExecutionRole.Arn
+          VOLUME_ROLE_ARN: !GetAtt WorkspaceVolumeRole.Arn
+          WORKSPACE_MAX_GIB: !Ref WorkspaceMaxGiB
       Code:
         ZipFile: |
           //@inline functions/launcher.js
@@ -892,6 +907,24 @@ Resources:
     Properties:
       LogGroupName: !Sub "/ecs/${AWS::StackName}-runner"
       RetentionInDays: 7
+
+  # ECS retains access through task termination to detach and delete the disk.
+  WorkspaceVolumeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "PowerUserPB-${AWS::StackName}-volumes"
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSInfrastructureRolePolicyForVolumes
 
   # Used by ECS to start a task, never by the job: pull the image, write the
   # log, and hand a service job's secret to its runner container.

@@ -6,6 +6,9 @@
 // task was built from, with the names of the variables under env:, never their
 // values: [{id, image, ports, env, options, command, entrypoint, volumes}].
 const fs = require('node:fs');
+const path = require('node:path');
+
+const MARKER = 'zeroae/volume:v1';
 
 const NO_DOCKER = 'A Fargate runner has no Docker: it runs services: only. Use ci-spot or ci-ondemand for container: jobs and Docker actions.';
 
@@ -38,6 +41,21 @@ function check(expected, { image, portMappings, environmentVariables, createOpti
   }
 }
 
+function checkMarker(expected, worker) {
+  try {
+    check(expected, worker);
+    const { path: dir, env } = JSON.parse(fs.readFileSync(path.join(__dirname, 'workspace.json'), 'utf8'));
+    if (dir === process.env.GITHUB_WORKSPACE && fs.realpathSync(dir) === dir && fs.statSync(dir).uid === process.getuid()
+        && Object.entries(env).every(([name, value]) => worker.environmentVariables[name] === value)) {
+      fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
+      return;
+    }
+  } catch {
+    // Neither the worker's settings nor the private path belong in an error.
+  }
+  throw new Error('The volume marker or workspace differs from the task. Check the launcher and patched runner versions.');
+}
+
 function main({ command, responseFile, args }) {
   // ECS stops the services with the task.
   if (command === 'cleanup_job') return;
@@ -46,7 +64,13 @@ function main({ command, responseFile, args }) {
   if (args.services.length !== layout.length) {
     throw new Error(`The job declares ${args.services.length} service(s), the task has ${layout.length}.`);
   }
-  layout.forEach((expected, i) => check(expected, args.services[i]));
+  layout.forEach((expected, i) => {
+    const worker = args.services[i];
+    if (expected.image === MARKER || worker.image === MARKER) checkMarker(expected, worker);
+    else check(expected, worker);
+  });
+  // GitHub assigns ports by position in the complete declaration, including a
+  // marker's empty slot (ContainerHookManager.UpdateJobContext).
   const services = layout.map(({ id, ports }) => ({ id, network: 'task', ports: portsOf(ports) }));
   fs.writeFileSync(responseFile, JSON.stringify({ context: { services } }));
 }

@@ -8,6 +8,21 @@ const { temp } = require('./temp.js');
 
 const root = path.join(__dirname, '..');
 
+test('only the launcher passes the dedicated workspace role to ECS and gets the stack size ceiling', () => {
+  const stack = build(path.join(root, 'template.yaml'));
+  const block = (name) => stack.split(`\n  ${name}:\n`)[1]?.split(/\n  \w+:/)[0];
+  assert.match(block('WorkspaceMaxGiB') || '', /Type: Number\n    Default: 200\n    MinValue: 50\n    MaxValue: 16384/);
+  assert.match(block('LauncherFunction'), /WORKSPACE_MAX_GIB: !Ref WorkspaceMaxGiB\n/);
+  assert.match(block('LauncherFunction'), /VOLUME_ROLE_ARN: !GetAtt WorkspaceVolumeRole.Arn\n/);
+  const role = block('WorkspaceVolumeRole');
+  assert.match(role, /Principal: \{ Service: ecs\.amazonaws\.com \}\n +Action: sts:AssumeRole\n +Condition:\n +StringEquals:\n +aws:SourceAccount: !Ref AWS::AccountId/);
+  assert.match(role, /ManagedPolicyArns:\n +- arn:aws:iam::aws:policy\/service-role\/AmazonECSInfrastructureRolePolicyForVolumes\s*$/);
+  assert.doesNotMatch(role, /Policies:|ecs-tasks|Federated/);
+  assert.match(block('LauncherRole'), /Action: iam:PassRole\n +Resource: !GetAtt WorkspaceVolumeRole\.Arn\n +Condition:\n +StringEquals:\n +iam:PassedToService: ecs\.amazonaws\.com\n/);
+  assert.equal(stack.match(/!GetAtt WorkspaceVolumeRole\.Arn/g).length, 2);
+  assert.doesNotMatch(stack, /^ +(?:TaskRoleArn|IamInstanceProfile):/m);
+});
+
 // Each ZipFile the build writes, decoded: [{ indent, code }].
 const zipFiles = (out) => [...out.matchAll(/^( *)ZipFile: (".*")$/gm)].map((m) => ({ indent: m[1], code: JSON.parse(m[2]) }));
 

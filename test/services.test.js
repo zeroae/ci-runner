@@ -28,6 +28,7 @@ const ENV = {
   SECURITY_GROUP_ID: 'sg-0run', SUBNET_AZ_IDS: 'use1-az1,use1-az2,use1-az4',
   RUNNER_IMAGE: '1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest', RUNNER_LOG_GROUP: '/ecs/ci-runner-runner',
   EXECUTION_ROLE_ARN: 'arn:aws:iam::1:role/PowerUserPB-ci-runner-runner-exec',
+  VOLUME_ROLE_ARN: 'arn:aws:iam::1:role/PowerUserPB-ci-runner-volumes', WORKSPACE_MAX_GIB: '200',
   PATH: `${process.env.PATH}:/launcher`,
 };
 const NAME = 'ci-runner-20261224120000-555';
@@ -50,6 +51,8 @@ const running = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING', containers: [
 // Where a service's own log opens in the CloudWatch console, which writes / as $252F.
 const logOf = (id) => `https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#logsV2:log-groups/log-group/$252Fecs$252Fci-runner-runner/log-events/runner$252F${id}$252Fnew1`;
 const redis = { id: 'cache', image: 'redis', ports: ['6379'], settings: [] };
+const marker = { id: 'disk', image: 'zeroae/volume:v1', ports: [], settings: [], env: { SAVE: 'false' }, workspace: '/home/runner/_work/app/app' };
+const withDisk = { report: { services: [marker] } };
 const withCache = { report: { services: [redis] } };
 const MSG = {
   repo: 'zeroae/app', job_id: 555, run_id: 444, head_sha: 'abc123', job_name: 'build (x64, a)', services: true,
@@ -268,7 +271,7 @@ function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0,
   };
   const template = () => JSON.parse(of('createStack')[0].TemplateBody);
   return {
-    deliver, calls, of, logs, sent, objects, saw, template, job, tmp, left, started, times, file: handoffFile,
+    deliver, calls, of, logs, sent, objects, saw, template, job, tmp, left, started, times, env, file: handoffFile,
     waited: () => (clock - T0) / 1e3,
     // Delivers one more job to this copy of the launcher; answers the version it ran on.
     next: async (m) => {
@@ -346,6 +349,119 @@ test('the task is an ordinary one but for its definition and command: same tags,
 // The same job on the other architecture, and what its task is made of there.
 const ARM = { arch: 'arm64', labels: MSG.labels.map((l) => (l === 'x64' ? 'arm64' : l)) };
 const ARCHES = [['x64', {}, 'X86_64', 'task.tar.gz'], ['arm64', ARM, 'ARM64', 'task-arm64.tar.gz']];
+
+test('an invalid volume marker fails before the stack and names the field without disclosing values', { concurrency: 6 }, (all) => {
+  const token = 'job-token-for-test';
+  const reference = '{{resolve:ssm:hidden}}';
+  const job = JSON.stringify({ variables: { 'system.github.token': { value: token } } });
+  const set = (env) => ({ ...marker, env: { ...marker.env, ...env } });
+  const cases = [
+    ['two markers', [marker, { ...marker, id: 'second' }], /one volume marker/i],
+    ['mixed', [redis, marker], /volume marker.*services/i],
+    ['missing SAVE', [{ ...marker, env: undefined }], /SAVE/],
+    ...['true', 'False', '0', '', 'hidden', reference, token].map((SAVE, i) => [`SAVE #${i}`, [set({ SAVE })], /SAVE/]),
+    ...['0', '01', '-1', '1.2', '2e1', ' 2', '', '2GiB', 'hidden', reference, token].map((SIZE, i) => [`SIZE #${i}`, [set({ SIZE })], /SIZE/]),
+    ['extra setting', [set({ KEY: 'hidden' })], /KEY/],
+    ['credentials', [{ ...marker, settings: ['credentials'] }], /credentials/],
+    ...Object.entries({
+      ports: ['hidden'], volumes: ['data:/hidden'], command: 'hidden', entrypoint: 'hidden', options: '--health-cmd hidden', future: 'hidden',
+    }).map(([field, value]) => [field, [{ ...marker, [field]: value }], new RegExp(field)]),
+    ['token in name', [{ ...marker, id: token }], /name/],
+    ['token in command', [{ ...marker, command: token }], /command/],
+    ['token in env name', [set({ [token]: 'hidden' })], /env/],
+    ['reference in env name', [set({ [reference]: 'hidden' })], /env/],
+    ['reference in name', [{ ...marker, id: reference }], /name/],
+    ['reference in workspace', [{ ...marker, workspace: reference }], /workspace/],
+    ['reference in mapping', [{ ...marker, volumes: ['data:/' + reference] }], /volumes/],
+  ];
+  return Promise.all(cases.map(([what, services, why]) => all.test(what, async () => {
+    const t = setup({ plan: { job, report: { services } } });
+    assert.equal(await t.deliver(), 0);
+    assert.match(t.failed(), why);
+    assert.doesNotMatch(JSON.stringify([t.logs, t.failed()]), /hidden|job-token-for-test|\{\{resolve/);
+    assert.deepEqual([t.of('createStack'), t.of('putSecret'), t.of('runTask'), t.sent], [[], [], [], []]);
+  })));
+});
+
+test('the launcher asks for workspace support and refuses a missing or different checkout path', async () => {
+  for (const workspace of [undefined, '/home/runner/_work/other/other', '/home/runner/_work/app', '/home/runner/_work/app/../.credentials']) {
+    const t = setup({ plan: { report: { services: [{ ...marker, workspace }] } } });
+    await t.deliver();
+    assert.equal(JSON.parse(t.saw()[0].slice('started '.length)).env.CI_WORKSPACE_VERSION, '1');
+    assert.match(t.failed(), /patched runner.*workspace/i);
+    assert.doesNotMatch(t.failed(), /_work/);
+    assert.deepEqual([t.of('createStack'), t.of('runTask')], [[], []]);
+  }
+});
+
+test('SIZE chooses whole GiB up to the stack ceiling and stays out of the template and logs', async () => {
+  for (const [size, limit] of [[1, 200], [200, 200], [317, 317], [201, 200], [101, 100]]) {
+    const env = { SAVE: 'false', SIZE: String(size) };
+    const t = setup({ plan: { report: { services: [{ ...marker, env }] } } });
+    t.env.WORKSPACE_MAX_GIB = String(limit);
+    await t.deliver();
+    if (size > limit) {
+      assert.match(t.failed(), /SIZE/);
+      assert.ok(!t.failed().includes(env.SIZE));
+      assert.deepEqual([t.of('createStack'), t.of('runTask')], [[], []]);
+    } else {
+      assert.equal(t.failed(), '');
+      assert.equal(t.of('runTask')[0].volumeConfigurations[0].managedEBSVolume.sizeInGiB, size);
+      assert.deepEqual(runnerEntry(t.of('putSecret')[0]).workspace, { path: marker.workspace, env });
+      assert.deepEqual(JSON.parse(environment(t, 'runner').SERVICE_LAYOUT)[0].env, ['SAVE', 'SIZE']);
+      assert.ok(!JSON.stringify([t.template(), t.logs]).includes(`"${size}"`));
+    }
+  }
+});
+
+test('ECS quoting a requested workspace size cannot put it in a job failure or the launcher log', async () => {
+  const plan = { report: { services: [{ ...marker, env: { SAVE: 'false', SIZE: '137' } }] } };
+  for (const aws of [
+    { run: awsError('ClientException', 400, "Value '137' at 'volumeConfigurations.1.managedEBSVolume.sizeInGiB' failed") },
+    { task: { lastStatus: 'STOPPED', stoppedReason: 'Could not provision a volume of 137 GiB' } },
+  ]) {
+    const t = setup({ plan, ...aws });
+    await t.deliver();
+    assert.match(t.failed(), /SIZE/);
+    assert.doesNotMatch(JSON.stringify([t.logs, t.failed()]), /137/);
+  }
+});
+
+for (const [arch, m, cpu, file] of ARCHES) {
+  for (const [label, provider] of [['ci-fargate-spot', 'FARGATE_SPOT'], ['ci-fargate', 'FARGATE']]) {
+    test(`a volume marker alone on ${arch} and ${label} gives only the runner a fresh workspace`, async () => {
+      const t = setup({ plan: withDisk });
+      assert.equal(await t.deliver({ ...m, label }), 0);
+      assert.equal(t.failed(), '');
+      assert.equal(t.logs[0].handoff, 'taken over');
+      const d = t.definition();
+      assert.equal(d.RuntimePlatform.CpuArchitecture, cpu);
+      assert.equal(d.TaskRoleArn, undefined);
+      assert.deepEqual(d.ContainerDefinitions.map((c) => c.Image), [ENV.RUNNER_IMAGE]);
+      const runner = container(d, 'runner');
+      assert.ok(!('DependsOn' in runner));
+      assert.deepEqual(d.Volumes, [{ Name: 'workspace', ConfiguredAtLaunch: true }]);
+      assert.deepEqual(runner.MountPoints, [{ SourceVolume: 'workspace', ContainerPath: '/home/runner/_work/app/app' }]);
+      assert.deepEqual(JSON.parse(environment(t, 'runner').SERVICE_LAYOUT), [
+        { id: 'disk', image: 'zeroae/volume:v1', ports: [], env: ['SAVE'] },
+      ]);
+      const [put] = t.of('putSecret');
+      assert.deepEqual(Object.keys(JSON.parse(put.SecretString)), ['runner']);
+      assert.equal(runnerEntry(put).archive, `https://signed.example/versions/${VERSION}/${file}?for=900`);
+      const [run] = t.of('runTask');
+      assert.deepEqual(run.capacityProviderStrategy, [{ capacityProvider: provider, weight: 1 }]);
+      assert.deepEqual(run.volumeConfigurations, [{ name: 'workspace', managedEBSVolume: {
+        roleArn: ENV.VOLUME_ROLE_ARN, volumeType: 'gp3', sizeInGiB: 50, encrypted: true,
+        terminationPolicy: { deleteOnTermination: true },
+        tagSpecifications: [{ resourceType: 'volume', tags: [
+          { key: 'ci-runner:stack', value: 'ci-runner' }, { key: 'ci-runner:purpose', value: 'workspace' },
+          { key: 'ci-runner:runner', value: NAME },
+        ] }],
+      } }]);
+    });
+  }
+}
+
 for (const [arch, m, cpu, file] of ARCHES) {
   for (const label of ['ci-fargate-spot', 'ci-fargate']) {
     test(`a service job on ${arch} and ${label} gets the task definition and the archive of its architecture`, async () => {
@@ -673,14 +789,53 @@ test('a launcher copy keeps only the versions that the pointers name', async () 
   assert.deepEqual(t.fetched(), [V1, V2, V3]);
 });
 
+test('a capacity retry keeps the workspace and a lost reply repeats the same request for the same task', async () => {
+  const plan = { report: { services: [{ ...marker, env: { SAVE: 'false', SIZE: '137' } }] } };
+  const t = setup({ plan, timed: true, run: (n) => n === 1 ? refused() : { lost: awsError('RequestTimeout', 408), made: MADE } });
+  assert.equal(await t.deliver(), 0);
+  const [first, second, repeated] = t.of('runTask');
+  assert.equal(first.volumeConfigurations[0].managedEBSVolume.sizeInGiB, 137);
+  assert.notEqual(first.clientToken, second.clientToken);
+  assert.deepEqual(second, { ...first, clientToken: second.clientToken });
+  assert.deepEqual(repeated, second);
+  assert.deepEqual(t.started, [TASK]);
+  assert.equal(t.logs.at(-1).launched, TASK);
+});
+
+test('cancelling a workspace job before takeover prevents the request or stops the task', async () => {
+  const cancelled = { status: 'completed', conclusion: 'cancelled' };
+  for (const launched of [false, true]) {
+    const t = setup({ plan: withDisk, ...(launched ? { jobLater: cancelled } : { jobNow: cancelled }) });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.logs[0].handoff, 'cancelled');
+    if (launched) assert.equal(t.of('runTask')[0].volumeConfigurations[0].managedEBSVolume.terminationPolicy.deleteOnTermination, true);
+    else assert.deepEqual(t.of('runTask'), []);
+    assert.deepEqual(t.of('stopTask').map((r) => r.task), launched ? [TASK] : []);
+    assert.ok(!t.saw().includes('first step'));
+  }
+});
+
+test('only the exact marker image gets a workspace on Fargate', async () => {
+  const images = ['zeroae/volume:v10', 'zeroae/volume:V1', 'ghcr.io/zeroae/volume:v1'];
+  const services = images.map((image, i) => ({ id: 'disk' + i, image, ports: [], settings: [] }));
+  const t = setup({ plan: { report: { services } } });
+  await t.deliver();
+  assert.deepEqual(t.definition().ContainerDefinitions.slice(1).map((c) => c.Image), images);
+  assert.equal(t.definition().Volumes, undefined);
+  assert.equal(t.of('runTask')[0].volumeConfigurations, undefined);
+  assert.equal(runnerEntry(t.of('putSecret')[0]).workspace, undefined);
+});
+
 test('an ordinary job never fetches the patched runner, on EC2 even with the service label', async () => {
   const t = setup();
   await t.deliver({ services: undefined });
   assert.equal(t.of('runTask').length, 1);
+  assert.equal(t.of('runTask')[0].volumeConfigurations, undefined);
   for (const label of ['ci-spot', 'ci-ondemand']) {
-    const e = setup();
+    const e = setup({ plan: withDisk });
     assert.equal(await e.deliver({ label }), 0);
     assert.equal(e.of('createFleet').length, 1);
+    assert.deepEqual(e.of('runTask'), []);
     assert.deepEqual(e.of('s3.get'), []);
   }
   assert.deepEqual(t.of('s3.get'), []);
@@ -693,7 +848,7 @@ test('the patched runner finds no AWS credentials in its environment, and its pr
   try { await t.deliver(); } finally { process.env = saved; }
   const started = JSON.parse(t.saw()[0].slice('started '.length));
   assert.deepEqual(started.argv, ['run', '--jitconfig']);
-  assert.deepEqual(Object.keys(started.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').sort(), ['CI_HANDOFF_DIR', 'CI_TASK_ARCH', 'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT', 'HOME', 'PATH', 'TMPDIR']);
+  assert.deepEqual(Object.keys(started.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').sort(), ['CI_HANDOFF_DIR', 'CI_TASK_ARCH', 'CI_WORKSPACE_VERSION', 'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT', 'HOME', 'PATH', 'TMPDIR']);
   assert.equal(started.env.PATH, ENV.PATH);
   assert.equal(started.mode, 0o700);
   assert.ok(!fs.existsSync(started.root));

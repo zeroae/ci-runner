@@ -174,16 +174,18 @@ test('the execution role may only pull the stack\'s image, write the task log gr
 // A service job's stack, secret and task definition are named <stack>-job-*.
 const JOB_RESOURCE = /(:stack\/|:secret:|:task-definition\/)\$\{AWS::StackName\}-job-\*/;
 
-test('the launcher\'s role runs only the two task definitions in the cluster, and passes only the execution role', () => {
+test('the launcher runs the two ordinary task definitions in the cluster and passes only the execution and volume roles', () => {
   const st = statements(resource('LauncherRole')).filter((s) => !JOB_RESOURCE.test(s));
   const run = st.find((s) => /Action: ecs:RunTask\n/.test(s));
   assert.ok(run, 'no ecs:RunTask statement');
   assert.match(run, /Resource: \[!Ref RunnerTaskDefinition, !Ref Arm64RunnerTaskDefinition\]\n/);
   assert.match(run, /ArnEquals:\n\s+ecs:cluster: !GetAtt RunnerCluster\.Arn/);
   const pass = st.filter((s) => /Action: iam:PassRole/.test(s));
-  assert.equal(pass.length, 1);
+  assert.equal(pass.length, 2);
   assert.match(pass[0], /Resource: !GetAtt RunnerExecutionRole\.Arn\n/);
   assert.match(pass[0], /iam:PassedToService: ecs-tasks\.amazonaws\.com/);
+  assert.match(pass[1], /Resource: !GetAtt WorkspaceVolumeRole\.Arn\n/);
+  assert.match(pass[1], /iam:PassedToService: ecs\.amazonaws\.com$/);
   const tag = st.find((s) => /Action: ecs:TagResource\n/.test(s));
   assert.match(tag, /ecs:CreateAction: RunTask/);
   // The budget reads the cluster's tasks, and a service job's may be stopped, by
