@@ -1193,8 +1193,8 @@ it. Two events handled at the same moment can still report twice.
 
 The launcher, notifier, sweeper and `volume-github.js` each carry a copy of
 `appJwt()` and `gh()`, because bundling a shared module costs more template
-bytes than the copies. `test/conventions.test.js` fails if the copies differ,
-so change all four at once.
+bytes than the copies. `patched-runner/github.js` also shares the API URL,
+`b64u()` and `appJwt()`. `test/conventions.test.js` checks all copies.
 
 Its role allows `GetSecretValue` on the secret, `ec2:DescribeInstances`, and
 `ecs:DescribeTasks` only on the cluster's tasks.
@@ -1628,6 +1628,9 @@ capacities and architectures use the [service job handoff](#a-service-job).
 
 1. Before creating a job stack, `refusal()` validates one exact evaluated
    marker `zeroae/volume:v1`, its workspace path and its settings.
+   Both protocols reject repository names `_temp`, `_actions`, `_update`
+   and `_PipelineMapping`. The runner owns these paths under `_work`
+   and can clear them before steps run.
    With protocol 2, `SAVE` accepts `'true'` (default) or `'false'`. `SIZE` is
    whole GiB from 1 to `WorkspaceMaxGiB` (initial ceiling 200).
    The token and template checks apply to both protocols. The #121 build
@@ -1641,20 +1644,26 @@ capacities and architectures use the [service job handoff](#a-service-job).
    `after`, full ref in both assignment and event payload, default branch
    and caller workflow ref. Only a verified default branch push can use
    history. Other triggers and incomplete evidence, including old messages,
-   cannot read or save. A lost assignment still ends the handoff. Missing
+   cannot read or save. An ineligible job can run cold if the catalog
+   is unavailable for its optional binding. A conflicting binding or
+   a lost assignment still ends the handoff. Missing
    OIDC permission fails an eligible writer before the stack is created.
 3. `VolumeTable` (`<stack>-volumes`) is separate from the waiting line.
    `history/<repository id>/<hash>` hashes the default branch ref,
    architecture, caller workflow path, executing YAML job ID and marker
    ID together. The launcher reads the history consistently. A failed
-   catalog read gives a cold disk without save authority. An absent,
-   expired or unusable publication gives a cold disk. The attempt keeps
-   the observed generation, including absence, independently of the source.
+   catalog read gives a cold disk without save authority. An absent or
+   expired publication or a confirmed missing snapshot permits a cold
+   writer. The attempt keeps the observed generation, including absence,
+   independently of the source.
 4. Select only an owned, completed, encrypted, unarchived snapshot of
    the recorded size. One transaction checks the publication and expiry,
    records the launch and adds its runner to `readers/<snapshot id>`
-   unless retirement has started. A race allows one reselection, then
-   a cold start. A pending save never delays launch or hides a publication.
+   unless retirement has started. Retry confirmed transaction conflicts
+   twice within the launch budget. A changed publication allows one
+   reselection. Exhausted selection or uncertain snapshot evidence gives
+   a cold build without a save hook or broker authority, even with a
+   valid token. A pending save never delays launch or hides a publication.
 5. `SERVICE_LAYOUT` keeps the entire declaration in order, including the
    marker with its variable names. Its values travel in the runner's
    bootstrap secret. Only real services count for ports, individual
@@ -1669,19 +1678,22 @@ capacities and architectures use the [service job handoff](#a-service-job).
 7. `RunTask` requests a fresh encrypted gp3 disk with
    `deleteOnTermination: true`, stack, purpose and runner tags, and
    on restore the snapshot ID and `filesystemType: xfs`. Default to
-   50 GiB cold or inherit the restored size. Growth is allowed up to the
-   ceiling. Shrinkage fails setup. The launcher checks assignment again
-   and, for an attempt in the catalog, binds the returned task conditionally
+   50 GiB cold or inherit the restored size. A job can request growth
+   up to the ceiling. Shrinkage fails setup. The launcher checks assignment
+   again and, for a cataloged attempt, binds the returned task conditionally
    by runner, state, revision and previous task. Capacity retries keep the
    selection. An uncertain response reuses the client token. After a launch
    failure, a confirmed missing snapshot permits a retry cold with the same
    observed generation.
 8. `start.py` checks the real writable mount, runner ownership and mode
    `0700`. A fresh mount must be empty. On restore it checks filesystem
-   size and rejects special files, linked Git metadata and unsafe links
-   before use. On repository rename it can rewrite the previous default
-   HTTPS origin without following config includes. Custom remotes stay
-   untouched. A workspace setup error exits 78. Configuration, assignment,
+   size with `statvfs`, allowing the larger of 128 MiB or 1/256 of the
+   requested bytes for overhead. [Actual growth still needs proof](persistent-volume-proof.md#required-live-evidence).
+   It rejects special files, unreadable directories, linked Git metadata
+   and unsafe links before use. On repository rename it can rewrite the
+   previous default HTTPS origin without following config includes.
+   Custom remotes stay untouched. A workspace setup error exits 78.
+   Configuration, assignment,
    temporary files and siblings stay outside the checkout.
 9. Startup suppresses diagnostic stdout. `hook.js` compares the evaluated
    marker and physical path to `handoff/workspace.json`. With protocol 2,
@@ -1713,8 +1725,11 @@ for a token. The token proves identity and cannot establish completion.
 
 1. Only a verified writer runs `handoff/save.js` via
    `ACTIONS_RUNNER_HOOK_JOB_COMPLETED`. After action posts and
-   `cleanup_job` it checks the cleanup marker and original mount, flushes
-   with `sync -f`, requests two OIDC tokens and invokes the broker.
+   `cleanup_job` it checks the cleanup marker and original mount, then
+   runs the startup path check via `start.py --check-workspace` in an
+   isolated Python process with an empty environment. A failed check
+   skips the save. Otherwise the hook flushes with `sync -f`, requests
+   two OIDC tokens and invokes the broker.
    One **30 s** deadline covers these operations, including STS and the
    CLI call. The CLI uses a private temporary home in `/dev/shm` removed
    on exit. Tokens go through files, outside the checkout and arguments.
@@ -1728,6 +1743,8 @@ for a token. The token proves identity and cannot establish completion.
    it independently checks GitHub still shows this job in progress on
    this runner and ECS still shows the bound task running. Its one attached
    workspace must match the encrypted in-use EC2 disk and launch tags.
+   Ownership keys must match exactly. A duplicate in any case disqualifies
+   the task or disk.
 3. A transaction moves the active binding to `claiming` and reserves
    quota. Only the claimant calls `CreateSnapshot`, once, with the five
    ownership tags below. A transaction stores its ID, marks the attempt
@@ -1736,7 +1753,8 @@ for a token. The token proves identity and cannot establish completion.
    before normal GitHub completion. Replays while pending return the
    same receipt. A missing response never authorizes blind creation.
    Recovery can adopt one uniquely matching owned snapshot after reading
-   all pages. A timeout can leave a durable receipt.
+   all pages. A page missing `Snapshots` leaves the claim unresolved.
+   A timeout can leave a durable receipt.
 4. Every minute EventBridge invokes `<stack>-volume-publisher`.
    The `by-state` index discovers `claiming` and `pending` keys. The
    publisher rereads each attempt consistently, recovers interrupted
@@ -1749,9 +1767,9 @@ for a token. The token proves identity and cannot establish completion.
    absence), advances it, resolves the attempt and removes its pending
    membership and quota claim. A competing winner keeps the publication.
    Failed or cancelled jobs and terminal snapshot errors cannot publish.
-   Incomplete evidence, including a lost job, gets up to 30 minutes
-   from the claim, then the publisher abandons it. A repeated delivery
-   or lost transaction reply cannot advance the generation twice.
+   Incomplete evidence, including a lost job or a slow snapshot, gets up
+   to 30 minutes from the claim, then the publisher abandons it. A repeated
+   delivery or lost transaction reply cannot advance the generation twice.
 
 ### Pausing new saves
 
@@ -1800,9 +1818,19 @@ give the place back only when the destination has neither a publication
 nor another claim.
 
 A publication and a confirmed worker takeover after restore each set the
-source history's expiry to seven days later. A pending replacement leaves
-the previous snapshot readable until it expires. The sweeper checks expiry,
-generation and snapshot again and requires an empty reader set. It clears
+source history's expiry to seven days later. The launcher retries a
+transient refresh or reader release twice within its remaining budget.
+If it cannot confirm the refresh, it tries to record the destination,
+generation and latest requested expiry on `readers/<snapshot id>` while
+it still holds the reader. Before stale release the sweeper retries
+that expiry only while it is in the future and the same snapshot and
+generation still need it. A conditional update prevents shortening a
+later expiry or reviving a cleared publication. Failed or uncertain
+launches supply no such evidence.
+
+A pending replacement leaves the previous snapshot readable until it
+expires. The sweeper checks expiry, generation and snapshot again and
+requires an empty reader set. It clears
 the publication and advances the counter. Keep the counter even after the
 last snapshot is gone. Otherwise a delayed writer could match a second
 empty history or another generation 1.

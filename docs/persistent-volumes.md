@@ -97,9 +97,11 @@ capacity and disk sizes do not separate them.
 Omit `env.SIZE` for 50 GiB on a cold start or the published size on
 restore. Use decimal digits without leading zeros, from `'1'` to
 `WorkspaceMaxGiB` (initially `'200'`). Allow for filesystem overhead.
-A restore can grow. A smaller request or an inherited size over the
-ceiling fails setup. Change the marker ID to start a fresh history.
-The old one still counts until it expires.
+You can request a larger disk on restore. Setup fails if the mounted
+filesystem is too small. [Growth on Fargate still needs verification](persistent-volume-proof.md#required-live-evidence).
+A smaller request or an inherited size over the ceiling also fails
+setup. Change the marker ID to start a fresh history. The old one
+still counts until it expires.
 
 ### Try two builds
 
@@ -152,11 +154,15 @@ jobs:
           git check-ignore -q .volume-example/product
 ```
 
-**Wait for both publications.** After action cleanup, the runner flushes
-the disk and asks the volume broker for a **pending receipt**. A timeout
-or refusal warns without changing the build result. Even a failed or
+**Wait for both publications.** After action cleanup, the runner has
+30 seconds to [check the workspace](#checkout-and-secrets), flush the
+disk and ask the volume broker for a **pending receipt**. A timeout or
+refusal warns without changing the build result. Even a failed or
 cancelled job can get a receipt. The publisher checks final GitHub success
-and snapshot completion independently. Have the operator
+and snapshot completion independently. Its 30-minute wall-clock limit
+starts when the broker claims the save. Even a healthy snapshot can take
+too long. The publisher then abandons that save and leaves any previous
+publication in place until replacement or expiry. Have the operator
 [confirm publication](runbook.md#diagnose-a-missing-volume-save) for
 both attempts before the second push. A green job alone is insufficient.
 
@@ -211,8 +217,10 @@ jobs:
 These checks deliberately fail on a cache miss. In a normal workflow,
 rebuild missing or stale products. A job never waits for a pending save.
 It takes the last usable publication or starts empty, including after
-expiry or a missing snapshot. If multiple writers start from the same
-generation (or an empty history), only the first valid publication wins.
+expiry or a missing snapshot. If the launcher cannot verify the history
+or snapshot, or repeatedly loses a race to select it, the job can build
+cold but cannot save. If multiple writers start from the same generation
+(or an empty history), only the first valid publication wins.
 
 One published generation lasts seven days after publication or the last
 successful restore, including a reader's. At 100 histories per repository
@@ -234,13 +242,30 @@ whole disk as readable by subsequent matching jobs. Keep credentials and
 temporary material in `$RUNNER_TEMP`. Trust every step of a writer with
 its OIDC permission and every future reader with the saved contents.
 
+**Keep the workspace safe to restore.** For example,
+`python3 -m venv .venv` can leave an absolute link to the interpreter.
+Use `python3 -m venv "$RUNNER_TEMP/venv"` instead. Stop background writers
+and keep sockets, FIFOs, other special files and unreadable directories
+outside the checkout. Use only relative links that stay inside it and
+resolve within 40 hops. Keep the top-level `.git` a real directory and
+avoid symlinks in Git metadata. The completion hook checks these paths
+before requesting credentials. If the check fails, the hook warns and
+skips the save. It leaves your files and any earlier publication alone.
+
 ## If setup fails
 
 Check the marker count, `SAVE`, `SIZE` and writer permissions. Leave off
 all other settings, including `volumes:`, ports, health checks and
-credentials. For a version or mount error, ask the operator to
+credentials. The runner uses `_temp`, `_actions`, `_update` and
+`_PipelineMapping` for housekeeping. For repositories with those exact
+names, remove the marker or rename the repository.
+
+For a version or mount error, ask the operator to
 [check the handoff](runbook.md#troubleshoot-setup). For unsafe restored
-paths, fix what the writer leaves behind and start a fresh history.
+paths, startup stops before running steps. Fix what the writer leaves
+behind and change the marker's service ID (for example, `disk` to
+`disk2`) to start a fresh history. `SAVE: 'false'` still reads the old
+history under the old ID until expiry.
 Removing the marker returns checkout to task storage. Keep `ci-services`
 for any remaining services.
 
