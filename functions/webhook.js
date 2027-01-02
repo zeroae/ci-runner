@@ -150,6 +150,17 @@ function createHandler({ secret, queue, notifier, env, log = console.log }) {
       repo: repo.full_name, job_id: job.id, run_id: job.run_id, head_sha: job.head_sha,
       job_name: job.name, ...queuedShape, labels: job.labels, installation_id: p.installation && p.installation.id,
     };
+    // Only a Fargate service job can have a volume. A label names neither
+    // the repository nor the attempt the volume broker will look up.
+    if (shape.services && shape.capacity.startsWith('ci-fargate') && repo.private === true) {
+      const prefix = `https://api.github.com/repos/${repo.full_name}/check-runs/`;
+      msg.volume = {
+        repository_id: repo.id, default_branch: repo.default_branch, head_branch: job.head_branch,
+        run_attempt: job.run_attempt,
+        check_run_id: typeof job.check_run_url === 'string' && job.check_run_url.startsWith(prefix)
+          ? job.check_run_url.slice(prefix.length) : undefined,
+      };
+    }
     await queue.send(msg);
     log(JSON.stringify({ enqueued: msg.repo, job_id: msg.job_id, ...queuedShape }));
     return reply(202, 'enqueued');

@@ -8,6 +8,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { gzipSync } = require('node:zlib');
+const { volumeLaunch } = require('./volumes.js');
 const { unpack } = require('./unpack.js');
 
 // The runner's container in the task. The launcher's RunTask overrides it by name.
@@ -36,6 +37,8 @@ const GITHUB_MS = 3000;
 // GitHub gives a waiting job to its runner within seconds. One that doesn't
 // come is held back (a concurrency group), and is tried again later.
 const ACCEPT_MS = 180e3;
+// The file proving the listener has the job can precede the App's view of it.
+const ASSIGNMENT_MS = 30e3;
 // How long the patched runner may take to report a failed job, and to exit.
 const REPORT_MS = 30e3;
 const EXIT_MS = 5e3;
@@ -808,7 +811,7 @@ function jobTemplate(name, version, { declaration, services, marker }, { arch, r
   };
 }
 
-function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp }) {
+function createServices({ catalog, s3, cloudformation, jobSecret, ecs, env, now, sleep, tmp }) {
   const work = path.join(tmp, 'ci-runner-services');
   // The version each pointer named when this copy of the launcher last read it,
   // and the versions unpacked in the copy.
@@ -895,6 +898,11 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     // It runs, and has not reported how its job ended.
     const running = () => !exited && !has('stopped');
     const lastWords = () => output.trim().split('\n').slice(-3).join(' | ');
+    // JSON.parse can quote a fragment of the assignment in its error.
+    const readReport = (file) => {
+      try { return JSON.parse(fs.readFileSync(path.join(files, file), 'utf8')); }
+      catch { throw new Error('The patched runner did not provide a readable assignment.'); }
+    };
     return {
       running,
       lastWords,
@@ -903,10 +911,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         await until(() => has('ready') || !running(), ms);
         return has('ready');
       },
-      services: () => JSON.parse(fs.readFileSync(path.join(files, 'services'), 'utf8')),
+      services: () => readReport('services'),
       // The job's github.token: where the runner that evaluated the services took it
       // from. If the assignment has none, that is empty for them too.
-      token: () => JSON.parse(fs.readFileSync(path.join(files, 'job'), 'utf8')).variables?.['system.github.token']?.value,
+      token: () => readReport('job').variables?.['system.github.token']?.value,
       // The runner's entry of the job's secret, as start.py reads it, with the task's archive.
       bootstrap: (archive, marker) => gzipSync(JSON.stringify({
         job: fs.readFileSync(path.join(files, 'job'), 'utf8'), archive,
@@ -975,6 +983,19 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       try { return await readJob(); } catch (e) { if (tries === 10 || remaining() < LAUNCH_MARGIN_MS) throw e; }
       await sleep(GITHUB_MS);
     }
+  }
+
+  async function readAssignment({ readJob, remaining, runnerId }, held) {
+    const end = now() + ASSIGNMENT_MS;
+    let job;
+    do {
+      if (!held.running()) throw died(held);
+      job = await readJob(Math.max(1, Math.min(end - now(), LAST_CALL_MS))).catch(() => undefined);
+      if (completed(job) || (job?.status === 'in_progress' && job.runner_id && (job.runner_id !== runnerId || job.runner_name))) break;
+      if (remaining() < LAUNCH_MARGIN_MS || now() + GITHUB_MS >= end) break;
+      await sleep(GITHUB_MS);
+    } while (now() < end);
+    return job;
   }
 
   const died = (held) => new Error(`the patched runner stopped while it held the job: ${held.lastWords()}`);
@@ -1217,14 +1238,22 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     const stackName = `${env.STACK_NAME}-job-${launchId}`;
     // The one under way: its task, or that ECS hasn't said whether there is one.
     let attempt = {};
-    const ended = async (outcome) => ({
-      ...outcome, ...(['taken over', 'not seen'].includes(outcome.handoff) ? { task: attempt.task } : await cleanUp(attempt, stackName, timed)), version,
-    });
+    let volume;
+    const ended = async (outcome) => {
+      if (['taken over', 'not seen'].includes(outcome.handoff)) return { ...outcome, task: attempt.task, version };
+      // A failed catalog write must not keep us from stopping the task.
+      const pending = await volume?.end().catch(() => true);
+      return { ...outcome, ...await cleanUp(attempt, stackName, timed), version, ...(pending && { volumeCleanupPending: true }) };
+    };
     try {
       const runner = await patchedRunner(repo, arch);
       version = runner.version;
       held = start(runner.dir, jitConfig, arch);
       const ours = (j) => Boolean(j && j.status === 'in_progress' && j.runner_id === runnerId);
+      const confirm = (job) => {
+        if (!ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
+        if (volume && !volume.matches(job)) throw new Error('GitHub no longer shows the same volume job attempt.');
+      };
       // The job, after a moment if GitHub doesn't show it with this runner yet.
       const settled = (j) => (ours(j) || completed(j) ? j : readUntil(readJob, ours, remaining));
       const latest = async () => settled(await readThroughErrors(readJob, remaining));
@@ -1233,11 +1262,20 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!given) return { failure: wait.why, unassigned: wait.unassigned };
       if (wait.why) throw new Error(wait.why);
 
-      const layout = layoutOf(held.services());
+      const report = held.services();
+      const layout = layoutOf(report);
       const { services, marker, sizeInGiB } = layout;
       const refused = refusal(layout, held.token(), env, repo);
       if (refused) throw new Error(refused);
       if (!runner.archive) throw new Error(noArchive(arch, version));
+      if (marker && report.assignment && launch.queued?.volume) {
+        const job = await readAssignment(launch, held);
+        confirm(job);
+        volume = await volumeLaunch({
+          catalog, table: env.VOLUME_TABLE, launch: timed, assignment: report.assignment, marker, job,
+          family: stackName, created: now(),
+        });
+      }
       // Before the stack is made: it may be too large.
       const secret = secretOf(held.bootstrap(await s3.link(runner.archive, LINK_SECONDS), marker), services);
       const stack = await createJobStack(stackName, version, layout, timed);
@@ -1254,7 +1292,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
           let unread = 'it did not show the job';
           try { job = await (end ? readJob().then(settled) : latest()); } catch (e) { if (!end) throw e; unread = e.message || e; }
           if (!held.running()) throw died(held);
-          if ((job || !end) && !ours(job)) throw new Error(job && !completed(job) ? SWAPPED : 'GitHub no longer has the job in progress');
+          if (job || !end) confirm(job);
           const late = remaining() < LAUNCH_MARGIN_MS;
           if (job) return late ? 'no time left to start the task' : undefined;
           if (late || now() >= end) return `GitHub could not be read, to tell whether the job was still this CI runner's: ${unread}`;
@@ -1289,10 +1327,16 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         if (answer.ending) throw lack ? short(answer.ending) : new Error(answer.ending);
         ({ task: attempt.task, lack } = answer);
         if (attempt.task) {
+          if (volume) {
+            // The ECS reply might have been lost for minutes.
+            confirm(await readAssignment(launch, held));
+            await volume.bind(attempt.task);
+          }
           const outcome = await takeover(held, attempt.task, layout, { ...timed, lastly, unplaced: short });
           if (!outcome.lack) return await ended(outcome);
           lack = outcome.lack;
           attempt = {};
+          await volume?.bind(null);
         }
         await pause(ATTEMPT_MS);
       }

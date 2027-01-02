@@ -398,3 +398,32 @@ test('ci-services twice is outside the contract, and a job without it is an ordi
   await handler(delivery(job({ labels })));
   assert.equal(sent[0].services, undefined);
 });
+
+test('a Fargate service message carries the signed repository and attempt for volume lookup', async () => {
+  const { handler, sent, logs } = setup();
+  const p = job({ labels: ['self-hosted', 'ci-fargate', 'ci-cpu-2', 'x64', 'ci-services'] });
+  Object.assign(p.repository, { id: 123, default_branch: 'trunk' });
+  p.workflow_job.check_run_url = 'https://api.github.com/repos/zeroae/app/check-runs/987';
+  p.workflow_job.head_branch = 'trunk';
+  assert.equal((await handler(delivery(p))).statusCode, 202);
+  assert.deepEqual(sent[0].volume, {
+    repository_id: 123, default_branch: 'trunk', head_branch: 'trunk', run_attempt: 2, check_run_id: '987',
+  });
+  assert.doesNotMatch(JSON.stringify(logs), /trunk|987/);
+});
+
+test('inconsistent private status or a malformed check URL never supplies volume authority', async () => {
+  for (const change of [
+    (p) => { p.repository.private = false; },
+    (p) => { p.workflow_job.check_run_url = 987; },
+    (p) => { p.workflow_job.check_run_url = 'https://api.github.com/repos/zeroae/other/check-runs/987'; },
+  ]) {
+    const { handler, sent } = setup();
+    const p = job({ labels: ['self-hosted', 'ci-fargate-spot', 'ci-cpu-2', 'x64', 'ci-services'] });
+    Object.assign(p.repository, { id: 123, default_branch: 'trunk' });
+    p.workflow_job.check_run_url = 'https://api.github.com/repos/zeroae/app/check-runs/987';
+    change(p);
+    assert.equal((await handler(delivery(p))).statusCode, 202);
+    assert.equal(sent[0].volume?.check_run_id, undefined);
+  }
+});

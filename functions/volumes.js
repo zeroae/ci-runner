@@ -1,0 +1,119 @@
+'use strict';
+// The signed attempt is also how a volume broker can find the task without
+// accepting a task, disk or history name from a job.
+const { createHash } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
+
+const positive = (n) => Number.isSafeInteger(n) && n > 0;
+
+function attemptKey({ repository_id, run_id, run_attempt, check_run_id }) {
+  const ids = [repository_id, run_id, run_attempt, check_run_id];
+  if (ids.every((s) => typeof s === 'string' && /^[1-9]\d*$/.test(s) && positive(Number(s)))) {
+    return 'attempt/' + ids.join('/');
+  }
+}
+
+// A check run is identified by its own URL. Never assume its id equals the
+// workflow job id, even on runs where GitHub gives them the same number.
+function matchesJob(row, job) {
+  return job.id === row.job_id && job.run_id === Number(row.run_id) && job.run_attempt === Number(row.run_attempt)
+    && job.head_sha === row.head_sha && job.runner_id === row.runner_id && job.runner_name === row.runner_name
+    && job.check_run_url === `https://api.github.com/repos/${row.repo}/check-runs/${row.check_run_id}`;
+}
+
+function destinationOf(row, queued, assignment, marker, { repository, run }) {
+  const branch = queued.default_branch;
+  const ref = 'refs/heads/' + branch;
+  // Check the payload's full ref too. A tag can have the default branch's
+  // name, and a deletion can run in the context of the default branch.
+  if (!branch || typeof branch !== 'string' || branch !== assignment.default_branch || branch !== queued.head_branch
+    || assignment.event_name !== 'push' || assignment.ref !== ref || assignment.event_ref !== ref
+    || assignment.after !== row.head_sha) return null;
+  if (!repository || repository.id !== queued.repository_id || repository.full_name !== row.repo
+    || repository.default_branch !== branch || repository.private !== true || repository.visibility !== 'private') return null;
+  if (!run || run.id !== Number(row.run_id) || run.run_attempt !== queued.run_attempt || run.head_sha !== row.head_sha
+    || run.event !== 'push' || run.head_branch !== branch || run.repository?.id !== repository.id
+    || run.repository.full_name !== row.repo || run.repository.private !== true) return null;
+  if (typeof run.path !== 'string' || !/^\.github\/workflows\/[^/]+\.ya?ml$/.test(run.path)
+    || assignment.workflow_ref !== `${row.repo}/${run.path}@${ref}`
+    || typeof assignment.job !== 'string' || !/^[A-Za-z_][\w-]*$/.test(assignment.job)) return null;
+
+  // Include the caller path without the repository name. A rename, a matrix
+  // variation and a change of capacity or disk size all keep this key.
+  const scope = [ref, row.arch, run.path, assignment.job, marker.id];
+  const hash = createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+  return `history/${row.repository_id}/${hash}`;
+}
+
+// Both lookups go directly to the base table. A stale read of an attempt
+// could authorize a task that has already been replaced.
+async function readVolume(catalog, table, pk, ms) {
+  try {
+    return (await catalog.get({ TableName: table, Key: { pk }, ConsistentRead: true }, ms)).Item;
+  } catch {
+    throw new Error('The volume catalog could not be read.');
+  }
+}
+
+async function volumeLaunch({ catalog, table, launch, assignment, marker, job, family, created }) {
+  const { queued, runnerId, name, arch, request, callMs } = launch;
+  const evidence = queued.volume;
+  const pk = attemptKey(assignment);
+  if (!pk || queued.arch !== arch || !positive(evidence.repository_id) || !positive(queued.run_id) || !positive(evidence.run_attempt)
+    || !positive(queued.job_id) || !positive(runnerId) || !positive(queued.installation_id)
+    || assignment.repository !== queued.repo || assignment.repository_id !== String(evidence.repository_id)
+    || assignment.run_id !== String(queued.run_id) || assignment.run_attempt !== String(evidence.run_attempt)
+    || assignment.check_run_id !== evidence.check_run_id || assignment.sha !== queued.head_sha
+    || !/^[0-9a-f]{40}$/.test(assignment.sha)) return;
+
+  const row = {
+    pk, repository_id: assignment.repository_id, repo: queued.repo, installation_id: queued.installation_id,
+    run_id: assignment.run_id, run_attempt: assignment.run_attempt, job_id: queued.job_id,
+    check_run_id: assignment.check_run_id, head_sha: assignment.sha, arch,
+    runner_id: runnerId, runner_name: name, cluster: request.cluster, family, created,
+  };
+  if (!matchesJob(row, job)) return;
+  const github = await launch.readWorkflow(callMs()).catch(() => ({}));
+  const destination = job.head_branch === evidence.default_branch ? destinationOf(row, evidence, assignment, marker, github) : null;
+  const eligible = !!destination;
+  const head = eligible && await readVolume(catalog, table, destination, callMs());
+  const generation = head?.generation ?? null;
+  const source = generation !== null && head.snapshot && positive(head.sizeInGiB)
+    ? { destination, generation, snapshot: head.snapshot, sizeInGiB: head.sizeInGiB } : null;
+  Object.assign(row, {
+    eligible, save: eligible && marker.env?.SAVE !== 'false', destination,
+    ...(eligible && { event_name: 'push', ref: assignment.ref, default_branch: evidence.default_branch }),
+    generation, source,
+    task: null, state: 'launching', revision: 0,
+  });
+  // A new runner cannot take over an attempt. Once active, the broker
+  // claims it by changing state with the same runner, revision and task.
+  // Retrying the launch may never overwrite that claim.
+  async function write(Item, condition) {
+    try {
+      await catalog.put({ TableName: table, Item, ...condition }, callMs());
+    } catch {
+      // The SDK might have repeated a successful conditional write after
+      // losing its reply. Only the exact intended record proves success.
+      const current = await readVolume(catalog, table, pk, callMs());
+      if (!isDeepStrictEqual(current, Item)) throw new Error('The volume launch could not be confirmed.');
+    }
+  }
+  await write(row, { ConditionExpression: 'attribute_not_exists(pk)' });
+  async function move(state, task) {
+    const bound = { ...row, task, state, revision: row.revision + 1 };
+    await write(bound, {
+      ConditionExpression: 'runner_id = :runner AND #state = :state AND #revision = :revision AND #task = :task',
+      ExpressionAttributeNames: { '#state': 'state', '#revision': 'revision', '#task': 'task' },
+      ExpressionAttributeValues: { ':runner': row.runner_id, ':state': row.state, ':revision': row.revision, ':task': row.task },
+    });
+    Object.assign(row, bound);
+  }
+  return {
+    matches: (current) => matchesJob(row, current) && (!eligible || current.head_branch === row.default_branch),
+    bind: (task) => move(task ? 'active' : 'launching', task),
+    end: () => move('ended', null),
+  };
+}
+
+module.exports = { volumeLaunch, attemptKey, matchesJob, readVolume };

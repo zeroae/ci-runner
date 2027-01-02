@@ -212,11 +212,11 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
 
   // One Fargate task holding the job and its services (./services.js), or
   // nothing for a job that ended on GitHub before its task took it over.
-  async function launchServiceTask(m, name, runnerId, jitConfig, { readJob, remaining }) {
+  async function launchServiceTask(m, name, runnerId, jitConfig, { readJob, readWorkflow, remaining }) {
     const job = { repo: m.repo, job_id: m.job_id };
     const { vcpus, arch } = shapeOf(m);
     const { failure, unassigned, ...outcome } = await launchServiceJob({
-      repo: m.repo, name, runnerId, jitConfig, arch, request: taskRequest(m, name, runnerId), readJob, remaining,
+      repo: m.repo, name, runnerId, jitConfig, arch, request: taskRequest(m, name, runnerId), readJob, readWorkflow, queued: m, remaining,
       // A job larger than a budget would wait there until it is given up (#83).
       capacity: m.label, other: Object.keys(PROVIDER).find((l) => l !== m.label && vcpus <= Number(budgets[CAPACITY[l]])),
       // Without `handoff`, by which the runbook counts one line for each job.
@@ -357,16 +357,25 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
     // A message re-sent with no launch yet carries that its job was read.
     const onward = launches ? m : { ...m, read: true };
     const token = await installationToken(m.installation_id);
-    // The job as GitHub has it, or nothing on a 404. A service job is read for
-    // minutes, so the token is looked up each time. With `ms`, both calls end by then.
-    const read = async (ms) => {
+    // A service job is read for minutes, so look up the token each time.
+    // With `ms`, both calls end by then. A 404 returns no evidence.
+    const readFromRepo = async (path, ms) => {
       readEnds = ms && now() + ms;
       try {
         const fresh = await installationToken(m.installation_id);
-        return await gh('GET', `/repos/${m.repo}/actions/jobs/${m.job_id}`, fresh).catch((e) => { if (e.status !== 404) throw e; });
+        return await gh('GET', `/repos/${m.repo}${path}`, fresh).catch((e) => { if (e.status !== 404) throw e; });
       } finally {
         readEnds = undefined;
       }
+    };
+    const read = (ms) => readFromRepo(`/actions/jobs/${m.job_id}`, ms);
+    // workflow_job alone doesn't tell a push from pull_request_target.
+    // Read this attempt of the caller, even when a newer attempt exists.
+    const readWorkflow = async (ms) => {
+      const until = now() + ms;
+      const repository = await readFromRepo('', ms);
+      const run = await readFromRepo(`/actions/runs/${m.run_id}/attempts/${m.volume.run_attempt}`, Math.max(1, until - now()));
+      return { repository, run };
     };
     // Whether GitHub still has the job queued; a job it hasn't is dropped, logged.
     const queued = (j) => {
@@ -451,7 +460,7 @@ function createHandler({ secret, fetch: request, ec2, ecs, sqs, dynamodb, launch
       });
       // On EC2 a job's services run in Docker, so the service label changes nothing.
       const launch = !PROVIDER[m.label] ? launchInstance : m.services === true ? launchServiceTask : launchTask;
-      const machine = await launch(m, name, r.runner.id, r.encoded_jit_config, { readJob: read, remaining });
+      const machine = await launch(m, name, r.runner.id, r.encoded_jit_config, { readJob: read, readWorkflow, remaining });
       // GitHub never queues an accepted job again, so there is nothing to check.
       if (!machine) return;
       await takePlace(m, 'launched', name);
@@ -518,12 +527,14 @@ module.exports = { createHandler };
 
 // The service path's own adapters, made at the first service job of this copy,
 // so that ordinary jobs never wait for their SDK clients to load.
-function liveServices(ecs, within) {
+function liveServices(ecs, ddbc, within) {
   const ECS = require('@aws-sdk/client-ecs');
   const S3 = require('@aws-sdk/client-s3');
   const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
   const CF = require('@aws-sdk/client-cloudformation');
   const sm = require('@aws-sdk/client-secrets-manager');
+  const { DynamoDBDocument } = require('@aws-sdk/lib-dynamodb');
+  const catalog = DynamoDBDocument.from(ddbc);
   const s3c = new S3.S3Client({});
   // An accepted job is lost if a call for it is throttled for good.
   const cfc = new CF.CloudFormationClient({ maxAttempts: 8 });
@@ -532,6 +543,10 @@ function liveServices(ecs, within) {
   const once = new ECS.ECSClient({ maxAttempts: 1 });
   const object = (Key) => new S3.GetObjectCommand({ Bucket: process.env.RUNNER_BUCKET, Key });
   return createServices({
+    catalog: {
+      get: (i, ms) => catalog.get(i, within(ms)),
+      put: (i, ms) => catalog.put(i, within(ms)),
+    },
     s3: {
       // The time is for the body too, which the SDK's signal may not cover.
       get: (key, ms) => new Promise((resolve, reject) => {
@@ -601,7 +616,7 @@ module.exports.handler = async (event, context) => {
         sendMessage: (i) => sqsc.send(new SQS.SendMessageCommand(i)),
         changeMessageVisibility: (i) => sqsc.send(new SQS.ChangeMessageVisibilityCommand(i)),
       },
-      launchServiceJob: (i) => (services ??= liveServices(ecs, within))(i),
+      launchServiceJob: (i) => (services ??= liveServices(ecs, ddbc, within))(i),
       now: Date.now,
       env: process.env,
     });

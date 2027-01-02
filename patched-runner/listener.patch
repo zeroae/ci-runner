@@ -1,9 +1,9 @@
 diff --git a/src/Runner.Listener/Handoff.cs b/src/Runner.Listener/Handoff.cs
 new file mode 100644
-index 0000000..39f9b4d
+index 0000000..bee0544
 --- /dev/null
 +++ b/src/Runner.Listener/Handoff.cs
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,287 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -102,7 +102,8 @@ index 0000000..39f9b4d
 +                var services = evaluator.EvaluateJobServiceContainers(message.JobServiceContainers, contexts, null)
 +                    ?? new List<KeyValuePair<string, Pipelines.JobContainer>>();
 +                var workspace = contexts["github"].AssertDictionary("github")["workspace"].AssertString("workspace").Value;
-+                return Report(container, services.Where(x => x.Value != null).Select(x => Describe(x.Key, x.Value, workspace)), null);
++                var assignment = services.Any(x => x.Value?.Image == "zeroae/volume:v1") ? Assignment(contexts) : null;
++                return Report(container, services.Where(x => x.Value != null).Select(x => Describe(x.Key, x.Value, workspace)), null, assignment);
 +            }
 +            catch (Exception ex)
 +            {
@@ -137,8 +138,35 @@ index 0000000..39f9b4d
 +            }
 +        }
 +
-+        private static string Report(bool container, IEnumerable<object> services, string error) =>
-+            JsonUtility.ToString(new { container, services, error });
++        private static string Report(bool container, IEnumerable<object> services, string error, object assignment = null) =>
++            JsonUtility.ToString(new { container, services, error, assignment });
++
++        // github.workflow_ref names the caller even in a reusable workflow. github.job
++        // names the executing YAML job. The job's display name and labels can say anything.
++        private static object Assignment(DictionaryContextData contexts)
++        {
++            static PipelineContextData Field(PipelineContextData parent, string key) =>
++                parent is DictionaryContextData fields && fields.TryGetValue(key, out var value) ? value : null;
++            var github = contexts["github"];
++            var payload = Field(github, "event");
++            var check = Field(Field(contexts, "job"), "check_run_id");
++            return new
++            {
++                repository = Field(github, "repository")?.ToString(),
++                repository_id = Field(github, "repository_id")?.ToString(),
++                run_id = Field(github, "run_id")?.ToString(),
++                run_attempt = Field(github, "run_attempt")?.ToString(),
++                check_run_id = check?.ToString(),
++                job = Field(github, "job")?.ToString(),
++                event_name = Field(github, "event_name")?.ToString(),
++                @ref = Field(github, "ref")?.ToString(),
++                sha = Field(github, "sha")?.ToString(),
++                workflow_ref = Field(github, "workflow_ref")?.ToString(),
++                event_ref = Field(payload, "ref")?.ToString(),
++                after = Field(payload, "after")?.ToString(),
++                default_branch = Field(Field(payload, "repository"), "default_branch")?.ToString(),
++            };
++        }
 +
 +        // A setting the service doesn't set is left out: a launcher refuses each one it doesn't know.
 +        // `settings` names what is set but not given here.
@@ -458,10 +486,10 @@ index a3693f8..9d33314 100644
                                      runOnceJobCompleted = true;
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..082881d
+index 0000000..5534fc5
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,714 @@
+@@ -0,0 +1,750 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -545,6 +573,42 @@ index 0000000..082881d
 +                Assert.Equal("/home/runner/_work/example/example", (string)marker["workspace"]);
 +                Assert.Equal("false", (string)marker["env"]["SAVE"]);
 +            }
++        }
++
++        [Fact]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task AVolumeReportsTheCallerAndTheExecutingJobWithoutTheRestOfTheEvent()
++        {
++            Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", "1");
++            var message = JobMessage(Map(("disk", Map(("image", Text("zeroae/volume:v1"))))));
++            message.Variables["system.github.job"] = "compile";
++            message.ContextData["job"] = Context(
++                ("check_run_id", new NumberContextData(164944052591)),
++                ("workflow_ref", new StringContextData("octocat/shared/.github/workflows/reusable.yml@main")));
++            var github = message.ContextData["github"].AssertDictionary("github");
++            github["repository_id"] = new StringContextData("123");
++            github["run_id"] = new StringContextData("456");
++            github["run_attempt"] = new StringContextData("2");
++            github["event_name"] = new StringContextData("push");
++            github["ref"] = new StringContextData("refs/heads/main");
++            github["sha"] = new StringContextData("abc");
++            github["workflow_ref"] = new StringContextData("octocat/example/.github/workflows/build.yml@refs/heads/main");
++            github["event"] = Context(("ref", new StringContextData("refs/heads/main")),
++                ("after", new StringContextData("abc")), ("message", new StringContextData("private text")),
++                ("repository", Context(("default_branch", new StringContextData("main")))));
++
++            var report = await ReportAsync(message);
++
++            Assert.True(JToken.DeepEquals(JObject.FromObject(new
++            {
++                repository = "octocat/example", repository_id = "123", run_id = "456", run_attempt = "2",
++                check_run_id = "164944052591", job = "compile", event_name = "push", @ref = "refs/heads/main",
++                sha = "abc", workflow_ref = "octocat/example/.github/workflows/build.yml@refs/heads/main",
++                event_ref = "refs/heads/main", after = "abc", default_branch = "main",
++            }), report["assignment"]));
++            Assert.DoesNotContain("private text", report.ToString());
++            Assert.DoesNotContain("ghs_token", report.ToString());
 +        }
 +
 +        [Fact]

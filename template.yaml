@@ -193,6 +193,18 @@ Resources:
         - { AttributeName: place, KeyType: RANGE }
       TimeToLiveSpecification: { AttributeName: until, Enabled: true }
 
+  # A volume launch outlives the job's place in the waiting line. Both the
+  # history and the signed attempt must support strongly consistent reads.
+  VolumeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-volumes"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+
   # --- webhook: verify, label contract, fence 3, enqueue ----------------------
   WebhookLogGroup:
     Type: AWS::Logs::LogGroup
@@ -315,6 +327,18 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:PutItem, dynamodb:Query, dynamodb:DeleteItem]
                 Resource: !GetAtt WaitingTable.Arn
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["history/*", "attempt/*"]
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*"]
               # The budgets count instances' vCPUs; no resource-level permissions.
               - Effect: Allow
                 Action: ec2:DescribeInstances
@@ -483,6 +507,7 @@ Resources:
           SUBNET_IDS: !Join [",", [!Ref Subnet0, !Ref Subnet1, !Ref Subnet2]]
           QUEUE_URL: !Ref JobQueue
           WAITING_TABLE: !Ref WaitingTable
+          VOLUME_TABLE: !Ref VolumeTable
           SPOT_VCPU_CAP: !Ref SpotVcpuCap
           ONDEMAND_VCPU_CAP: !Ref OnDemandVcpuCap
           FARGATE_SPOT_VCPU_CAP: !Ref FargateSpotVcpuCap

@@ -230,11 +230,29 @@ test('the sweeper can delete only this stack\'s workspace disks with a launch ta
 });
 
 test('the launcher keeps the waiting line in its own table, whose lapsed places expire', () => {
-  const grants = statements(resource('LauncherRole')).filter((s) => /dynamodb:/.test(s));
+  const grants = statements(resource('LauncherRole', built)).filter((s) => /WaitingTable/.test(s));
   assert.equal(grants.length, 1);
-  assert.match(grants[0], /Action: \[dynamodb:PutItem, dynamodb:Query, dynamodb:DeleteItem\]\n\s+Resource: !GetAtt WaitingTable\.Arn\n/);
+  assert.match(grants[0], /Action: \[dynamodb:PutItem, dynamodb:Query, dynamodb:DeleteItem\]\n\s+Resource: !GetAtt WaitingTable\.Arn$/);
   assert.match(resource('LauncherFunction'), /\n {10}WAITING_TABLE: !Ref WaitingTable\n/);
   assert.match(resource('WaitingTable'), /\n {6}TimeToLiveSpecification: \{ AttributeName: until, Enabled: true \}\n/);
+});
+
+test('the launcher can read histories and attempts but may write only attempt records in its own catalog', () => {
+  const grants = statements(resource('LauncherRole', built)).filter((s) => /dynamodb:/.test(s) && !/WaitingTable/.test(s));
+  assert.deepEqual(grants.map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["history/*", "attempt/*"]'],
+    ['Allow', 'Action: dynamodb:PutItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*"]'],
+  ]);
+  const table = resource('VolumeTable', built);
+  assert.match(table, /Type: AWS::DynamoDB::Table/);
+  assert.match(table, /BillingMode: PAY_PER_REQUEST/);
+  assert.match(table, /AttributeName: pk, AttributeType: S/);
+  assert.match(table, /AttributeName: pk, KeyType: HASH/);
+  assert.doesNotMatch(table, /TimeToLiveSpecification|KeyType: RANGE/);
+  assert.match(resource('LauncherFunction', built), /VOLUME_TABLE: !Ref VolumeTable\n/);
+  assert.equal(built.match(/!GetAtt VolumeTable\.Arn/g).length, 2);
 });
 
 // Service jobs (#78).

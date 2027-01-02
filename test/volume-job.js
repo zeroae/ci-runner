@@ -1,0 +1,160 @@
+'use strict';
+// One signed delivery, evaluated assignment and GitHub App view. Later jobs
+// can share the catalog, and the broker can read the same job and ECS tasks.
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { archive, jitConfig } = require('./patched-runner.js');
+const { temp } = require('./temp.js');
+const { fakeTable } = require('./waiting-table.js');
+const webhook = require('../functions/webhook.js');
+const launcher = require('../functions/launcher.js');
+const { createServices } = require('../functions/services.js');
+
+const key = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+const env = {
+  GITHUB_ORG: 'zeroae', RUNNER_GROUP: 'ci-runner', STACK_NAME: 'ci-runner', CLUSTER: 'ci-runner',
+  FARGATE_VCPU_CAP: '24', FARGATE_SPOT_VCPU_CAP: '24', SUBNET_IDS: 'subnet-a', SUBNET_AZ_IDS: 'use1-az1',
+  VOLUME_TABLE: 'ci-runner-volumes', WORKSPACE_MAX_GIB: '200', VOLUME_ROLE_ARN: 'arn:volume-role',
+  RUNNER_IMAGE: 'runner:latest', RUNNER_LOG_GROUP: '/ecs/runner', EXECUTION_ROLE_ARN: 'arn:exec', PATH: process.env.PATH,
+};
+
+function fakeCatalog() {
+  const items = new Map();
+  const reads = [];
+  return {
+    items, reads,
+    async get({ TableName, Key, ConsistentRead }) {
+      assert.equal(TableName, env.VOLUME_TABLE);
+      assert.equal(ConsistentRead, true);
+      reads.push(Key.pk);
+      return { Item: structuredClone(items.get(Key.pk)) };
+    },
+    async put({ TableName, Item, ExpressionAttributeValues: values }) {
+      assert.equal(TableName, env.VOLUME_TABLE);
+      const old = items.get(Item.pk);
+      const allowed = values ? old && old.runner_id === values[':runner'] && old.state === values[':state']
+        && old.task === values[':task'] && old.revision === values[':revision'] : !old;
+      if (!allowed) throw Object.assign(new Error('condition failed'), { name: 'ConditionalCheckFailedException' });
+      items.set(Item.pk, structuredClone(Item));
+      return {};
+    },
+  };
+}
+
+function volumeJob({ catalog = fakeCatalog(), repo = 'zeroae/app', id = 123, branch = 'main', arch = 'x64',
+  capacity = 'ci-fargate', cpu = 2, workflow = 'build.yml', jobId = 'compile', markerId = 'disk',
+  runId = 444, attempt = 2, job = 555, check = 987, runner = 77 } = {}) {
+  const tmp = temp('volume-');
+  const seen = path.join(tmp, 'seen');
+  let clock = Date.parse('2027-01-01T12:00:00Z');
+  const now = () => clock;
+  const logs = [], sent = [], requests = [], templates = [], secrets = [];
+  const log = (line) => logs.push(JSON.parse(line));
+  const secret = { get: async () => ({ app_id: 42, private_key: key, webhook_secret: 'signed' }) };
+  const sha = 'a'.repeat(40);
+  const repository = { id, full_name: repo, owner: { login: 'zeroae' }, visibility: 'private', private: true, default_branch: branch };
+  const run = { id: runId, run_attempt: attempt, head_sha: sha, head_branch: branch, event: 'push',
+    path: '.github/workflows/' + workflow, repository: { id, full_name: repo, private: true } };
+  const queued = {
+    id: job, run_id: runId, run_attempt: attempt, head_sha: sha, head_branch: branch, status: 'queued',
+    check_run_url: `https://api.github.com/repos/${repo}/check-runs/${check}`, name: 'display (x64)',
+    labels: ['self-hosted', capacity, 'ci-cpu-' + cpu, arch, 'ci-services', `ci-job-${runId}-${attempt}-any-label-0`],
+  };
+  const delivery = { action: 'queued', repository: structuredClone(repository), workflow_job: queued, installation: { id: 181 } };
+  const assigned = { ...queued, status: 'in_progress', runner_id: runner, steps: [] };
+  const ref = 'refs/heads/' + branch;
+  const assignment = {
+    repository: repo, repository_id: String(id), run_id: String(runId), run_attempt: String(attempt),
+    check_run_id: String(check), job: jobId, event_name: 'push', ref, sha, workflow_ref: repo + '/' + run.path + '@' + ref,
+    event_ref: ref, after: sha, default_branch: branch,
+  };
+  const name = repo.split('/')[1];
+  const marker = { id: markerId, image: 'zeroae/volume:v1', settings: [], ports: [], env: { SAVE: 'false' },
+    workspace: `/home/runner/_work/${name}/${name}` };
+  const plan = { seen, report: { assignment, services: [marker] }, job: JSON.stringify({
+    variables: { 'system.github.token': { value: 'ghs_assignment' } }, other: 'raw-assignment',
+  }) };
+  const github = { repository, run, job: assigned, queued: true };
+  const saw = () => fs.existsSync(seen) ? fs.readFileSync(seen, 'utf8') : '';
+  const file = (f) => path.join(JSON.parse(saw().split('\n')[0].slice('started '.length)).env.CI_HANDOFF_DIR, f);
+  github.fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    const ok = (body) => ({ ok: true, status: 200, json: async () => structuredClone(body) });
+    if (p.endsWith('/access_tokens')) return ok({ token: 'ghs_install', expires_at: new Date(clock + 3600e3).toISOString() });
+    if (p.endsWith('/runner-groups')) return ok({ runner_groups: [{ id: 3, name: 'ci-runner' }] });
+    if (p.endsWith('/generate-jitconfig')) {
+      github.queued = false;
+      github.job.runner_name ??= JSON.parse(init.body).name;
+      return ok({ runner: { id: runner }, encoded_jit_config: jitConfig(plan) });
+    }
+    if (p === '/repos/' + repo) return ok(github.repository);
+    if (p === `/repos/${repo}/actions/runs/${runId}/attempts/${attempt}`) return ok(github.run);
+    if (p === `/repos/${repo}/actions/jobs/${job}`) {
+      if (github.queued) return ok(queued);
+      if (saw().includes('failed ')) Object.assign(assigned, { status: 'completed', conclusion: 'failure' });
+      if (saw() && fs.existsSync(file('release'))) assigned.steps = [{ started_at: new Date(clock).toISOString() }];
+      return ok(github.job);
+    }
+    if (init.method === 'DELETE') return ok({});
+    throw new Error('unexpected ' + p);
+  };
+  const tasks = new Map();
+  const tokens = new Map();
+  const ecs = {
+    tasks, requests,
+    async listTasks() { return { taskArns: [] }; },
+    async runTask(i) {
+      requests.push(i);
+      if (!tokens.has(i.clientToken)) {
+        const taskArn = 'arn:aws:ecs:us-east-1:1:task/ci-runner/new' + (tasks.size + 1);
+        tasks.set(taskArn, { taskArn, startedBy: i.startedBy, tags: i.tags, lastStatus: 'RUNNING', desiredStatus: 'RUNNING' });
+        tokens.set(i.clientToken, taskArn);
+      }
+      return { tasks: [{ taskArn: tokens.get(i.clientToken) }] };
+    },
+    async describeTasks(i) { return { tasks: i.tasks.map((arn) => structuredClone(tasks.get(arn))) }; },
+    async stopTask(i) { tasks.get(i.task).desiredStatus = 'STOPPED'; return {}; },
+  };
+  const launchServiceJob = createServices({
+    catalog, ecs, env, tmp, now,
+    sleep: async (ms) => {
+      const events = saw();
+      if (!events || !fs.existsSync(file('ready')) || (fs.existsSync(file('failed')) && !events.includes('failed '))) {
+        return new Promise((r) => setTimeout(r, 5));
+      }
+      clock += ms;
+      await new Promise((r) => setImmediate(r));
+    },
+    s3: { get: async (key) => key === 'live' ? '2.339.1-0123456789ab' : archive, has: async () => true, link: async () => 'https://signed.example' },
+    cloudformation: {
+      createStack: async (i) => { templates.push(i.TemplateBody); },
+      describeStacks: async () => ({ Stacks: [{ StackStatus: 'CREATE_COMPLETE', Outputs: [
+        { OutputKey: 'Secret', OutputValue: 'secret' }, { OutputKey: 'TaskDefinition', OutputValue: 'task-definition' },
+      ] }] }),
+    },
+    jobSecret: { put: async (i) => { secrets.push(i.SecretString); } },
+  });
+  const handle = launcher.createHandler({
+    secret, fetch: (...args) => github.fetch(...args), ecs, env, now, log, launchServiceJob, dynamodb: fakeTable(),
+    sqs: { sendMessage: async (i) => sent.push(JSON.parse(i.MessageBody)), changeMessageVisibility: async () => {} },
+  });
+  const enqueue = async () => {
+    const body = JSON.stringify(delivery);
+    const signature = 'sha256=' + crypto.createHmac('sha256', 'signed').update(body).digest('hex');
+    let message;
+    const receive = webhook.createHandler({ secret, env, log, queue: { send: async (m) => { message = m; } } });
+    const result = await receive({ body, headers: { 'x-hub-signature-256': signature, 'x-github-event': 'workflow_job' } });
+    assert.equal(result.statusCode, 202);
+    return message;
+  };
+  const launch = async (message) => {
+    const body = JSON.stringify(message ?? await enqueue());
+    const result = await handle({ Records: [{ body, messageId: '1' }] }, { getRemainingTimeInMillis: () => 900e3 });
+    assert.deepEqual(result.batchItemFailures, [], JSON.stringify(logs));
+  };
+  return { launch, enqueue, github, ecs, catalog, now, plan, delivery, assignment, marker, logs, templates, secrets, sent };
+}
+
+module.exports = { fakeCatalog, volumeJob };
