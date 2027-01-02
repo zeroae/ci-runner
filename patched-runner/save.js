@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const { execFile } = require('node:child_process');
+const ATTEMPT_KEY = /^attempt(\/[1-9]\d*){4}$/;
 
 async function complete({ env, exec, fetch, timeout = 30000, controller = new AbortController() }) {
   // One budget for the entire request, including the CLI's STS exchange.
@@ -16,12 +17,20 @@ async function complete({ env, exec, fetch, timeout = 30000, controller = new Ab
   let problem = 'could not verify the workspace';
   try {
     const { path: dir, save, device, inode } = JSON.parse(fs.readFileSync(path.join(__dirname, 'workspace.json')));
-    if (typeof save.attempt !== 'string' || !/^attempt(\/[1-9]\d*){4}$/.test(save.attempt)) throw new Error();
+    if (typeof save.attempt !== 'string' || !ATTEMPT_KEY.test(save.attempt)) throw new Error();
     label += ` (${save.attempt})`;
     const mounted = fs.lstatSync(dir, { bigint: true });
     if (!fs.existsSync(path.join(__dirname, 'cleaned')) || dir !== env.GITHUB_WORKSPACE || !mounted.isDirectory()
       || String(mounted.dev) !== device || String(mounted.ino) !== inode) {
       return `::warning::${label} skipped. Could not confirm cleanup on the original mount.`;
+    }
+    // Use the packaged startup check in isolation from the job's Python
+    // environment and without passing the OIDC request credentials.
+    try {
+      await run('/usr/bin/python3', ['-I', path.join(__dirname, 'start.py'), '--check-workspace', dir], { env: {} });
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return `::warning::${label} skipped. Keep unsafe links, special files and unreadable directories outside the workspace.`;
     }
     problem = 'could not flush the disk';
     await run('/usr/bin/sync', ['-f', '--', dir], { env: {} });

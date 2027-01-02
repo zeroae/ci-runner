@@ -704,6 +704,9 @@ function endOf(ended, about) {
     stopped = `${exits.length > 1 ? 'one of the services' : `the service ${exits[0].name}`} stopped while the job waited for its services to be healthy:`;
   }
   const { exitCode } = shown({ name: RUNNER }) || {};
+  const setupFailure = about.restoring
+    ? 'restored workspace setup failed. Check the task log for unsafe or unreadable paths, filesystem size and mount errors. For unsafe contents, change the marker service ID to start a fresh history.'
+    : 'workspace setup failed. Ask the CI runner operator to check the disk mount and ownership, then verify that the launcher and patched runner versions are compatible.';
   const what = (cut) => [
     own(cut),
     ofTask && explained(ofTask, cut(ecsReason(ofTask, about))),
@@ -711,7 +714,7 @@ function endOf(ended, about) {
     !listed && othersUnpulled(task, services) && 'other images weren\'t pulled either and may be wrong too',
     ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(ecsReason(c.reason, about))}`),
     sizeInGiB && exitCode === WORKSPACE_ERROR
-      ? 'workspace setup failed. Ask the CI runner operator to check the disk mount and ownership, then verify that the launcher and patched runner versions are compatible.'
+      ? setupFailure
       : Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
     stopped,
   ].filter(Boolean).join('; ');
@@ -1051,7 +1054,7 @@ function createServices({ catalog, ec2, s3, cloudformation, jobSecret, ecs, env,
     const { task } = attempt;
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
-    const about = { arch, checked, services, sizeInGiB, group: env.RUNNER_LOG_GROUP, task };
+    const about = { arch, checked, services, sizeInGiB, restoring, group: env.RUNNER_LOG_GROUP, task };
     let released = false;
     // The task as last shown, and why it ended, once it has.
     let seen;

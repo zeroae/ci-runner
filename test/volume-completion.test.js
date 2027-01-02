@@ -215,7 +215,7 @@ test('a failed flush, lost reply, refusal or invalid acknowledgement warns witho
     if (failure === 'published') broker.handler = async () => ({ state: 'published', receipt: 'secret-diagnostic' });
     if (failure === 'empty') broker.handler = async () => ({ state: 'pending' });
     save.deps.exec = async (...args) => {
-      if (failure === 'flush') error();
+      if (failure === 'flush' && args[0] === '/usr/bin/sync') error();
       const result = await exec(...args);
       if (result && failure === 'lost') error();
       if (result && failure === 'invoke') return { stdout: '{"StatusCode":200,"FunctionError":"secret-diagnostic"}' };
@@ -234,8 +234,8 @@ test('a failed flush, lost reply, refusal or invalid acknowledgement warns witho
   }
 });
 
-test('one deadline covers flush, both token requests and the invocation, including a hung reply', { timeout: 8000 }, async () => {
-  for (const hang of ['flush', 'token', 'invoke']) {
+test('one deadline covers preflight, flush, both token requests and the invocation, including a hung reply', { timeout: 8000 }, async () => {
+  for (const hang of ['preflight', 'flush', 'token', 'invoke']) {
     const { task, save, broker } = await writer();
     task.cleanup(task.prepare(permission).response);
     const { exec, fetch } = save.deps;
@@ -246,7 +246,8 @@ test('one deadline covers flush, both token requests and the invocation, includi
     });
     save.deps.exec = async (file, argv, options) => {
       signals.push(options.signal);
-      if (hang === 'flush') return wait(options.signal);
+      if (hang === 'preflight' && file === '/usr/bin/python3') return wait(options.signal);
+      if (hang === 'flush' && file === '/usr/bin/sync') return wait(options.signal);
       const answer = await exec(file, argv, options);
       return answer && hang === 'invoke' ? wait(options.signal) : answer;
     };
@@ -254,11 +255,11 @@ test('one deadline covers flush, both token requests and the invocation, includi
       signals.push(options.signal);
       return hang === 'token' ? wait(options.signal) : fetch(url, options);
     };
-    save.deps.timeout = 100;
+    save.deps.timeout = 400;
     const output = await save.run();
     assert.match(output, /^::warning::.*timed out/, hang);
     assert.ok(signals.every((s) => s.aborted && s === signals[0]));
-    assert.equal(signals.length, { flush: 1, token: 3, invoke: 4 }[hang]);
+    assert.equal(signals.length, { preflight: 1, flush: 2, token: 4, invoke: 5 }[hang]);
     assert.equal(broker.snapshots.length, hang === 'invoke' ? 1 : 0);
   }
 });
@@ -349,4 +350,61 @@ test('two new histories race for place 100 and only the excess save warns at com
   assert.deepEqual(loser.broker.logs, [{ attempt: loser.broker.attempt, state: 'skipped', reason: 'quota' }]);
   const { destination } = catalog.items.get(winner.broker.attempt);
   assert.deepEqual(catalog.items.get(quota).histories, new Set([...previous, destination]));
+});
+
+test('completion skips a workspace that startup would reject, without credentials or replacing the last good save', async () => {
+  const first = await writer();
+  const { catalog } = first.t;
+  first.task.cleanup(first.task.prepare(permission).response);
+  assert.match(await first.save.run(), /pending receipt/);
+  const { snapshots } = first.broker;
+  snapshots[0].State = 'completed';
+  Object.assign(first.t.github.job, { status: 'completed', conclusion: 'success' });
+  const publish = require('../functions/volume-publisher.js').createHandler(first.broker.deps);
+  await publish();
+  const { destination } = catalog.items.get(attempt);
+  const t = volumeJob({ catalog, job: 556, check: 988, writer: true });
+  t.ec2.snapshots.set('snap-1', snapshots[0]);
+  await t.launch();
+  const broker = volumeBroker(t, { snapshots });
+  const published = structuredClone(catalog.items.get(destination));
+  assert.equal(published.snapshot, 'snap-1');
+  assert.equal(bootstrap(t).workspace.restore, true);
+  const python = (dir, ...args) => {
+    const result = spawnSync('python3', args, { cwd: dir, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  for (const seed of [
+    (dir) => python(dir, '-m', 'venv', '--without-pip', '--symlinks', '.venv'),
+    (dir) => fs.symlinkSync('/private-target', dir + '/private-link'),
+    (dir) => { fs.mkdirSync(dir + '/.git'); fs.symlinkSync('config', dir + '/.git/private-link'); },
+    (dir) => python(dir, '-c', 'import os; os.mkfifo("private-fifo")'),
+    (dir) => python(dir, '-c', 'import socket; socket.socket(socket.AF_UNIX).bind("private-socket")'),
+    ...(process.getuid() ? [(dir) => fs.mkdirSync(dir + '/private-dir', { mode: 0 })] : []),
+  ]) {
+    const task = resume(t);
+    const setup = task.prepare(permission);
+    seed(task.workspace);
+    task.cleanup(setup.response);
+    const save = completion(task, broker);
+    const warning = await save.run();
+    assert.match(warning, /^::warning::.*skipped.*unsafe.*unreadable.*outside the workspace/i);
+    assert.deepEqual(save.events, []);
+    assert.equal(snapshots.length, 1);
+    assert.deepEqual(catalog.items.get(destination), published);
+
+    const blocked = resume(t, ({ path }) => seed(path));
+    assert.equal(blocked.status, 78);
+    assert.equal(blocked.runner, '');
+    assert.match(blocked.stderr, /marker.*fresh history/i);
+    assert.doesNotMatch(warning + blocked.stderr, /private-|\.venv|Traceback|request-secret/);
+    for (const dir of [task.workspace, blocked.workspace]) {
+      if (fs.existsSync(dir + '/private-dir')) fs.chmodSync(dir + '/private-dir', 0o700);
+    }
+  }
+  const safe = ({ path }) => fs.symlinkSync('product', path + '/relative');
+  const task = resume(t, safe);
+  assert.equal(task.status, 3, task.stderr);
+  task.cleanup(task.prepare(permission).response);
+  assert.match(await completion(task, broker).run(), /pending receipt/);
 });

@@ -502,3 +502,20 @@ test('matrix contention retries selection, expiry refresh and reader release wit
   assert.equal(readers(t), undefined);
   assert.equal(t.logs.find((l) => l.handoff)?.volumeCleanupPending, undefined);
 });
+
+test('a refused restore explains how to leave unsafe history behind and never hands off a second task', async () => {
+  const t = await reader();
+  const { describeTasks } = t.ecs;
+  t.ecs.describeTasks = async (input) => {
+    const reply = await describeTasks(input);
+    Object.assign(reply.tasks[0], { lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited',
+      containers: [{ name: 'runner', exitCode: 78, lastStatus: 'STOPPED' }] });
+    return reply;
+  };
+  await t.launch();
+  assert.equal(t.ecs.requests.length, 1);
+  const outcome = t.logs.find((l) => l.handoff);
+  assert.equal(outcome.handoff, 'failed');
+  assert.match(outcome.why, /unsafe.*marker.*fresh history/i);
+  assert.equal(readers(t), undefined);
+});

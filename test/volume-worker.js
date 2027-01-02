@@ -3,7 +3,8 @@
 // entrypoint, simulating just the mount and runner root in a disposable task.
 const assert = require('node:assert/strict');
 const { gzipSync, gunzipSync } = require('node:zlib');
-const { spawnSync } = require('node:child_process');
+const { execFile, spawnSync } = require('node:child_process');
+const { promisify } = require('node:util');
 const fs = require('node:fs');
 const path = require('node:path');
 const { start, prepare } = require('../patched-runner/test/task.js');
@@ -54,6 +55,11 @@ function completion(task, broker) {
       return { ok: true, json: async () => ({ value: tokens[audience] }) };
     },
     async exec(file, argv, options) {
+      if (file === '/usr/bin/python3') {
+        assert.deepEqual(options.env, {});
+        await promisify(execFile)(file, argv, options);
+        return;
+      }
       args.push([file, ...argv]);
       if (file === '/usr/bin/sync') {
         assert.deepEqual(argv, ['-f', '--', task.workspace]);

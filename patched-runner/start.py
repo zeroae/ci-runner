@@ -25,6 +25,10 @@ def workspace_error(message):
     raise SystemExit(os.EX_CONFIG)
 
 
+class UnsafeWorkspace(Exception):
+    """Only fixed diagnostics are safe to print in a job log."""
+
+
 def check_restored_paths(directory):
     # Do not resolve an untrusted link against the runner's filesystem,
     # even to check it. A chain can leave the mount through a later '..'.
@@ -38,10 +42,10 @@ def check_restored_paths(directory):
                 elif entry.is_symlink():
                     link = Path(entry.path)
                     if '.git' in link.relative_to(directory).parts:
-                        workspace_error('The workspace contains linked Git metadata.')
+                        raise UnsafeWorkspace('linked Git metadata')
                     links[link] = Path(os.readlink(link))
                 elif not entry.is_file(follow_symlinks=False) or entry.path == str(directory / '.git'):
-                    workspace_error('The workspace contains an unsafe file.')
+                    raise UnsafeWorkspace('an unsafe file')
 
     for link in links:
         current = link.parent
@@ -51,13 +55,13 @@ def check_restored_paths(directory):
             name = parts.pop()
             if name == '..':
                 if current == directory:
-                    workspace_error('A restored link leaves the workspace.')
+                    raise UnsafeWorkspace('a link that leaves the workspace')
                 current = current.parent
             elif current / name in links:
                 target = links[current / name]
                 count += 1
                 if target.is_absolute() or count > 40:
-                    workspace_error('The workspace contains an unsafe link.')
+                    raise UnsafeWorkspace('an unsafe link')
                 parts.extend(reversed(target.parts))
             else:
                 current /= name
@@ -121,7 +125,11 @@ def prepare_workspace(workspace, layout):
         disk = os.statvfs(directory)
         if disk.f_blocks * disk.f_frsize < requested - max(128 << 20, requested // 256):
             workspace_error('The restored workspace filesystem is smaller than the requested SIZE.')
-        check_restored_paths(directory)
+        try:
+            check_restored_paths(directory)
+        except (UnsafeWorkspace, OSError) as error:
+            reason = str(error) if isinstance(error, UnsafeWorkspace) else 'an unreadable directory'
+            workspace_error(f'The restored workspace contains {reason}. Change the marker ID to start a fresh history.')
         if workspace.get('rename'):
             rename_origin(directory, workspace['rename'])
     elif any(directory.iterdir()):
@@ -133,6 +141,14 @@ def prepare_workspace(workspace, layout):
     workspace['device'] = str(mounted.st_dev)
     workspace['inode'] = str(mounted.st_ino)
 
+
+# Completion runs only the same read-only path check, without a bootstrap.
+if len(sys.argv) == 3 and sys.argv[1] == '--check-workspace':
+    try:
+        check_restored_paths(Path(sys.argv[2]))
+    except (UnsafeWorkspace, OSError):
+        raise SystemExit(os.EX_CONFIG)
+    raise SystemExit(0)
 
 here = Path(__file__).resolve().parent
 os.chdir(here.parent)
