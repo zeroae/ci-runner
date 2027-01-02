@@ -6,11 +6,13 @@ requests 100 GiB for one job. On a verified default branch push, the
 disk can start with the last published workspace, including `.git`,
 untracked files and ignored build products.
 
-**Rollout status.** Reuse needs the Spec #123 stack and the matching
-patched runner. [Shared-stack proof is pending](persistent-volume-proof.md).
-During rollout or after a runner rollback, the [Spec #121 build](stack.md#private-workspace-disks)
-still requires explicit `SAVE: 'false'` and always starts empty. Wait for
-the v2 runner before requesting a save or relying on restore support.
+**Rollout status.** Reuse needs the deployed Spec #123 stack and a
+matching v2 patched runner. The [shared-stack canary](persistent-volume-proof.md#workspace-reuse-on-default-branch-pushes)
+verified reuse on x64 and arm64 with the v2 candidate. The
+[#121 build](stack.md#private-workspace-disks) stayed live during the
+proof. It requires explicit `SAVE: 'false'` and always starts empty,
+including after a rollback. Wait until the [normal update after merge](runbook.md#keep-the-patched-runner-up-to-date)
+puts v2 live before requesting a save or relying on a restore.
 
 - On `ci-fargate` or `ci-fargate-spot`, choose `x64` or `arm64` and include
   `ci-services` with the [required labels](../README.md#moving-a-private-repos-jobs-onto-it).
@@ -98,7 +100,8 @@ Omit `env.SIZE` for 50 GiB on a cold start or the published size on
 restore. Use decimal digits without leading zeros, from `'1'` to
 `WorkspaceMaxGiB` (initially `'200'`). Allow for filesystem overhead.
 You can request a larger disk on restore. Setup fails if the mounted
-filesystem is too small. [Growth on Fargate still needs verification](persistent-volume-proof.md#required-live-evidence).
+filesystem is too small. The canary [measured 1 GiB of filesystem growth](persistent-volume-proof.md#measured-workspace-growth)
+on both architectures when restoring a 50 GiB snapshot to a 51 GiB disk.
 A smaller request or an inherited size over the ceiling also fails
 setup. Change the marker ID to start a fresh history. The old one
 still counts until it expires.

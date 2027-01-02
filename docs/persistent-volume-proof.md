@@ -2,14 +2,148 @@
 
 ## Workspace reuse on default branch pushes
 
-**Spec #123, local checks only, 2027-01-02.** The second review fixes
-await combined re-review, checks on the exact reviewed revision and a
-separate, scoped coordinator handoff.
-No deployment, candidate change or private canary run is recorded for
-this proof. The earlier empty-disk and prototype results below cover
-different paths.
+**Spec #123, shared-stack canary, 2027-01-02.** Two cold builds seeded
+separate x64 and arm64 histories at generation 1. A second push restored
+each workspace on a larger, fresh disk and left both publications unchanged.
+Only the private canary used the v2 candidate `2.339.1-78e1b4b7a4cf`.
+The [#121 runner](#private-workspace-with-saving-disabled) stayed live.
+See [cleanup status](#first-scheduled-sweep).
+
+### Reviewed deployment
+
+After four rounds of combined review on [PR #154](https://github.com/zeroae/ci-runner/pull/154),
+the `code-review` status and [CI checks](#checks-by-revision) passed on
+[`220b75d`](https://github.com/zeroae/ci-runner/commit/220b75dff71d0a95de9acc0a040a91d629dd581e)
+before the coordinator granted an exclusive turn. The deployed baseline
+matched [`565089e`](https://github.com/zeroae/ci-runner/commit/565089e4d8c32efc76057a22ff8ae495b7a29986).
+We held automatic runner updates and verified that the candidate slot
+was empty.
+
+The reviewed template was 349,019 bytes. We inspected both complete
+views of the same unexecuted [change set](runbook.md#inspect-and-deploy-the-combined-change)
+and confirmed nine additions and eight in-place updates. We reconciled
+indirect role references and three permission predictions before execution.
+Nothing was replaced or removed. The one new parameter, `VolumeSaves`,
+was enabled. Only the description of `BrokerInvokerRoleArn` changed among
+the outputs. The bundled notifier lost only the
+[42-byte clock drift comment](#first-review-checks).
+
+The stack update completed. Deployed code and permissions matched the
+build at `220b75d`. Policy simulations for both invocation
+roles across all eight functions allowed `BrokerInvokerRole` to invoke
+only the two private brokers and `ArtifactRole` only the artifact broker.
+Trust stayed unchanged. Jobs gained no storage access or task role.
+After we verified candidate publication, the existing patched runner
+proof passed on both architectures.
+
+### Two default branch pushes
+
+We checked the approved paths and branch rules on the canary's actual
+default branch. All four jobs on each push passed. The workspace jobs
+used the shared webhook, queue, deployed launcher and candidate under
+the [workspace proof procedure](runbook.md#prove-workspace-reuse).
+
+1. **First push.** Each marker-only writer started cold with `id-token: write`.
+   Private checkout v6 fetched the expected commit. Each writer checked
+   its tracked input and the bytes of its ignored build product. We
+   verified each **pending receipt** with consistent reads of the attempt
+   (`pending`, claim and snapshot ID) and its membership in the destination's
+   pending set. After those reads GitHub still showed the same job in
+   progress on the same runner.
+2. **Before the second push**, we verified final GitHub success for each
+   writer and independently confirmed its owned, encrypted snapshot had
+   completed. The scheduled publisher logged both publications. We read
+   each history separately and found its writer's snapshot at generation 1.
+3. **Second push.** With the same workflow file, YAML job ID and marker
+   ID, each reader restored its architecture's snapshot onto a new disk.
+   It verified the writer's commit and ignored bytes before private
+   checkout v6, then the new commit, updated tracked input and identical
+   ignored bytes afterward. Both readers set `SAVE: 'false'` and had
+   neither OIDC permission nor a save hook. Each history still pointed
+   to the same snapshot at generation 1.
+
+The [cross-job artifact checksums](runbook.md#try-the-broker-invoker-role-and-roll-back)
+matched on both pushes. Upload and download used the default
+`BrokerInvokerRole` on the first and the original `ArtifactRole` override
+on the second. STS evidence confirmed both routes and each writer hook's
+separate assumption of `BrokerInvokerRole`. The initial run details for
+the original role remain private for #130. No action release or role
+retirement took place.
+
+### Measured workspace growth
+
+For each of the four distinct disks we compared the CloudTrail
+`RunTask` request, the attached disk's size in EC2 and the mounted
+filesystem in the job. Mounted capacity grew by **1,073,741,824 bytes**
+on each architecture.
+
+| Architecture | Job | Requested (GiB) | EC2 disk (GiB) | Mounted capacity (bytes) | Available (bytes) |
+|---|---|---:|---:|---:|---:|
+| x64 | Writer | 50 | 50 | 53,660,876,800 | 53,252,079,616 |
+| x64 | Reader | 51 | 51 | 54,734,618,624 | 54,317,555,712 |
+| arm64 | Writer | 50 | 50 | 53,660,876,800 | 53,252,866,048 |
+| arm64 | Reader | 51 | 51 | 54,734,618,624 | 54,318,723,072 |
+
+### First scheduled sweep
+
+A forward cleanup commit restored the exact original tree. GitHub
+confirmed the tree and unchanged default branch identity. Neither push
+nor cleanup triggered unintended workflows. All ten jobs and ten tasks
+drained and the runner registrations were gone. We cleared only the
+proof candidate, restored automatic updates to active and rechecked
+the stack. The immutable archives remained intact. The live pointer's
+version (`2.339.1-9ef516219aa2`), ETag and modification time never changed.
+Promotion follows the [normal update process](runbook.md#keep-the-patched-runner-up-to-date)
+after merge. The [pause and resume rehearsal](#earlier-local-recovery-check)
+was local. No live pause, rollback or manual promotion occurred.
+
+One scoped conditional transaction shortened expiry for the two
+exclusively owned proof histories. Consistent reads confirmed that only
+`expiresAt` changed. The first scheduled sweep after expiry logged both
+retirements. Independent checks by ID and tags found neither snapshot.
+Both writer attempts were gone. Each history retained **only the generation
+counter at 2** to protect against delayed writers. No pending members,
+reader guards, retirement claims, quota claims or reservations remained.
+The empty repository quota key reserved no capacity. There was no manual
+snapshot deletion, counter removal or quota edit. Both proof artifacts
+remain subject to the verified seven-day retention rule.
+
+**Cleanup pending.** Three of four disks were gone. The fourth was
+detached and still `deleting` after EC2 accepted the ECS deletion request.
+Six job stacks (including task definitions and secret metadata) and two
+stale reader attempts awaited scheduled cleanup. Final inventory and
+coordinator handback remain separate steps.
+
+### Checks by revision
+
+Only `220b75d` was deployed for this proof. Repository CI also passed
+checkout v6 at each revision. Each native job passed 178 script tests
+and 1,204 native tests, then built both task archives. No tests failed
+or were skipped in these jobs.
+
+| Revision | Repository tests | Native builds | Patched runner |
+|---|---:|---|---|
+| `220b75d` | [1,382](https://github.com/zeroae/ci-runner/actions/runs/53284053670/job/165013159784) | [x64](https://github.com/zeroae/ci-runner/actions/runs/53284053656/job/165013160123), [arm64](https://github.com/zeroae/ci-runner/actions/runs/53284053656/job/165013160378) | `2.339.1-78e1b4b7a4cf` |
+| `bb34124` | [1,380](https://github.com/zeroae/ci-runner/actions/runs/53282401510/job/165007889986) | [x64](https://github.com/zeroae/ci-runner/actions/runs/53282401506/job/165007890750), [arm64](https://github.com/zeroae/ci-runner/actions/runs/53282401506/job/165007890460) | `2.339.1-78e1b4b7a4cf` |
+| `c32887d` | [1,372](https://github.com/zeroae/ci-runner/actions/runs/53280183748/job/165000875859) | [x64](https://github.com/zeroae/ci-runner/actions/runs/53280183642/job/165000876074), [arm64](https://github.com/zeroae/ci-runner/actions/runs/53280183642/job/165000875748) | `2.339.1-f8cc301d2627` |
+
+At `220b75d` offline checks passed all 1,382 repository tests with the
+emulator required, checkout v6, 178 script tests and 51 focused
+integration checks. Two new regression tests failed against `bb34124`
+and passed at `220b75d`. The launcher uses one observation time per
+selection pass, reads the clock again for each transaction attempt
+and limits retries when a recorded restore is busy.
+
+In separate local verification, layout exited 139 once. The next run
+passed 1,203 native tests and failed upstream `ProcessExtensionL0.SuccessReadProcessEnv`.
+An unmodified rerun passed all 1,204 without skips. The pinned release
+inputs, patched assemblies, handoff files and local checksums were
+verified. The local launcher and both task archives matched the
+file sizes reported by both native CI builds.
 
 ### Second review checks
+
+These earlier checks were recorded at `bb34124`.
 
 - With shared fakes, a writer starting after the old expiry but before
   the next sweep inherited the recorded restore's 100 GiB snapshot.
@@ -29,8 +163,8 @@ different paths.
   check and a missing interpreter. The local version inputs give
   `2.339.1-78e1b4b7a4cf`. With simulated upstream inputs, both task
   archives included the changed hook. Checkout v6.1.0 passed again
-  with simulated capacity. Native checks on the final reviewed revision
-  and actual filesystem growth on both architectures remain pending.
+  with simulated capacity. See [measured growth](#measured-workspace-growth)
+  for the separate Fargate results.
 - The built resource changes against `565089e` and the decoded notifier
   comparison match the first review checks below. The launcher now reads
   reader records and the publisher can check them in a transaction.
@@ -47,8 +181,8 @@ and `REQUIRE_AWS_EMULATOR=1`, the following checks passed without skips.
 | `make build` | 340,236 bytes. Against a clean build of `565089e`, nine resources added, eight modified, none removed, one parameter added and one output description changed. See [expected changes](runbook.md#inspect-and-deploy-the-combined-change). |
 | `node --test test/notifier.test.js` | 63 tests passed. |
 | `node --test test/webhook.test.js` | 41 tests passed. |
-| `node --test patched-runner/test/*.test.js` | 178 script tests. With simulated upstream inputs, both task archives contained the checked scripts and the version hash covered them. The local inputs predict `2.339.1-f8cc301d2627` for that release. Native builds and tests for this revision remain pending. |
-| `node --test test/volume-checkout.js` | Passed with checkout v6.1.0 and a local Git remote. The test controlled the mounted capacity seen by startup. A reader inherited 50 GiB. A 51 GiB request passed with 51 GiB and failed with exit 78 at 50 GiB. Actual EBS and filesystem growth remain unverified. |
+| `node --test patched-runner/test/*.test.js` | 178 script tests. With simulated upstream inputs, both task archives contained the checked scripts and the version hash covered them. The predicted `2.339.1-f8cc301d2627` matched the [native builds at `c32887d`](#checks-by-revision). |
+| `node --test test/volume-checkout.js` | Passed with checkout v6.1.0 and a local Git remote. The test simulated the mounted capacity seen by startup. A reader inherited 50 GiB. A 51 GiB request passed with 51 GiB and failed with exit 78 at 50 GiB. |
 
 The built `NotifierFunction` matched `565089e` byte for byte after
 removing exactly ` // GitHub allows for clock drift this way` (including
@@ -111,8 +245,8 @@ larger disks but measured the host's temporary filesystem.
   deferred cleanup and failed deletion.
   Similar IDs, unbound refusals, non-JSON lines and receipt values stayed
   out of the output. Tested the catalog projections with pending,
-  published, reader and missing rows. Live log delivery and filtering
-  remain to be checked.
+  published, reader and missing rows. These local tests simulated log
+  delivery and filtering.
 
 ### Earlier local recovery check
 
@@ -142,31 +276,7 @@ checkout test also passed.
   responses in both directions. Other parameters kept their previous
   values. The drain query against emulated DynamoDB found just the two
   unfinished attempts among five, then zero after they were removed.
-  No shared change set was created or executed.
-
-### Required live evidence
-
-Follow [Prove workspace reuse](runbook.md#prove-workspace-reuse). Record
-the reviewed and deployed revisions, native checks on both architectures,
-change set and code comparison, actual policy decisions, candidate and
-original and final runner versions. Fill this table from independent
-observations only.
-
-| Observation through the shared webhook, queue and deployed functions | x64 | arm64 |
-|---|---|---|
-| Existing patched runner proof and cold marker-only writer on candidate | Pending | Pending |
-| Durable pending receipt while the same job is still in progress | Pending | Pending |
-| Final GitHub success, completed encrypted snapshot and publication before push two | Pending | Pending |
-| 50 GiB writer to 51 GiB reader, verified requests, attached device sizes and measured growth in mounted capacity | Pending | Pending |
-| Fresh disk from that snapshot, restored bytes before and after private checkout v6, new commit, no OIDC or save, unchanged publication | Pending | Pending |
-
-Both artifact role routes and checksums, scoped canary reversion, resource
-inventory, cleanup, settings restoration and coordinator handoff remain
-pending. Record counts, outcomes, retained counters and unresolved gaps.
-If interrupted, record the effective save mode, drain and recovery outcome
-and follow-up for each proof history. Keep the original role proof's
-initial UTC time in the private #130 handoff.
-Keep private evidence and raw output out of this record.
+  The rehearsal used no shared change set.
 
 ---
 
@@ -485,8 +595,9 @@ and [measurement procedure](https://github.com/zeroae/ci-runner/blob/a3514cca718
 
 ### Scope of the prototype
 
-The [current checks](#workspace-reuse-on-default-branch-pushes) cover
-independent publication, recovery, reader protection and races locally.
+The [shared proof](#workspace-reuse-on-default-branch-pushes) demonstrated
+independent publication and restore. Recovery, reader protection and
+races were also exercised [locally](#earlier-automated-evidence-at-d1499ed).
 The prototype's timing, injected delays, fixed mappings and controller
 are outside the shared proof. Directory mappings, inheritance, explicit
 keys, waiting and retention controls remain [proposals](persistent-volumes.md#proposed-workspace-reuse)

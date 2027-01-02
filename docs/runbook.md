@@ -1442,10 +1442,14 @@ and raw output.
 
 ## Prove workspace reuse
 
-**Spec #123, awaiting combined review and a separate live turn.** This
-procedure grants no access. The earlier [private disk proof](#prove-a-private-workspace)
-and the [prototype](persistent-volume-proof.md#earlier-prototype-results)
-cannot establish reuse through this deployment.
+The [Spec #123 canary](persistent-volume-proof.md#workspace-reuse-on-default-branch-pushes)
+verified reuse on both architectures with the v2 candidate while #121
+stayed live. See the [cleanup record](persistent-volume-proof.md#first-scheduled-sweep).
+**Every proof requires combined review and its
+own scoped coordinator turn.** Neither this procedure nor a previous
+proof grants access. The earlier [private disk proof](#prove-a-private-workspace)
+and [prototype](persistent-volume-proof.md#earlier-prototype-results)
+covered different paths.
 
 ### Agree the scope and capture rollback state
 
@@ -1545,7 +1549,7 @@ the [previous schedule case](persistent-volume-proof.md#deployment-checks).
 Stop on any unexplained change, replacement, removal, expanded trust or
 unrelated update. Execute only the reviewed change set by ARN. Wait for
 `UPDATE_COMPLETE`. Reconcile a failed update or automatic rollback before
-continuing. Compare all seven functions' deployed `index.js` bytes with
+continuing. Compare all eight functions' deployed `index.js` bytes with
 their decoded `ZipFile` values as in [Proving a change live](#proving-a-change-live).
 Check environment values and actual identities, including the unchanged
 artifact broker role, against the build. Verify the table and index are

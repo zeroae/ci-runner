@@ -1695,7 +1695,8 @@ capacities and architectures use the [service job handoff](#a-service-job).
 8. `start.py` checks the real writable mount, runner ownership and mode
    `0700`. A fresh mount must be empty. On restore it checks filesystem
    size with `statvfs`, allowing the larger of 128 MiB or 1/256 of the
-   requested bytes for overhead. [Actual growth still needs proof](persistent-volume-proof.md#required-live-evidence).
+   requested bytes for overhead. See the [mounted capacity measurements](persistent-volume-proof.md#measured-workspace-growth)
+   on x64 and arm64.
    It rejects special files, unreadable directories, linked Git metadata
    and unsafe links before use. On repository rename it can rewrite the
    previous default HTTPS origin without following config includes.

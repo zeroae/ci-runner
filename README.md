@@ -197,10 +197,15 @@ Omit `SIZE` for 50 GiB on a cold start or the saved size on restore.
 You can grow a disk up to the stack limit (initially 200 GiB). To shrink,
 start a new history by changing the marker's service ID.
 
-**Reuse across pushes** needs the Spec #123 stack and patched runner.
-[Live proof is pending](docs/persistent-volume-proof.md). On a verified
-push to the private repo's default branch, the marker alone restores the
-last published workspace and requests a save. Give writers `id-token: write`.
+**Reuse across pushes** needs the deployed Spec #123 stack and a matching
+v2 patched runner. The [canary proof](docs/persistent-volume-proof.md#workspace-reuse-on-default-branch-pushes)
+verified reuse on x64 and arm64 with the v2 candidate. The #121 build
+stayed live during the proof. It requires `SAVE: 'false'` for a fresh
+private disk and cannot restore or save.
+
+On a verified push to the private repo's default branch, the v2 runner
+uses the marker alone to restore the last published workspace and
+request a save. Give writers `id-token: write`.
 A reader with `SAVE: 'false'` can still restore and modify its own copy.
 A receipt means the save is pending. Only successful jobs with a completed
 snapshot can publish. Be prepared to build from empty and keep secrets
