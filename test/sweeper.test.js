@@ -273,9 +273,11 @@ test('a registration minted in the last 20 minutes is left alone, even with no i
     runner(22, 'ci-runner-hand-20261112115959'), // 1 s old: kept
     runner(23, 'ci-runner-20261112114001-982'),  // just under 20 min old: kept
     runner(24, 'ci-runner-20261112113959-983'),  // just over: removed
+    runner(25, 'ci-runner-20269912000000-984'),  // no such month: no grace
+    runner(26, 'ci-runner-hand-20261112116000'), // no such minute
   ]);
   await createHandler({ ec2: fakeEc2([]), secret: app, fetch: gh.fetch, now: () => NOW, env })({});
-  assert.deepEqual(gh.deleted, [21, 24]);
+  assert.deepEqual(gh.deleted, [21, 24, 25, 26]);
 });
 
 test('pages through a group with more than 100 runners', async () => {

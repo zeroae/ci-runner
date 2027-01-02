@@ -160,7 +160,6 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
     const stamp = new RegExp(`^${env.STACK_NAME}-(\\d{14})-\\d+$`).exec(runner)?.[1];
     if (!stamp) return;
     const start = minted(stamp);
-    if (new Date(start).toISOString().replace(/\D/g, '').slice(0, 14) !== stamp) return;
     if (start <= new Date(volume.CreateTime).getTime()) return runner;
   }
 
@@ -243,7 +242,10 @@ function createHandler({ ec2, ecs, cloudformation, secret, fetch, now, env, log 
 
   function minted(name) {
     const m = STAMP.exec(name);
-    return m ? Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6]) : undefined;
+    if (!m) return;
+    const time = Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6]);
+    // Date.UTC rolls impossible months, days and times into later dates.
+    if (new Date(time).toISOString().replace(/\D/g, '').slice(0, 14) === m.slice(1).join('')) return time;
   }
 
   async function sweepRunners(token, runners, instances, tasks, end) {
