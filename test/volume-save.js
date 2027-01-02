@@ -29,10 +29,11 @@ function volumeBroker(t, { snapshots = [], diskId = 'vol-0123456789abcdef0' } = 
     details: [{ name: 'volumeName', value: name }, { name: 'volumeId', value: disk.VolumeId }],
   }];
   const ec2 = {
-    async describeSnapshots({ OwnerIds, Filters }) {
+    async describeSnapshots({ OwnerIds, Filters = [], SnapshotIds }) {
       assert.deepEqual(OwnerIds, ['self']);
-      const found = snapshots.filter((s) => s.OwnerId === env.ACCOUNT_ID && Filters.every(({ Name, Values }) =>
-        s.Tags.some(({ Key, Value }) => Name === 'tag:' + Key && Values.includes(Value))));
+      const found = snapshots.filter((s) => s.OwnerId === env.ACCOUNT_ID && (!SnapshotIds || SnapshotIds.includes(s.SnapshotId))
+        && Filters.every(({ Name, Values }) =>
+          s.Tags.some(({ Key, Value }) => Name === 'tag:' + Key && Values.includes(Value))));
       return { Snapshots: structuredClone(found) };
     },
     async createSnapshot({ VolumeId, TagSpecifications }) {

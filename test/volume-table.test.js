@@ -26,7 +26,7 @@ const decode = (v) => v.NULL ? null : v.N ? Number(v.N) : v.M ? mapValues(v.M, d
 
 function encodeItem(input) {
   const wire = { ...input };
-  for (const name of ['Key', 'Item', 'ExpressionAttributeValues']) {
+  for (const name of ['Key', 'Item', 'ExpressionAttributeValues', 'ExclusiveStartKey']) {
     if (wire[name]) wire[name] = mapValues(wire[name], encode);
   }
   return wire;
@@ -38,13 +38,24 @@ async function tableFor(t) {
   t.after(() => aws.stop());
   const template = build(path.join(__dirname, '..', 'template.yaml'));
   const table = template.split(/^  VolumeTable:$/m)[1].split(/^  \S/m)[0];
+  const [base, index] = table.split('GlobalSecondaryIndexes:');
+  const keys = (s) => [...s.matchAll(/AttributeName: (\w+), KeyType: (\w+)/g)].map(([, AttributeName, KeyType]) => ({ AttributeName, KeyType }));
   await aws.dynamodb('CreateTable', {
     TableName, BillingMode: table.match(/BillingMode: (\S+)/)[1],
     AttributeDefinitions: [...table.matchAll(/AttributeName: (\w+), AttributeType: (\w)/g)].map(([, AttributeName, AttributeType]) => ({ AttributeName, AttributeType })),
-    KeySchema: [...table.matchAll(/AttributeName: (\w+), KeyType: (\w+)/g)].map(([, AttributeName, KeyType]) => ({ AttributeName, KeyType })),
+    KeySchema: keys(base),
+    GlobalSecondaryIndexes: [{
+      IndexName: index.match(/IndexName: (\S+)/)[1], KeySchema: keys(index),
+      Projection: { ProjectionType: index.match(/ProjectionType: (\w+)/)[1] },
+    }],
   });
   while ((await aws.dynamodb('DescribeTable', { TableName })).Table.TableStatus !== 'ACTIVE') await new Promise((r) => setTimeout(r, 20));
   return {
+    async query(input) {
+      const page = await aws.dynamodb('Query', encodeItem(input));
+      return { Items: page.Items.map((item) => mapValues(item, decode)),
+        LastEvaluatedKey: page.LastEvaluatedKey && mapValues(page.LastEvaluatedKey, decode) };
+    },
     async get({ Key, ...input }) {
       const { Item } = await aws.dynamodb('GetItem', { ...input, Key: mapValues(Key, encode) });
       return { Item: Item && mapValues(Item, decode) };
@@ -77,8 +88,8 @@ test('the catalog accepts one runner and a consistent lookup by signed attempt r
   assert.equal(matchesJob(row, stale.github.job), false);
   assert.equal(await readVolume(catalog, TableName, attemptKey({ ...claims, run_attempt: '1' })), undefined);
 
-  await t.test('a concurrent change fences the save, and a receipt makes both keys readable together', async () => {
-    const { handler, request, snapshots } = volumeBroker(winner);
+  await t.test('a concurrent change fences the save, and a receipt makes both keys readable together', async (t) => {
+    const { handler, request, snapshots, deps } = volumeBroker(winner);
     const active = { ...row, save: true };
     const { update } = catalog;
     for (const change of [{ runner_id: 78 }, { runner_name: 'replacement' }, { task: 'replacement' }, { revision: 3 }, { state: 'ended' }]) {
@@ -99,6 +110,21 @@ test('the catalog accepts one runner and a consistent lookup by signed attempt r
     assert.equal(saved.snapshot, 'snap-1');
     assert.deepEqual((await readVolume(catalog, TableName, 'pending/' + row.destination)).attempts, new Set([row.pk]));
     assert.equal(await readVolume(catalog, TableName, row.destination), undefined);
+    await t.test('the scheduled publisher discovers the receipt and makes the completed disk readable exactly once', async () => {
+      Object.assign(winner.github.job, { status: 'completed', conclusion: 'success' });
+      snapshots[0].State = 'completed';
+      const publish = require('../functions/volume-publisher.js').createHandler(deps);
+      await publish();
+      await publish();
+      const head = await readVolume(catalog, TableName, row.destination);
+      assert.equal(head?.generation, 1);
+      assert.equal(head.snapshot, 'snap-1');
+      assert.equal(head.sizeInGiB, 50);
+      assert.equal(head.repo, 'zeroae/app');
+      assert.equal(head.expiresAt, winner.now() + 7 * 86400e3);
+      assert.equal((await readVolume(catalog, TableName, row.pk)).state, 'published');
+      assert.equal((await readVolume(catalog, TableName, 'pending/' + row.destination))?.attempts, undefined);
+    });
   });
 });
 
@@ -130,4 +156,51 @@ test('a selection transaction adds just this launch to the readers and cannot ra
   assert.equal(next.ecs.requests.length, 1, JSON.stringify(next.logs));
   assert.equal(next.ecs.requests[0].volumeConfigurations[0].managedEBSVolume.snapshotId, undefined);
   assert.deepEqual(await readGuard(), { pk: 'readers/' + snapshot, retiring: true });
+});
+
+test('publication compares the launch generation and removes just the resolved writer, even after a lost reply', { skip }, async (t) => {
+  const catalog = await tableFor(t);
+  const seed = volumeJob({ catalog });
+  await seed.launch();
+  const read = (pk) => readVolume(catalog, TableName, pk);
+  const { destination } = await read('attempt/123/444/2/987');
+  const previous = { pk: destination, generation: 7, snapshot: 'snap-old', sizeInGiB: 60, expiresAt: seed.now() + 86400e3 };
+  await catalog.put({ TableName, Item: previous });
+  const snapshots = [];
+  const writers = [];
+  for (const n of [1, 2]) {
+    const launch = volumeJob({ catalog, job: 555 + n, check: 987 + n, runner: 77 + n });
+    launch.ec2.snapshots.set('snap-old', { SnapshotId: 'snap-old', VolumeSize: 60, State: 'completed', Encrypted: true });
+    await launch.launch();
+    const broker = volumeBroker(launch, { snapshots, diskId: 'vol-' + n });
+    const active = await read(broker.attempt);
+    assert.equal(active.source.snapshot, 'snap-old');
+    await catalog.put({ TableName, Item: { ...active, save: true } });
+    assert.equal((await broker.handler(broker.request())).state, 'pending');
+    Object.assign(launch.github.job, { status: 'completed', conclusion: 'success' });
+    writers.push(broker);
+  }
+  const [slow, fast] = writers;
+  const { transactWrite } = catalog;
+  // The first reply is lost. The same conditional commit cannot apply twice.
+  catalog.transactWrite = async (input) => {
+    await transactWrite(input);
+    return transactWrite(input);
+  };
+  const { createHandler } = require('../functions/volume-publisher.js');
+  snapshots[1].State = 'completed';
+  await createHandler(fast.deps)();
+  const winner = await read(destination);
+  assert.equal(winner.generation, 8, JSON.stringify(fast.logs));
+  assert.equal(winner.snapshot, 'snap-2');
+  assert.equal(winner.sizeInGiB, 60);
+  assert.deepEqual((await read('pending/' + destination)).attempts, new Set([slow.attempt]));
+  assert.equal((await read(fast.attempt)).state, 'published');
+  assert.ok(fast.logs.some((l) => l.state === 'published' && l.generation === 8));
+  catalog.transactWrite = transactWrite;
+  snapshots[0].State = 'completed';
+  await createHandler(slow.deps)();
+  assert.equal((await read(slow.attempt)).state, 'abandoned');
+  assert.equal((await read('pending/' + destination))?.attempts, undefined);
+  assert.deepEqual(await read(destination), winner);
 });

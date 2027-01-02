@@ -1,5 +1,13 @@
 'use strict';
-const { readVolume } = require('./volumes.js');
+const { attemptKey, readVolume } = require('./volumes.js');
+
+function isWriter(row, attempt) {
+  return row?.pk === attempt && attemptKey(row) === attempt
+    && row.eligible === true && row.save === true && row.destination?.startsWith(`history/${row.repository_id}/`)
+    && row.event_name === 'push' && row.default_branch && row.ref === 'refs/heads/' + row.default_branch
+    && row.task && row.runner_id && row.runner_name && row.family;
+}
+
 // The claim freezes the launcher's binding. A pending save changes neither
 // the observed generation on the attempt nor the published history.
 function snapshotTags(stack, row) {
@@ -8,6 +16,14 @@ function snapshotTags(stack, row) {
     { Key: 'ci-runner:runner', Value: row.runner_name }, { Key: 'ci-runner:attempt', Value: row.pk },
     { Key: 'ci-runner:claim', Value: row.claim },
   ];
+}
+
+function ownedSnapshot(env, row, snapshot) {
+  return snapshot?.SnapshotId && snapshot.VolumeId === row.disk && snapshot.OwnerId === env.ACCOUNT_ID
+    && snapshot.Encrypted === true && snapshotTags(env.STACK_NAME, row).every(({ Key, Value }) => {
+      const tags = snapshot.Tags?.filter((tag) => tag.Key === Key);
+      return tags?.length === 1 && tags[0].Value === Value;
+    });
 }
 
 function createSaves({ env, catalog, ec2, randomUUID, now, sleep }) {
@@ -57,9 +73,7 @@ function createSaves({ env, catalog, ec2, randomUUID, now, sleep }) {
       }
       NextToken = page.NextToken;
     } while (NextToken);
-    if (!snapshot?.SnapshotId || snapshot.VolumeId !== row.disk || snapshot.OwnerId !== env.ACCOUNT_ID
-      || snapshot.Encrypted !== true || !snapshotTags(env.STACK_NAME, row).every(({ Key, Value }) =>
-        snapshot.Tags?.some((tag) => tag.Key === Key && tag.Value === Value))) return row;
+    if (!ownedSnapshot(env, row, snapshot)) return row;
     return pending(row, snapshot.SnapshotId);
   }
 
@@ -117,4 +131,4 @@ function createSaves({ env, catalog, ec2, randomUUID, now, sleep }) {
   return { save, follow, recover };
 }
 
-module.exports = { createSaves };
+module.exports = { createSaves, isWriter, ownedSnapshot };

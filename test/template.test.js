@@ -267,7 +267,7 @@ test('the launcher can check histories and write only attempts and reader protec
     ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["readers/*"]'],
   ]);
-  assert.equal(built.match(/!GetAtt VolumeTable\.Arn/g).length, 8);
+  assert.equal(built.match(/!GetAtt VolumeTable\.Arn/g).length, 11);
 });
 
 // Service jobs (#78).
@@ -540,5 +540,34 @@ test('only the volume broker role can claim and register a workspace save, with 
       'ec2:ResourceTag/ci-runner:purpose: workspace', 'StringLike:', 'ec2:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"'],
     ['Allow', 'Action: ec2:CreateSnapshot', snapshot, 'Condition:', 'StringEquals:', ...tags],
     ['Allow', 'Action: ec2:CreateTags', snapshot, 'Condition:', 'StringEquals:', 'ec2:CreateAction: CreateSnapshot', ...tags],
+  ]);
+});
+
+test('only the schedule invokes the volume publisher and it can resolve saves without controlling tasks or snapshots', () => {
+  const fn = resource('VolumePublisherFunction', built);
+  assert.match(fn, /FunctionName: !Sub "\$\{AWS::StackName\}-volume-publisher"\n/);
+  assert.match(fn, /Role: !GetAtt VolumePublisherRole\.Arn\n/);
+  assert.match(fn, /LogGroup: !Ref VolumePublisherLogGroup\n/);
+  assert.match(fn, /SECRET_ARN: !Ref AppSecret\n/);
+  assert.match(fn, /ACCOUNT_ID: !Ref AWS::AccountId\n/);
+  assert.match(fn, /STACK_NAME: !Ref AWS::StackName\n/);
+  assert.match(fn, /VOLUME_TABLE: !Ref VolumeTable\n/);
+  assert.match(resource('VolumePublisherSchedule', built), /Type: AWS::Events::Rule\n[^]*ScheduleExpression: rate\(1 minute\)\n +Targets:\n +- Id: publisher\n +Arn: !GetAtt VolumePublisherFunction\.Arn\n/);
+  assert.match(resource('VolumePublisherPermission', built), /Type: AWS::Lambda::Permission\n +Properties:\n +FunctionName: !Ref VolumePublisherFunction\n +Action: lambda:InvokeFunction\n +Principal: events.amazonaws.com\n +SourceArn: !GetAtt VolumePublisherSchedule\.Arn\n/);
+  assert.equal(built.match(/(?:!Ref|!GetAtt) VolumePublisherFunction\b/g).length, 2);
+  const role = resource('VolumePublisherRole', built);
+  assert.doesNotMatch(role, /ManagedPolicyArns/);
+  assert.match(role, /Principal: \{ Service: lambda\.amazonaws\.com \}/);
+  assert.deepEqual(statements(role).map((s) => s.trim().split(/\n +/)), [
+    ['Allow', 'Action: [logs:CreateLogStream, logs:PutLogEvents]', 'Resource: !GetAtt VolumePublisherLogGroup.Arn'],
+    ['Allow', 'Action: secretsmanager:GetSecretValue', 'Resource: !Ref AppSecret'],
+    ['Allow', 'Action: dynamodb:Query', 'Resource:', '- !GetAtt VolumeTable.Arn', '- !Sub "${VolumeTable.Arn}/index/by-state"',
+      'Condition:', 'ForAllValues:StringEquals:', 'dynamodb:LeadingKeys: ["pending", "claiming"]'],
+    ['Allow', 'Action: dynamodb:GetItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "history/*"]'],
+    ['Allow', 'Action: dynamodb:UpdateItem', 'Resource: !GetAtt VolumeTable.Arn',
+      'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "history/*"]',
+      'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
+    ['Allow', 'Action: ec2:DescribeSnapshots', 'Resource: "*"'],
   ]);
 });

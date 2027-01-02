@@ -25,6 +25,15 @@ function fakeCatalog() {
   const reads = [];
   return {
     items, reads,
+    async query({ TableName, IndexName, ExpressionAttributeValues: v, Limit, ExclusiveStartKey }) {
+      assert.equal(TableName, env.VOLUME_TABLE);
+      assert.equal(IndexName, 'by-state');
+      const rows = [...items.values()].filter(({ state, pk }) =>
+        state === v[':state'] && (!ExclusiveStartKey || pk > ExclusiveStartKey.pk));
+      rows.sort((a, b) => a.pk < b.pk ? -1 : 1);
+      const Items = rows.slice(0, Limit).map(({ pk, state }) => ({ pk, state }));
+      return { Items, ...(rows.length > Limit && { LastEvaluatedKey: Items.at(-1) }) };
+    },
     async get({ TableName, Key, ConsistentRead }) {
       assert.equal(TableName, env.VOLUME_TABLE);
       assert.equal(ConsistentRead, true);
@@ -71,9 +80,30 @@ function fakeCatalog() {
         items.set(put.Item.pk, structuredClone(put.Item));
         return;
       }
-      const [{ Update: attempt }, { Update: index }] = TransactItems;
+      const [{ Update: attempt }, { Update: index } = {}] = TransactItems;
       const row = items.get(attempt.Key.pk);
       const v = attempt.ExpressionAttributeValues;
+      if (v[':result']) {
+        const history = TransactItems[2]?.Update;
+        const conflict = () => Object.assign(new Error('transaction cancelled'), { name: 'TransactionCanceledException' });
+        if (row?.state !== v[':from'] || row.claim !== v[':claim'] || row.snapshot !== v[':snapshot']) throw conflict();
+        if (history) {
+          const values = history.ExpressionAttributeValues;
+          const head = items.get(history.Key.pk);
+          if (Object.hasOwn(values, ':previous') ? head?.generation !== values[':previous'] : head) throw conflict();
+          items.set(history.Key.pk, {
+            ...history.Key, generation: values[':next'], snapshot: values[':snapshot'], sizeInGiB: values[':size'],
+            repo: values[':repo'], expiresAt: values[':expiry'],
+          });
+        }
+        if (index) {
+          const pending = items.get(index.Key.pk);
+          for (const pk of index.ExpressionAttributeValues[':attempts']) pending.attempts.delete(pk);
+          if (!pending.attempts.size) delete pending.attempts;
+        }
+        items.set(row.pk, { ...row, state: v[':result'] });
+        return;
+      }
       if (row?.state !== v[':claiming'] || row.claim !== v[':claim'] || row.snapshot) throw new Error('transaction cancelled');
       const pk = index.Key.pk;
       const attempts = new Set(items.get(pk)?.attempts);

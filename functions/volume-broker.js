@@ -1,15 +1,12 @@
 'use strict';
 const { createJobReader } = require('./volume-github.js');
-const { createSaves } = require('./volume-save.js');
+const { createSaves, isWriter } = require('./volume-save.js');
 const { createVerifier } = require('./oidc.js');
 const { attemptKey, readVolume } = require('./volumes.js');
 
 function eligible(row, claims, attempt) {
-  return row?.pk === attempt && attemptKey(row) === attempt && row.repo === claims.repository
-    && row.eligible === true && row.save === true && row.destination?.startsWith(`history/${row.repository_id}/`)
-    && row.event_name === 'push' && claims.event_name === 'push' && row.default_branch
-    && row.ref === 'refs/heads/' + row.default_branch && claims.ref === row.ref && claims.sha === row.head_sha
-    && row.task && row.runner_id && row.runner_name && row.family;
+  return isWriter(row, attempt) && row.repo === claims.repository && claims.event_name === 'push'
+    && claims.ref === row.ref && claims.sha === row.head_sha;
 }
 
 function unique(entries, key, value, name) {

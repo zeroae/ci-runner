@@ -202,8 +202,14 @@ Resources:
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
         - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: state, AttributeType: S }
       KeySchema:
         - { AttributeName: pk, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: by-state
+          KeySchema:
+            - { AttributeName: state, KeyType: HASH }
+          Projection: { ProjectionType: KEYS_ONLY }
 
   # --- webhook: verify, label contract, fence 3, enqueue ----------------------
   WebhookLogGroup:
@@ -1438,6 +1444,101 @@ Resources:
       Code:
         ZipFile: |
           //@inline functions/volume-broker.js
+
+  # GitHub and EC2 can finish in either order, long after the runner exits.
+  VolumePublisherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-volume-publisher"
+      RetentionInDays: !Ref LogRetentionDays
+
+  VolumePublisherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # Leave room for a 36-character stack name within IAM's 64 characters.
+      RoleName: !Sub "PowerUserPB-${AWS::StackName}-volume-publish"
+      PermissionsBoundary: arn:aws:iam::aws:policy/PowerUserAccess
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "PowerUserPB-${AWS::StackName}-volume-publish"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt VolumePublisherLogGroup.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecret
+              - Effect: Allow
+                Action: dynamodb:Query
+                Resource:
+                  - !GetAtt VolumeTable.Arn
+                  - !Sub "${VolumeTable.Arn}/index/by-state"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys: ["pending", "claiming"]
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "history/*"]
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VolumeTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "history/*"]
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: ["TransactWriteItems"]
+              - Effect: Allow
+                Action: ec2:DescribeSnapshots
+                Resource: "*"
+
+  VolumePublisherFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-volume-publisher"
+      Description: Recovers interrupted saves and publishes the first completed snapshot from a successful job.
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt VolumePublisherRole.Arn
+      Timeout: 60
+      MemorySize: 512
+      LoggingConfig:
+        LogGroup: !Ref VolumePublisherLogGroup
+      Environment:
+        Variables:
+          STACK_NAME: !Ref AWS::StackName
+          ACCOUNT_ID: !Ref AWS::AccountId
+          SECRET_ARN: !Ref AppSecret
+          VOLUME_TABLE: !Ref VolumeTable
+      Code:
+        ZipFile: |
+          //@inline functions/volume-publisher.js
+
+  VolumePublisherSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-volume-publisher"
+      ScheduleExpression: rate(1 minute)
+      Targets:
+        - Id: publisher
+          Arn: !GetAtt VolumePublisherFunction.Arn
+
+  VolumePublisherPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref VolumePublisherFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt VolumePublisherSchedule.Arn
 
   # Keep this role for pinned actions, queued jobs and reruns during the
   # migration to BrokerInvokerRole (CODING_STANDARDS.md, IAM).
