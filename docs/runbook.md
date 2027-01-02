@@ -121,7 +121,8 @@ prints its size and fails at the limit).
 
 The live stack runs whatever branch was deployed last, for every consumer
 repo. Whoever deploys a branch owns the stack until they report back.
-For a disk change also follow [Prove a private workspace](#prove-a-private-workspace).
+For Spec #123 also follow [Prove workspace reuse](#prove-workspace-reuse).
+For the earlier empty-disk release see [Prove a private workspace](#prove-a-private-workspace).
 
 - **One prover at a time.** Agree who holds the stack before deploying, and hold
   the patched runner's updates (see "Keep the patched runner up to date").
@@ -592,49 +593,39 @@ while the old one remains.
 
 ## Try the broker invoker role and roll back
 
-Confirm your turn and scope with the milestone coordinator and follow
-[Proving a change live](#proving-a-change-live). If the stack already has
-`BrokerInvokerRole`, skip to reading the outputs below.
-
-For the initial rollout, `make deploy` executes the change set immediately.
-To review it first, run `make test build` and use
-the `$AWS cloudformation deploy` command in
-[Deploy and update the stack](#deploy-and-update-the-stack) with
-[`--no-execute-changeset`](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/deploy.html)
-in place of the entire `--parameter-overrides` line.
-
-Execute the reviewed change set only if it adds just `BrokerInvokerRole`.
-Stop if it changes `ArtifactRole`, the [artifact broker](stack.md#the-artifact-store)
-or its execution role. After deployment, read the two ARNs and the broker
-name locally.
+Follow [Proving a change live](#proving-a-change-live) in the agreed
+scope. Read the two ARNs and broker name locally.
 
 ```bash
 make -s outputs | awk '$1 == "ArtifactRoleArn" || $1 == "BrokerInvokerRoleArn" || $1 == "ArtifactBrokerFunctionName"'
 ```
 
-Both actions at v1.0.0 default to the original `ArtifactRoleArn` and
-`ArtifactBrokerFunctionName` of the live `ci-runner` stack. Leave the broker
-name and region at their defaults throughout. In the private canary repo,
-put the workflow below in `.github/workflows/` on a throwaway branch named
-`prove-broker-role`. Push once per row, in order, so each transfer has a
-fresh run ID and can use the same file name.
+Both actions at `v1` use the broker invoker role by default since
+[v1.1.0](https://github.com/zeroae/actions/releases/tag/v1.1.0) (#129).
+Verify the resolved revisions and both effective inputs. Keep the region
+and function name at their defaults on this stack.
+
+For a standalone artifact proof use a unique approved temporary branch
+and workflow in the private canary. Replace the example branch filter.
+For [workspace reuse](#prove-workspace-reuse) put just the two jobs
+under `jobs` in the scoped workflow, keeping its push filters. Add
+the workflow-level `env` only for the override. Use fresh runs.
 
 | Run | What to put in the workflow below |
 |---|---|
-| Defaults | Omit the top-level `env` and both `role-arn` lines. |
-| Opt in | Include both `role-arn` lines and set `ARTIFACT_ROLE_ARN` to the value of `BrokerInvokerRoleArn`. |
-| Roll back | Set `ARTIFACT_ROLE_ARN` to the value of `ArtifactRoleArn` so both actions explicitly use the old ARN, even if the opt-in failed. |
+| Current defaults | Omit the top-level `env` and both `role-arn` lines. |
+| Roll back | Include both `role-arn` lines and set `ARTIFACT_ROLE_ARN` to the value of `ArtifactRoleArn`. |
 
 ```yaml
 on:
   push:
     branches: [prove-broker-role]
-permissions:
-  id-token: write
 env:
   ARTIFACT_ROLE_ARN: "<paste the selected ARN here>"
 jobs:
   upload:
+    permissions:
+      id-token: write
     runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-upload-${{ strategy.job-index }}"]
     outputs:
       sha256: ${{ steps.file.outputs.sha256 }}
@@ -643,16 +634,18 @@ jobs:
         run: |
           echo 'broker migration' > scratch.txt
           echo "sha256=$(sha256sum scratch.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: zeroae/actions/upload-artifact@v1.0.0
+      - uses: zeroae/actions/upload-artifact@v1
         with:
           name: scratch.txt
           path: scratch.txt
           role-arn: ${{ env.ARTIFACT_ROLE_ARN }}
   download:
+    permissions:
+      id-token: write
     needs: upload
     runs-on: [self-hosted, ci-fargate, ci-cpu-2, x64, "ci-job-${{ github.run_id }}-${{ github.run_attempt }}-download-${{ strategy.job-index }}"]
     steps:
-      - uses: zeroae/actions/download-artifact@v1.0.0
+      - uses: zeroae/actions/download-artifact@v1
         with:
           name: scratch.txt
           role-arn: ${{ env.ARTIFACT_ROLE_ARN }}
@@ -661,68 +654,138 @@ jobs:
         run: printf '%s  scratch.txt\n' "$EXPECTED" | sha256sum --check
 ```
 
-For each run, record the role selection from the table, numeric run ID,
-attempt and checksum result (`scratch.txt: OK` on success). All three must
-match. Keep private repo names, run links, credentials, tokens and presigned
-URLs out of the record. Clean up the temporary branch, restore any settings
-you changed and report the deployed revision and stack handoff to the
-coordinator. Keep the original role and output for pinned callers, queued
-jobs and reruns.
+For each run, privately record the run and attempt, both action
+revisions, effective role, upload and downstream download grants,
+and checksum result. Match both STS assumptions to the jobs and step
+times in CloudTrail. The broker grant alone does not identify the
+invoking role. If a transfer fails, preserve the failure evidence and
+still check the rollback route. Delete only verified proof objects by
+exact key when authorized, otherwise track their seven-day expiry.
+Remove any standalone proof branch and workflow you created. Report
+gaps to the coordinator without private names, links or credentials.
 
 ## Proposed broker role migration
 
-The stack now exposes both role ARNs. The
-[artifact canary](https://github.com/zeroae/ci-runner/pull/137)
-verified the defaults, opt-in and rollback. Both roles can invoke only
-the artifact broker. The [shared role proposal](adr/0000-004-shared-broker-invoker-role.md)
-has three steps left. Follow [Proving a change live](#proving-a-change-live)
-for each rollout.
+[The original compatibility proof](https://github.com/zeroae/ci-runner/pull/137)
+covered `v1.0.0` defaults (artifact role), opt-in and rollback.
+[#129](https://github.com/zeroae/ci-runner/issues/129) shipped both new
+defaults. Immutable older pins still select their original code. See
+[upgrading both actions](https://github.com/zeroae/actions/blob/v1.1.0/README.md#upgrading-both-actions)
+for explicit and inherited overrides and custom stacks.
 
-1. **Add the volume broker.** With owner review, extend only
-   `BrokerInvokerRole` to invoke the two named brokers. Keep `ArtifactRole`
-   limited to the artifact broker. Leave both ARN outputs and
-   `ArtifactBrokerFunctionName` unchanged. Update the
-   [IAM rule](../CODING_STANDARDS.md#iam) and [template tests](../test/template.test.js)
-   together. Check that neither role grants storage access or attaches
-   to runner tasks or instances.
-2. **Migrate callers.** Repeat the [checksum and rollback checks](#try-the-broker-invoker-role-and-roll-back).
-   Release both actions in
-   [zeroae/actions](https://github.com/zeroae/actions) with the new default,
-   test the moving v1 tag and update consumers pinned to versions, commits
-   or explicit old ARNs. Include reusable workflows. During the overlap,
-   roll back an artifact regression by setting both actions' `role-arn`
-   to `ArtifactRoleArn`'s value and repeating the checksum test.
-3. **Retire the old role.** Check for remaining callers and old role
-   sessions. Let queued jobs drain and account for GitHub's
-   [30-day rerun window](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
-   from the last affected initial run. A quiet day alone is insufficient.
-   Remove the old role and output in a separate rollout, restore the
-   single-role rule and tests, and repeat the artifact and volume proofs.
+Spec #123 extends only `BrokerInvokerRole` to the volume broker. Keep
+`ArtifactRole` artifact-only. Preserve both outputs, broker name and
+trust. During the overlap, an artifact caller can roll back with the
+original ARN on both actions. Workspace saves need the new role.
 
-### Diagnose a missing volume save
+**Retirement is separate** (#130). Check version and commit pins,
+reusable workflows, explicit ARNs, dormant callers, queued and active
+jobs and old sessions. Account for the
+[30-day rerun window](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+from the last affected initial run. A quiet log interval is insufficient.
+Unresolved coverage or timing blocks retirement. Removing the old role
+and output needs its own owner-approved rollout. The
+[shared role decision](adr/0000-004-shared-broker-invoker-role.md)
+remains Proposed.
 
-For the proposed [volume lifecycle](stack.md#proposed-persistent-volumes-on-fargate),
-start with the **producing** job. Set `REPO` to `owner/repo` and `JOB_ID` to
-the numeric job ID from its GitHub URL. Use the [AWS command](#runbook)
-above for the second query, once you have the snapshot ID for that attempt.
+## Diagnose a missing volume save
+
+Start with the **writer**, then repeat for the reader. In a private
+Bash session set `REPO` to `owner/repo` and `JOB_ID` to the numeric
+workflow job ID from GitHub. Use [the stack's AWS command](#runbook).
+Keep tracing off. Derive the check-run ID separately from the job's
+`check_run_url`. Reruns and matrix jobs need their own lookup.
+
+The first two log queries match the workflow job. The other three use
+the full [attempt key](stack.md#saving-and-publishing-a-workspace).
+The server filter narrows the search. `jq` checks exact equality and
+prints only event time (epoch ms), component, outcome, reason code and
+published generation. Keep the keys, receipts, URLs and raw events private.
 
 ```bash
-gh api "repos/$REPO/actions/jobs/$JOB_ID" \
-  --jq '{run_id,run_attempt,check_run_url,runner_id,status,conclusion}'
-$AWS ec2 describe-snapshots --snapshot-ids "$SNAPSHOT_ID" \
-  --query 'Snapshots[].{State:State,Started:StartTime,Progress:Progress,SizeGiB:VolumeSize}'
+set -euo pipefail
+REPO_ID=$(gh api "repos/$REPO" --jq .id)
+JOB=$(gh api "repos/$REPO/actions/jobs/$JOB_ID")
+ATTEMPT=$(jq -er --arg repo "$REPO_ID" --arg id "$JOB_ID" '
+  select((.id | tostring) == $id)
+  | [.run_id, .run_attempt, (.check_run_url | split("/") | last)]
+  | [$repo] + map(tostring)
+  | select(all(.[]; test("^[1-9][0-9]*$")))
+  | "attempt/" + join("/")' <<<"$JOB")
+jq '{status, conclusion}' <<<"$JOB"
+SINCE=$(( ($(date +%s) - 86400) * 1000 ))
+for group in webhook launcher volume-broker volume-publisher sweeper; do
+  case "$group" in
+    webhook|launcher) key=$JOB_ID ;;
+    *) key=$ATTEMPT ;;
+  esac
+  $AWS logs filter-log-events --log-group-name "/aws/lambda/ci-runner-$group" \
+    --start-time "$SINCE" --filter-pattern "\"$key\"" --output json |
+    jq -r --arg group "$group" --arg job "$JOB_ID" --arg attempt "$ATTEMPT" '
+      .events[] | .timestamp as $time
+      | (.message | capture("(?<body>\\{.*\\})\\s*$").body | fromjson?)
+      | if $group == "webhook" or $group == "launcher" then
+          select((.job_id | tostring) == $job)
+          | select(.enqueued or .handoff)
+          | [if .enqueued then "enqueued" else .handoff end,
+             if .volumeCleanupPending then "cleanup_pending" else "-" end, "-"]
+        else
+          select(.attempt == $attempt)
+          | [.state // "refused", .refused // .reason // "-", .generation // "-"]
+        end
+      | [$time, $group] + . | @tsv'
+done | sort -n
 ```
 
-| Observation | What to check |
-|---|---|
-| Setup failed | Look for overlapping or unsupported paths, a size smaller than the restored snapshot, missing required `id-token: write` or a wait deadline. |
-| No save requested | Check `SAVE`, [event eligibility](adr/0000-002-persistent-volume-inheritance.md#which-generation-a-job-can-inherit) and the producing attempt's result. Failed, cancelled and reclaimed jobs cannot publish. |
-| A successful job has no new generation | Look for snapshot request or creation warnings, a concurrent winner, or 100 active retained volumes at the default repository limit. A completed snapshot still needs GitHub success and an unchanged destination generation. |
-| Next job used older files | Compare the repository, key, branch or PR, architecture and sharing setting. A pending save can be skipped unless the reader set `WAIT_FOR_SNAPSHOT`. A terminal failure leaves the last good generation available. Check expiry and eviction too. |
-| Files disappeared during checkout | Compare the [two checks](persistent-volumes.md#try-two-builds) and inspect the checkout path. Checkout can remove a link even when cleaning is disabled. |
+Increase the one-day window to cover delayed cleanup. Allow for log
+delivery and retention. Missing logs alone prove nothing. For a launcher
+failure check the setup message privately. For an opted-out reader expect
+no broker invocation. An unverified default branch history, missing
+cleanup, or a failed flush can also skip the call. Check the job's
+workspace warning. A refusal before token and ID verification has no
+attempt key and cannot be attributed from these logs.
 
-Let the sweeper reclaim old snapshots. A launch retrying for capacity can
-still need a snapshot after a newer generation has been published.
+| Outcome | Meaning and next check |
+|---|---|
+| Broker `pending` | The snapshot ID and pending membership were committed before acknowledgement. Replays can log the same receipt. A hook timeout may still leave one. |
+| Broker `skipped quota` | The repository already has 100 histories reserved or retained. An existing history can still be replaced. |
+| Broker `refused` | Check `ineligible`, `job`, `workspace` or `superseded` against the binding. For `uncertain` or `unavailable` look for recovery. Never create a second snapshot by hand. |
+| Publisher `retry` | Check job, claim and snapshot evidence again. Recovery runs every minute for up to 30 minutes from the claim. |
+| Publisher `abandoned` | `job_unsuccessful`, `snapshot_error`, `superseded` or `expired`. The save cannot advance the history. |
+| Publisher `published` | A generation won. Verify the current history separately in case it has since expired or been replaced. |
+| Sweeper `deferred` or `cleanup_failed` | Ownership was uncertain or cleanup failed. Check the five tags, source and reader protection, then the next scheduled sweep. |
+| Sweeper `retired` or `cleared` | Retirement finished or a stale attempt without a snapshot was cleared. Verify actual absence separately. Disk and reader cleanup also have [text logs](#check-a-fargate-workspace-disk). |
+
+For current evidence, read the base table consistently. The attempt's
+`generation` is what the launcher observed. The history holds the
+published number. Keep the full rows local. These reads are separate
+observations and can straddle a transaction.
+
+```bash
+volume_row() {
+  $AWS dynamodb get-item --table-name ci-runner-volumes --consistent-read \
+    --key "$(jq -nc --arg pk "$1" '{pk:{S:$pk}}')" --output json |
+    jq -c '.Item // {}'
+}
+ROW=$(volume_row "$ATTEMPT")
+jq '{state:.state.S, eligible:.eligible.BOOL, save:.save.BOOL,
+     observed:.generation.N, restored:(.source.M.snapshot.S != null)}' <<<"$ROW"
+DEST=$(jq -r '.destination.S // empty' <<<"$ROW")
+if [[ -n $DEST ]]; then
+  volume_row "pending/$DEST" | jq --arg a "$ATTEMPT" \
+    '{pending: ((.attempts.SS // []) | index($a) != null)}'
+  volume_row "$DEST" | jq --argjson row "$ROW" \
+    '{generation:.generation.N, expiresAt:.expiresAt.N,
+      matchesWriter:(.snapshot.S != null and .snapshot.S == $row.snapshot.S),
+      matchesSource:(.snapshot.S != null and .snapshot.S == $row.source.M.snapshot.S)}'
+fi
+```
+
+An absent row can mean incomplete launch evidence or completed cleanup.
+For a cold reader compare both attempts' repository ID, default branch,
+caller file, YAML job ID, marker ID and architecture. Check expiry and
+snapshot availability at selection. A reader can start before publication.
+If bytes vanish during checkout, check [checkout inputs and the remote](persistent-volumes.md#checkout-and-secrets).
 
 ## Publish, prove or roll back the patched runner
 
@@ -784,7 +847,7 @@ the `report` job failed.
 **A run whose patch is not `main`'s any more stops by itself**, for example an old run
 that is started again. It looks when it starts and again just before it puts a version
 live, and compares only the files that decide a version (`listener.patch`, `start.py`,
-`hook.js` and `build.sh`), so any other merge doesn't stop it. Its log says `main has
+`hook.js`, `save.js` and `build.sh`), so any other merge doesn't stop it. Its log says `main has
 newer files`, nothing goes live, and the issue stays as it is: the change to those
 files started a run of its own. It looks once more before it reports, so the issue also
 stays as it is if the run failed, or if its version went live before `main` changed.
@@ -884,7 +947,7 @@ patched-runner/build.sh source <release>     # leaves build/patched-runner/src, 
 git -C build/patched-runner/src apply --reject "$PWD/patched-runner/listener.patch"
 # ... edit build/patched-runner/src ...
 git -C build/patched-runner/src add -N .
-git -C build/patched-runner/src diff -- src/Runner.Listener src/Test > patched-runner/listener.patch
+git -C build/patched-runner/src diff -- src/Runner.Listener src/Runner.Worker src/Test > patched-runner/listener.patch
 make runner-test RELEASE=<release>
 ```
 
@@ -1156,9 +1219,10 @@ version and says not to change the workflow. So such a version fails its proof. 
 jobs can be re-run once a version with
 `arm64` is live.
 
-If you roll back to a runner from before [workspace support](stack.md#private-workspace-disks),
-its listener omits the expected workspace path. The current launcher fails
-new jobs with a volume marker before the first step. It never falls back
+A [workspace](stack.md#private-workspace-disks) protocol mismatch,
+including a rollback from v2 to a v1 listener, fails marked jobs before
+the first step. Follow [combined rollback](#clean-up-and-roll-back-workspace-reuse)
+for Spec #123. The launcher checks the version and path. It never falls back
 to ordinary task storage. Re-run the job once a version with workspace
 support is live. If ordinary task storage suffices, you can remove the
 marker instead. Keep `ci-services` if other services remain. Otherwise
@@ -1221,6 +1285,10 @@ the command that removes the half; the update removes it itself. The bucket has 
 deleting the stack leaves it; empty and delete it as under "Find an artifact".
 
 ## Prove a private workspace
+
+This is the **Spec #121 empty-disk procedure**. Its change set, temporary
+branch and disposable disk apply only to that proof. For Spec #123 use
+[Prove workspace reuse](#prove-workspace-reuse) instead.
 
 ### Before deploying
 
@@ -1313,9 +1381,11 @@ with the build, and verify the live permissions and parameters.
 | Symptom | Action |
 |---|---|
 | Missing `ci-services`, duplicate marker, unsupported field, `SAVE` or `SIZE` refusal | Follow the [workflow guide](persistent-volumes.md#if-setup-fails). A marker refusal by the launcher precedes the job stack. Share the field name alone. |
-| Launcher does not support the marker | The new listener needs a launcher that sets `CI_WORKSPACE_VERSION=1`. Check the deployed code. |
+| Launcher does not support the marker | Match launcher and listener protocol. Spec #123 requires `CI_WORKSPACE_VERSION=2`, even for readers. Spec #121 used v1. |
 | Patched runner did not report the expected workspace | Check the version the launcher selected and the repository path. An older listener omits the path. With both components old, the launcher can try to pull the marker image. |
-| Workspace setup failed before takeover | On a marked job, runner exit 78 tells the launcher to suggest checking the mount, ownership and versions. Check the task definition, EBS attachment and runner startup error. The checkout itself must be an empty, writable mount. Keep the guard in place. |
+| Workspace setup failed before takeover | On a marked job, runner exit 78 tells the launcher to suggest checking the mount, ownership and versions. Check the task definition, EBS attachment and runner startup error. Fresh mounts must be empty. For restores also check filesystem size and unsafe links or Git metadata. Keep the guard in place. |
+| Missing `id-token: write` or incompatible save support | Grant eligible writers the permission or use `SAVE: 'false'`. Check the v2 listener reports OIDC availability and both task archives include `save.js`. |
+| `SIZE` cannot shrink a saved workspace | Omit it to inherit size, request growth up to the ceiling or change the marker ID to start cold. |
 | Marker or workspace differs from the task | Check the worker's archive version, service order and injected environment variable names. The hook checks evaluated settings and the physical path before steps. Keep values private. |
 | Volume creation or deletion denied | Check the role trust, boundary, pass-role conditions and the failing operation in CloudTrail. Keep the infrastructure role through deprovisioning. |
 
@@ -1347,6 +1417,256 @@ any unresolved work before handing back the turn. In the
 [proof record](persistent-volume-proof.md), distinguish live results
 from local tests. Omit private names, links, credentials, job contents
 and raw output.
+
+## Prove workspace reuse
+
+**Spec #123, awaiting combined review and a separate live turn.** This
+procedure grants no access. The earlier [private disk proof](#prove-a-private-workspace)
+and the [prototype](persistent-volume-proof.md#earlier-prototype-results)
+cannot establish reuse through this deployment.
+
+### Agree the scope and capture rollback state
+
+1. Follow [Proving a change live](#proving-a-change-live). Merge the latest
+   integration tip. Obtain combined council review of **all** deployable
+   changes, including the IAM changes, before any live work. Resolve
+   findings and record the exact reviewed revision. Recheck any changed
+   deployable inputs before deployment. Review subsequent changes again
+   before merge.
+2. Obtain the milestone coordinator's exclusive turn and explicit scope
+   for the stack, update hold, publication and candidate, existing runner
+   proof, canary paths and pushes, checks, cleanup, recovery on interruption
+   and rollback. Include who can finish delayed cleanup. No consumer edits,
+   action releases, promotion, role retirement or new proof infrastructure.
+3. In a restricted record capture account, region, stack ID, status,
+   deployed revision and actual template, parameters, outputs, role
+   identities, policies, boundaries, schedule targets and permissions.
+   Save the previous built code or compare it with the deployed functions.
+   Record the update workflow state, live and candidate versions, release
+   records and archive checksums. Check capacity, queued work and active
+   deployments. Stop for unresolved drift or another owner.
+4. [Hold updates](#keep-the-patched-runner-up-to-date) and recheck for
+   active or queued updates. Require an empty candidate slot before
+   the trial. Arrange recovery even if interrupted. Keep all four vCPU
+   budgets, `WorkspaceMaxGiB`, provider and `CanaryRepo` unchanged.
+   The launcher changes for **everyone**. A v1 live listener rejects
+   the v2 protocol on marked jobs, even with saving disabled.
+   Account for queued jobs, retries, reruns and new arrivals throughout
+   this gap, including after candidate cleanup.
+   Stop if affected work cannot be protected through rollback or the
+   normal promotion process. Do not switch consumers to prove this.
+5. Confirm native tests on **both** architectures for the exact release
+   and version inputs before publishing. Check the existing canary proof
+   workflow matches the reviewed copy. An incompatible copy needs separate
+   scope. Run `make test` and `make build` on the reviewed revision and
+   follow the [local checkout check](persistent-volume-proof.md#workspace-reuse-on-default-branch-pushes).
+
+### Scope the two pushes
+
+Only within the live turn, confirm the configured private canary's
+numeric ID and read its actual `default_branch` from GitHub. Record
+its current tip, protections, rulesets, required reviews, checks, merge
+method and other workflows a push could trigger. Preserve unrelated work.
+Use a clean checkout and a fresh random suffix. Reserve **only** these
+previously absent paths, recording their exact names privately.
+
+- `.github/workflows/workspace-<suffix>.yml` holds both versions of the
+  workflow and the two artifact jobs.
+- `.workspace-<suffix>/input` is a small tracked test file, different in
+  each push. Use a separate unused ignored directory
+  `.product-<suffix>/` in the task for the product. Commit no build output.
+
+Verify no collision, prior history for the keys, unrelated changes in
+the diff or unintended side effects. Agree the two changes and a cleanup
+commit through the same normal approvals, using reviewed merges if
+required. Recheck branch identity, tip and paths before each change.
+Reconcile intervening work on the current tip or stop for new scope.
+Never bypass protections, force-push, reset the branch, switch its
+identity or overwrite another edit. A dispatch, PR run or push to a
+different branch cannot demonstrate eligibility. If this scope is
+unavailable, stop before deployment.
+
+### Inspect and deploy the combined change
+
+Use [the deploy bucket](#deploy-and-update-the-stack) and the command
+with `--no-execute-changeset` in [Before deploying](#before-deploying).
+Do not run `make deploy` for this inspection. Compare the reviewed
+**built** template with the captured one. Inspect every page of the
+same change set by ARN, both ordinary and `--include-property-values`
+views, privately. Relative to `565089e` with #121 and #122, expect
+these changes.
+
+| Action | Logical resources and properties |
+|---|---|
+| Add catalog | `VolumeTable` with `pk` and keys-only `by-state` index |
+| Add private broker | `VolumeBrokerFunction`, `VolumeBrokerRole`, `VolumeBrokerLogGroup` |
+| Add publisher | `VolumePublisherFunction`, `VolumePublisherRole`, `VolumePublisherLogGroup`, `VolumePublisherSchedule` and `VolumePublisherPermission` |
+| Update code in place | `WebhookFunction` and `ArtifactBrokerFunction` (shared token verification) |
+| Update code and environment in place | `LauncherFunction` and `SweeperFunction`, also the sweeper description |
+| Update inline policies in place | `LauncherRole`, `SweeperRole`, `BrokerInvokerRole` |
+| Update output description only | `BrokerInvokerRoleArn` retains its value. No parameter or other output changes. |
+
+Resolve indirect predictions against actual physical IDs, unchanged
+references, role ARNs, queue mapping, targets and permissions, including
+the [previous schedule case](persistent-volume-proof.md#deployment-checks).
+Stop on any unexplained change, replacement, removal, expanded trust or
+unrelated update. Execute only the reviewed change set by ARN. Wait for
+`UPDATE_COMPLETE`. Reconcile a failed update or automatic rollback before
+continuing. Compare all six functions' deployed `index.js` bytes with
+their decoded `ZipFile` values as in [Proving a change live](#proving-a-change-live).
+Check environment values and actual identities, including the unchanged
+artifact broker role, against the build. Verify the table and index are
+active, the one-minute publisher and ten-minute sweeper schedules enabled,
+and targets, invoke permissions, logs and queue mapping correct.
+
+**Check actual permissions before running jobs.** Compare deployed trust,
+inline and attached policies, boundaries, Lambda resource policies and
+absence of broker URLs with the [workspace grants](stack.md#workspace-permissions)
+and [artifact grants](stack.md#the-artifact-store). Check both provider
+and subject conditions, both role outputs and `ArtifactBrokerFunctionName`.
+Verify the launcher's two service-specific pass-role grants, the ECS
+volume role and tag conditions on snapshot creation, tagging and deletion.
+Confirm the two invocation roles have no storage, IAM, pass-role or
+wildcard access. Neither attaches to a runner.
+
+Use approved policy simulation against the actual ARNs where available.
+For `lambda:InvokeFunction` require the following decisions, accounting
+for the boundary and any resource policies. Do not grant extra rights to
+run a check. Stop for unresolved permissions.
+
+| Job role | Artifact broker | Volume broker | Publisher and other functions |
+|---|---|---|---|
+| `ArtifactRole` | Allow | Deny | Deny |
+| `BrokerInvokerRole` | Allow | Allow | Deny |
+
+### Observe both architectures
+
+1. Follow [Publish by hand](#publish-by-hand) for the approved release.
+   Recheck the version hash and complete immutable archives, including
+   both patched assemblies and `handoff/{start.py,hook.js,save.js}` in
+   each task archive. Reuse an identical complete version if present.
+   Set only `candidate`. With updates held, dispatch the existing private
+   `patched-runner-proof.yml` directly. Require both native jobs to pass
+   with this version. Skip the promotion step.
+2. Adapt [Try two builds](persistent-volumes.md#try-two-builds) to the
+   approved branch and paths. Filter on the actual default branch and
+   the unique workflow path. Check the tracked input on each checkout.
+   Include [artifact jobs](#try-the-broker-invoker-role-and-roll-back)
+   using defaults on push one and explicit original ARN on push two.
+   Keep OIDC permission job-local. Require both cross-job checksums and
+   verify role use independently. Check the writer hook's separate STS
+   assumption of `BrokerInvokerRole` too.
+3. Start private observation before pushing. On **each** architecture
+   and push match the webhook enqueue, queue mapping and launcher's
+   `taken over` to the exact workflow job, check run, runner, attempt,
+   candidate and task. Verify default branch push and SHA. Check
+   `CI_RUNNER_VERSION`, `runner.arch` and `uname -m` in the task, actual
+   capacity provider, CPU architecture and runner-only task definition
+   without a task role. Check the real writable, runner-owned mount
+   and disabled diagnostic stdout. Match each attached `workspace` ID
+   to an encrypted gp3 disk, size, three ownership tags and deletion on
+   termination. Capture evidence during launch, before disks disappear.
+4. **Push one.** Both marker-only jobs must start cold, without a source
+   snapshot or prior publication. Verify private checkout v6 fetched
+   the writer SHA and the ignored product's exact bytes. Follow each
+   [attempt](#diagnose-a-missing-volume-save) independently. Prepare
+   consistent reads as soon as the job and check IDs are known. Observe
+   `pending` with a claim and snapshot ID and membership in
+   `pending/<destination>`, then independently read the same GitHub job
+   still `in_progress` on its runner. Record ordered observations and
+   the hook acknowledgement privately. Use bounded polling within API
+   limits. A late log or final row cannot prove this ordering. If missed,
+   report the gap and seek scope for a fresh trial. Never inject a pause.
+5. **Gate the second push separately for both writers.** Verify final
+   `completed/success` for the exact jobs on those runners through GitHub.
+   Independently describe each snapshot in EC2. Require `completed`,
+   encrypted, owned, unarchived, correct size, source disk and all
+   [five tags](stack.md#workspace-permissions) matching the claim.
+   Require the scheduled publisher's `published` result and a consistent
+   history read matching that snapshot and generation, with the attempt
+   resolved and removed from pending. Expect two distinct histories and
+   snapshots. Stop on a warning, missing evidence or conflicting writer.
+6. **Push two.** Use the same caller file, YAML job ID and marker ID.
+   Pin `WRITER_SHA` to the recorded commit if intervening pushes changed
+   the preceding tip. Verify `SAVE: 'false'`, no OIDC permission or save
+   hook, and a new disk per task seeded from its own architecture's
+   publication. Compare the writer's bytes and commit before checkout,
+   then the same bytes, updated tracked input and new SHA after private
+   checkout v6. Change the private product. Confirm no new claim or
+   snapshot, no pending entry and unchanged published snapshot and
+   generation. A refreshed expiry is expected.
+
+### Clean up and roll back workspace reuse
+
+On **either outcome**, stop new proof work. Cancel only owned outstanding
+runs if necessary. Inventory every attempt, capacity retry, queued or
+stopping task and delayed delivery. Do not purge shared queues. Recheck
+the current default branch and file contents against the recorded blobs.
+Remove only the two owned files in a forward cleanup commit on the latest
+tip through the same approvals. If interrupted after push one, remove
+both files together, without restoring the writer workflow in an
+intermediate push. Stop on conflicts and hand off the exact remaining
+diff privately. Verify absence, unrelated work intact and branch identity
+unchanged. Remove only owned temporary review branches.
+
+- Verify every proof task reached `STOPPED`, including the native and
+  artifact jobs. Check [disk disappearance](#check-a-fargate-workspace-disk),
+  ECS deletion evidence and scheduled cleanup. Confirm job stacks gone,
+  task definitions inactive, job secrets absent by metadata and runner
+  registrations removed. Never read secret values. Check exact artifact
+  keys and any remaining retention.
+- Keep the publisher and sweeper running. Resolve every claiming or
+  pending attempt. Reconcile all snapshot IDs and claim tags, including
+  lost replies, against the proof attempts. Allow the sweeper to clear
+  stale attempts after the launch and task grace period (over 2 h 20 min
+  from the runner timestamp). Readers must be gone before retirement.
+- By default allow seven days from last restore or publication for
+  expiry, then scheduled sweeps. If earlier cleanup is required, agree
+  explicit scope **before** the trial. Only for a newly created,
+  exclusively owned proof history, a reviewed conditional transaction
+  may shorten its `expiresAt` to the current epoch milliseconds. Match
+  the exact snapshot, generation and recorded expiry, check the published
+  writer and absence of readers, retirement, pending members and unresolved
+  quota claims atomically. Stop on any change or uncertain ownership.
+  Leave retirement to the sweeper. Never delete a live snapshot, remove
+  protection or edit a shared quota set by hand.
+- Verify EC2 absence and retirement independently. Check the catalog
+  for no proof attempt, pending membership, reader, retirement claim,
+  snapshot pointer or quota reservation. A history's generation-only
+  counter **must remain** to fence delayed writers. Preserve unrelated
+  entries. Track any outstanding resources, deadlines and follow-up
+  owner explicitly until verified. A delete request alone is insufficient.
+
+Once proof jobs drain, check the candidate is still yours, clear it with
+`make runner-candidate-clear` and verify the prior candidate state and
+unchanged `live`. Never overwrite someone else's candidate. Published
+versions stay immutable. Restore the previous update workflow state and
+any temporary settings with the coordinator. Do not start an update or
+promote by hand. Normal promotion requires a compatible deployed stack,
+review and the standard proof process.
+
+**If the stack must go back**, drain all affected workspace launches,
+tasks, save hooks, claims, readers and publisher work first. Keep the
+ECS infrastructure role through deprovisioning. Compare the captured
+baseline with current state and review a reverse change set. Restore
+compatible webhook, launcher, artifact broker and invocation policies.
+Keep both artifact role ARNs, the original trust, outputs, budgets and
+the #121 disk path. Confirm the original live listener matches the
+restored launcher. Recheck code bytes, permissions, schedules, pointers
+and both artifact transfers.
+
+A direct reversion to `565089e` would remove the catalog, new roles,
+functions, log groups and schedule. The table has no retention policy.
+**Do not execute a destructive reverse change set as a branch proof.**
+If cleanup or evidence must survive, keep the catalog, publisher,
+sweeper and required grants under a reviewed recovery plan. Escalate
+any removal or unresolved rollback to the owner for separate scope.
+
+Privately hand back the deployed revision, versions, original and final
+settings, checks, any gaps and exact recovery state to the coordinator.
+Record sanitized outcomes [here](persistent-volume-proof.md).
+Never publish private names, identifiers, links, credentials, raw
+assignments, logs or build output.
 
 ## Check a Fargate workspace disk
 
