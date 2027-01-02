@@ -12,6 +12,10 @@ const { unpack } = require('./unpack.js');
 
 // The runner's container in the task. The launcher's RunTask overrides it by name.
 const RUNNER = 'runner';
+const MARKER = 'zeroae/volume:v1';
+const WORKSPACE = 'workspace';
+// handoff/start.py exits with EX_CONFIG only when preparing the workspace fails.
+const WORKSPACE_ERROR = 78;
 // The container that makes the volumes writable, in a job that has any, before the
 // services that mount them start. No service can have its name: a service's id, by
 // GitHub's rule, starts with a letter or _.
@@ -249,18 +253,48 @@ function exposure(services, token) {
   return undefined;
 }
 
+// The worker checks the whole declaration in order. Only the sidecars need
+// containers, ordinary service volumes, secrets or a health check.
+function layoutOf({ services: declaration, container, error }) {
+  const services = declaration.filter((s) => s.image !== MARKER);
+  const marker = declaration.find((s) => s.image === MARKER);
+  const { SIZE = '50' } = marker?.env || {};
+  return { container, error, declaration, services, marker, sizeInGiB: marker && countOf(SIZE) };
+}
+
+// The workspace path comes from the patched listener's github.workspace. A version
+// that omits it also lacks the task-side checks, so never guess a path for it.
+function markerProblem({ id, image, ports, settings, env: values = {}, workspace, ...other }, repo, sizeInGiB, limit) {
+  const name = repo.split('/')[1];
+  if (!/^[\w.-]+$/.test(name) || name === '.' || name === '..' || workspace !== `/home/runner/_work/${name}/${name}`) {
+    return 'The patched runner did not report the expected workspace. Check that the launcher and patched runner both support workspace disks.';
+  }
+  if (!/^[A-Za-z_][\w-]*$/.test(id)) return 'The volume marker has an invalid name.';
+  const field = settings[0] || (ports.length && 'ports') || Object.keys(other)[0];
+  if (field) return `The volume marker does not support ${field}.`;
+  const extra = Object.keys(values).find((key) => !['SAVE', 'SIZE'].includes(key));
+  if (extra !== undefined) return `The volume marker does not support env${/^[\w.-]+$/.test(extra) ? '.' + extra : ' with this variable name'}.`;
+  if (values.SAVE !== 'false') return 'Set SAVE to false on the volume marker. Saving is not supported yet.';
+  if (!(sizeInGiB >= 1 && sizeInGiB <= Number(limit))) return `The volume marker needs SIZE in whole GiB from 1 to ${limit}.`;
+}
+
 // Why the job can't run with its services in one Fargate task, or nothing: the
 // message it is failed with, which names services and settings, never a value.
 // What passes here goes into a CloudFormation template, which would resolve a
 // {{resolve:...}} in it with the launcher's rights: so ids, images, ports and the
 // names of variables and volumes must be made of the characters such names have, and
 // options:, command:, entrypoint: and the paths of volumes must not have one.
-function refusal({ container, services, error }, token) {
+function refusal({ container, error, declaration, services, marker, sizeInGiB }, token, env, repo) {
   // GitHub's own words, with the job's secrets masked.
   if (error) return `GitHub could not evaluate this job's services: ${error}`;
   // First, since the messages below show names.
-  const exposed = exposure(services, token);
+  const exposed = exposure(declaration, token);
   if (exposed) return exposed;
+  if (marker) {
+    if (declaration.length - services.length > 1) return 'Use only one volume marker per job.';
+    const problem = markerProblem(marker, repo, sizeInGiB, env.WORKSPACE_MAX_GIB);
+    if (problem) return problem;
+  }
   const why = () => {
     if (container) return 'container: needs Docker';
     const taken = new Map();
@@ -317,12 +351,12 @@ const BY_SIGNAL = [137, 143];
 
 // Why the volumes could not be opened, or nothing. If the task is ending, one that was
 // stopped with it, or has no image, as the runner then, leaves the reason to the task.
-function notOpened(task, services) {
+function notOpened(task, about) {
   const { reason, exitCode } = ((task && task.containers) || []).find((c) => c.name === OPENER) || {};
   const ending = task && (task.desiredStatus === 'STOPPED' || task.stopCode);
   const withTask = reason ? reason.startsWith('CannotPull') || isOfTask(reason) : BY_SIGNAL.includes(exitCode);
   if (!(reason || exitCode) || (ending && withTask)) return undefined;
-  return `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? withoutValues(reason, services) : `${OPENER} ended with code ${exitCode}`}`;
+  return `The volumes of this job's services could not be made writable, so its steps didn't run: ${reason ? ecsReason(reason, about) : `${OPENER} ended with code ${exitCode}`}`;
 }
 
 // Said of a service's image where that may be why it failed, and nothing shows it.
@@ -392,6 +426,26 @@ function withoutValues(reason, services) {
     at += most || 1;
   }
   return shown;
+}
+
+// ECS can quote SIZE with units, after the field name or as "Value '…'
+// at 'volumeConfigurations.1.managedEBSVolume.sizeInGiB'". Even the field
+// index may be the same number.
+function ecsReason(reason, { services, sizeInGiB }) {
+  // Redacting a number inside a service setting first could leave the
+  // rest of the setting visible.
+  const text = withoutValues(reason, services);
+  if (!sizeInGiB || isOfPull(reason)) return text;
+  return text.replace(/\b\d+(?=\b|Gi?B\b)/gi, (n, at) => {
+    if (n !== String(sizeInGiB)) return n;
+    const after = text.slice(at + n.length);
+    if (/^['"]?\s*Gi?B\b/i.test(after)) return '[SIZE]';
+    if (/^['")\]]?\s+(?:at|for parameter)\s+\S*\bsize(?:InGiB)?\b/i.test(after)) return '[SIZE]';
+    if (/^['")]\s+for (?:parameter volumeSize|sizeInGiB)\b/i.test(after)) return '[SIZE]';
+    const before = text.slice(0, at);
+    if (after.startsWith(')') && /\bvolume size \($/i.test(before)) return '[SIZE]';
+    return /\bsize(?:InGiB)?(?:\s+(?:of|is))?[\s:='"]+$/i.test(before) ? '[SIZE]' : n;
+  });
 }
 
 // What a call to AWS answers, or its error, without the values that it quotes.
@@ -471,13 +525,14 @@ const exitOf = ({ name, exitCode, reason, healthStatus }, arch) => `${name} exit
 // is none of the service's. One that isn't `blamed` has no
 // health check and exited, which by itself never fails the job: it may be a one-off
 // that prepares files. So it is only told of if ECS gives a reason.
-function failureOf(c, { arch, checked, services }) {
+function failureOf(c, about) {
+  const { arch, checked, services } = about;
   const exited = Number.isInteger(c.exitCode);
   const blamed = checked.includes(c.name) || !exited;
   const own = c.reason && !isOfTask(c.reason) ? c.reason : '';
   const kind = own ? kindOf(own) : exited ? 'exit' : 'unhealthy';
   if (!own && !(exited ? blamed : c.healthStatus === 'UNHEALTHY')) return undefined;
-  const reason = withoutValues(own, services);
+  const reason = ecsReason(own, about);
   // Any other kind, one that KINDS gets later too, is told in ECS's words.
   const other = (cut) => (exited ? `${exitOf(c, arch)} (${cut(reason)})${blamed ? '' : ', which by itself doesn\'t fail the job'}` : `${c.name}: ${cut(reason)}`);
   const say = {
@@ -581,7 +636,7 @@ function othersUnpulled({ containers = [], maybe = false }, services) {
 // may still run the job. One told to stop may: its runner has not ended yet.
 function endOf(ended, about) {
   if (!ended || !(ended.stopCode === 'TaskFailedToStart' || ['DEPROVISIONING', 'STOPPED'].includes(ended.lastStatus))) return undefined;
-  const { arch, services } = about;
+  const { arch, services, sizeInGiB } = about;
   const task = withPullReason(ended, services);
   const containers = task.containers || [];
   const failures = failuresIn(task, about);
@@ -602,7 +657,7 @@ function endOf(ended, about) {
   // Its message lists each service whose image it may be, unless a container has the reason.
   const listed = noVersion && !failures.some((f) => f.kind === 'platform');
   const own = (cut) => {
-    if (!noVersion) return cut(withoutValues(ownReason, services));
+    if (!noVersion) return cut(ecsReason(ownReason, about));
     return listed ? noVersionIn(services, cut) : '';
   };
 
@@ -627,11 +682,13 @@ function endOf(ended, about) {
   const { exitCode } = shown({ name: RUNNER }) || {};
   const what = (cut) => [
     own(cut),
-    ofTask && explained(ofTask, cut(withoutValues(ofTask, services))),
+    ofTask && explained(ofTask, cut(ecsReason(ofTask, about))),
     ...reasons.filter((f) => !f.ran).map((f) => f.say(cut)),
     !listed && othersUnpulled(task, services) && 'other images weren\'t pulled either and may be wrong too',
-    ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(withoutValues(c.reason, services))}`),
-    Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
+    ...others.filter((c) => !ownReason.includes(c.reason)).map((c) => `${c.name}: ${cut(ecsReason(c.reason, about))}`),
+    sizeInGiB && exitCode === WORKSPACE_ERROR
+      ? 'workspace setup failed. Ask the CI runner operator to check the disk mount and ownership, then verify that the launcher and patched runner versions are compatible.'
+      : Number.isInteger(exitCode) && `the runner exited with code ${exitCode}`,
     stopped,
   ].filter(Boolean).join('; ');
   return messageOf((cut) => `The job's task ended before its first step: ${what(cut)}`.trimEnd(), [...exits, ...reasons.filter((f) => f.ran)], about);
@@ -660,23 +717,46 @@ function secretOf(bootstrap, services) {
 // For a job whose services declare more than one task can hold.
 const tooLarge = (what) => new Error(`This job's services are too large for one Fargate task: ${what}. Declare less for them: fewer or shorter names under env:, or a shorter command:, options: or volumes:. Or use ci-spot or ci-ondemand instead.`);
 
+// Match every disk of this launch to its task by the unique runner name,
+// even after the job stack is gone. No repository or job contents on the disk tags.
+function workspaceVolume(name, sizeInGiB, env) {
+  return { name: WORKSPACE, managedEBSVolume: {
+    roleArn: env.VOLUME_ROLE_ARN, volumeType: 'gp3', sizeInGiB, encrypted: true,
+    terminationPolicy: { deleteOnTermination: true },
+    tagSpecifications: [{ resourceType: 'volume', tags: [
+      { key: 'ci-runner:stack', value: env.STACK_NAME }, { key: 'ci-runner:purpose', value: 'workspace' },
+      { key: 'ci-runner:runner', value: name },
+    ] }],
+  } };
+}
+
 // The job stack: the job's task definition, and the secret, which is empty
 // here. Whoever can read a stack can read its template, so nothing secret goes
 // in it: of an env: value, only the variable's name and the entry that holds it.
-function jobTemplate(name, version, services, { arch, request: { overrides: { cpu, memory } } }, env) {
+function jobTemplate(name, version, { declaration, services, marker }, { arch, request: { overrides: { cpu, memory } } }, env) {
   const Tags = [{ Key: 'ci-runner:stack', Value: env.STACK_NAME }];
   const LogConfiguration = { LogDriver: 'awslogs', Options: {
     'awslogs-group': env.RUNNER_LOG_GROUP, 'awslogs-region': { Ref: 'AWS::Region' }, 'awslogs-stream-prefix': LOG_PREFIX,
   } };
   // ECS gives the container the value of one entry of the secret.
   const fromSecret = (Name, entry) => ({ Name, ValueFrom: { 'Fn::Sub': `\${Secret}:${entry}::` } });
-  const layout = services.map(({ id, image, ports, env: values = {}, options, command, entrypoint, volumes }) => (
+  const layout = declaration.map(({ id, image, ports, env: values = {}, options, command, entrypoint, volumes }) => (
     { id, image, ports, env: Object.keys(values), options, command, entrypoint, volumes }));
   // With no host path, a volume is new for the task and goes with it.
   const volumes = [...new Set(services.flatMap((s) => s.volumes || []).map((v) => volumeOf(v).name))];
+  // In a marked job reserve the ECS name 'workspace' for the runner. Give
+  // every ordinary volume its own index so no workflow name can collide.
+  // The hook and /mnt/services still use the names from the declaration.
+  const sources = new Map(volumes.map((v, i) => [v, marker ? `service-${i}` : v]));
   // As GitHub's runner does on EC2 (DockerCommandManager.DockerCreate).
   const always = (names) => [{ Name: 'GITHUB_ACTIONS', Value: 'true' }, ...(names.includes('CI') ? [] : [{ Name: 'CI', Value: 'true' }])];
-  const mountPoints = volumes.map((v) => ({ SourceVolume: v, ContainerPath: inRunner(v) }));
+  const mountPoints = volumes.map((v) => ({ SourceVolume: sources.get(v), ContainerPath: inRunner(v) }));
+  const disks = volumes.map((v) => ({ Name: sources.get(v) }));
+  const runnerMounts = [...mountPoints];
+  if (marker) {
+    disks.push({ Name: WORKSPACE, ConfiguredAtLaunch: true });
+    runnerMounts.push({ SourceVolume: WORKSPACE, ContainerPath: marker.workspace });
+  }
   return {
     Description: 'One service job of ci-runner: its task definition and its secret.',
     Resources: {
@@ -689,11 +769,11 @@ function jobTemplate(name, version, services, { arch, request: { overrides: { cp
         EphemeralStorage: { SizeInGiB: 50 }, RuntimePlatform: { OperatingSystemFamily: 'LINUX', CpuArchitecture: ARCHES[arch].cpu },
         // ECS's own role. No task role: a job finds no AWS credentials.
         ExecutionRoleArn: env.EXECUTION_ROLE_ARN,
-        ...(volumes.length && { Volumes: volumes.map((v) => ({ Name: v })) }),
+        ...(disks.length && { Volumes: disks }),
         ContainerDefinitions: [
           { Name: RUNNER, Image: env.RUNNER_IMAGE, Essential: true, LogConfiguration,
             EntryPoint: ['/bin/bash', '-eo', 'pipefail', '-c', START],
-            ...(volumes.length && { MountPoints: mountPoints }),
+            ...(runnerMounts.length && { MountPoints: runnerMounts }),
             Environment: [
               { Name: 'SERVICE_LAYOUT', Value: JSON.stringify(layout) },
               // For the job's steps: the proof of a candidate checks it.
@@ -701,7 +781,7 @@ function jobTemplate(name, version, services, { arch, request: { overrides: { cp
             ],
             Secrets: [fromSecret('WORKER_BOOTSTRAP', RUNNER_ENTRY)],
             // ECS doesn't start it if one of them ends first.
-            DependsOn: services.map((service) => ({ ContainerName: service.id, Condition: healthOf(service).check ? 'HEALTHY' : 'START' })) },
+            ...(services.length && { DependsOn: services.map((service) => ({ ContainerName: service.id, Condition: healthOf(service).check ? 'HEALTHY' : 'START' })) }) },
           // Fargate gives a volume to root, or to the owner that a service's image has for
           // it, so no other user could write there. This opens the top directory to every
           // user, unless the image keeps it closed to others: its service may insist on it.
@@ -717,7 +797,7 @@ function jobTemplate(name, version, services, { arch, request: { overrides: { cp
               ...(service.entrypoint && { EntryPoint: [service.entrypoint] }),
               ...(words.length && { Command: words }),
               ...(service.volumes?.length && { MountPoints: service.volumes.map(volumeOf)
-                .map(({ name: v, target, readOnly }) => ({ SourceVolume: v, ContainerPath: target, ReadOnly: readOnly })),
+                .map(({ name: v, target, readOnly }) => ({ SourceVolume: sources.get(v), ContainerPath: target, ReadOnly: readOnly })),
               DependsOn: [{ ContainerName: OPENER, Condition: 'SUCCESS' }] }),
               ...(check && { HealthCheck: check }) };
           }),
@@ -799,7 +879,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
     // the services' env:, whose runner.arch is that of the task, not of the launcher.
     const child = spawn(path.join(root, 'bin/Runner.Listener'), ['run', '--jitconfig', jitConfig], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
+      env: { PATH: env.PATH, HOME: root, TMPDIR: root, CI_HANDOFF_DIR: files, CI_TASK_ARCH: arch, CI_WORKSPACE_VERSION: '1', DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1' },
     });
     let output = '';
     let exited = false;
@@ -828,8 +908,9 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // from. If the assignment has none, that is empty for them too.
       token: () => JSON.parse(fs.readFileSync(path.join(files, 'job'), 'utf8')).variables?.['system.github.token']?.value,
       // The runner's entry of the job's secret, as start.py reads it, with the task's archive.
-      bootstrap: (archive) => gzipSync(JSON.stringify({
+      bootstrap: (archive, marker) => gzipSync(JSON.stringify({
         job: fs.readFileSync(path.join(files, 'job'), 'utf8'), archive,
+        workspace: marker && { path: marker.workspace, env: marker.env },
         ...Object.fromEntries(CONFIGURATION.map((f) => [f, fs.readFileSync(path.join(root, f), 'base64')])),
       })).toString('base64'),
       release: () => tell('release'),
@@ -858,9 +939,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
 
   // Creates the job stack and answers its outputs. A stack that fails is left
   // as it is: only the sweeper deletes job stacks.
-  async function createJobStack(name, version, services, launch) {
+  async function createJobStack(name, version, layout, launch) {
+    const { services } = layout;
     const { request: { tags }, remaining, callMs } = launch;
-    const body = JSON.stringify(jobTemplate(name, version, services, launch, env));
+    const body = JSON.stringify(jobTemplate(name, version, layout, launch, env));
     if (Buffer.byteLength(body) > TEMPLATE_LIMIT) {
       throw tooLarge(`${Buffer.byteLength(body)} bytes of at most 51,200 in its CloudFormation template`);
     }
@@ -909,10 +991,10 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // If ECS stops the task because it has no capacity for it, answers { lack }, its reason,
   // once the task has ended: no part of it can run any more. `lastly` is when no new task
   // would be started for the job; from then on this throws what `unplaced` makes.
-  async function takeover(held, task, services, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
+  async function takeover(held, task, { services, sizeInGiB }, { arch, request, runnerId, readJob, remaining, callMs, lastly, unplaced }) {
     const began = now();
     const checked = services.filter((s) => healthOf(s).check).map((s) => s.id);
-    const about = { arch, checked, services, group: env.RUNNER_LOG_GROUP, task };
+    const about = { arch, checked, services, sizeInGiB, group: env.RUNNER_LOG_GROUP, task };
     let released = false;
     // The task as last shown, and why it ended, once it has.
     let seen;
@@ -943,7 +1025,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       // runner, for which all of them were healthy.
       if (shown && (shown.containers || []).some((c) => c.name === RUNNER && c.lastStatus === 'RUNNING')) waiting = [];
       release();
-      unopened ||= lack ? undefined : notOpened(shown, services);
+      unopened ||= lack ? undefined : notOpened(shown, about);
       const job = await readJob().catch(() => null);
       if (cancelled(job)) return { handoff: 'cancelled' };
       if (started(job) && job.runner_id === runnerId) return { handoff: 'taken over' };
@@ -999,7 +1081,7 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
   // and `pause` waits.
   // The launcher's client for this sends each request once: if the SDK repeated it, the
   // last answer could be a refusal of the repeat, and hide that the first had none.
-  async function requestTask(attempt, input, { services, check, pause, last, lastRepeat, remaining, callMs }) {
+  async function requestTask(attempt, input, layout, { check, pause, last, lastRepeat, remaining, callMs }) {
     for (let wait = GITHUB_MS; ; wait = Math.min(2 * wait, ATTEMPT_MS)) {
       let error;
       try {
@@ -1008,12 +1090,12 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         if (answer.tasks && answer.tasks[0]) return { task: answer.tasks[0].taskArn };
         const why = refusalsIn(answer);
         if (kindOf(why) === 'capacity') return { lack: why };
-        throw Object.assign(new Error(`no task launched: ${explained(why, withoutValues(why, services))}`), { answered: true });
+        throw Object.assign(new Error(`no task launched: ${explained(why, ecsReason(why, layout))}`), { answered: true });
       } catch (e) {
         if (e.answered) throw e;
         const text = String(e.message || e);
         const kind = kindOf(text);
-        error = explained(text, withoutValues(text, services));
+        error = explained(text, ecsReason(text, layout));
         if (!isRefusal(e)) attempt.unsure = `ECS did not say whether it started the job's task: ${error}`;
         else if (kind === 'capacity' && !attempt.unsure) return { lack: text };
         else if (kind === 'limit' || (kind !== 'capacity' && !isThrottle(e))) throw new Error(error);
@@ -1151,15 +1233,17 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
       if (!given) return { failure: wait.why, unassigned: wait.unassigned };
       if (wait.why) throw new Error(wait.why);
 
-      const report = held.services();
-      const refused = refusal(report, held.token());
+      const layout = layoutOf(held.services());
+      const { services, marker, sizeInGiB } = layout;
+      const refused = refusal(layout, held.token(), env, repo);
       if (refused) throw new Error(refused);
-      const { services } = report;
       if (!runner.archive) throw new Error(noArchive(arch, version));
       // Before the stack is made: it may be too large.
-      const secret = secretOf(held.bootstrap(await s3.link(runner.archive, LINK_SECONDS)), services);
-      const stack = await createJobStack(stackName, version, services, timed);
+      const secret = secretOf(held.bootstrap(await s3.link(runner.archive, LINK_SECONDS), marker), services);
+      const stack = await createJobStack(stackName, version, layout, timed);
       await jobSecret.put({ SecretId: stack.Secret, SecretString: secret }, callMs());
+      const taskRequest = { ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName };
+      if (marker) taskRequest.volumeConfigurations = [workspaceVolume(name, sizeInGiB, env)];
 
       // Before each request: a job cancelled or lost meanwhile gets no task, so this throws.
       // While the job waits for ECS, until `end`, a read that fails costs only time: there
@@ -1194,18 +1278,18 @@ function createServices({ s3, cloudformation, jobSecret, ecs, env, now, sleep, t
         if (stopped) throw lack ? short(stopped) : new Error(stopped);
         if (lack && now() >= last) throw short();
         tries++;
-        if (lack) retrying({ no_capacity: launch.capacity, reason: withoutValues(lack, services), attempt: tries, waited_s: Math.round((now() - first) / 1000) });
+        if (lack) retrying({ no_capacity: launch.capacity, reason: ecsReason(lack, layout), attempt: tries, waited_s: Math.round((now() - first) / 1000) });
         const began = now();
         first ??= began;
         const lastly = first + SHORTAGE_MS;
         // ECS gives a token its first answer again, a refusal too, so each attempt has its
         // own. A runner's name is used once, so its part here makes the token one job's.
-        const input = { ...request, taskDefinition: stack.TaskDefinition, startedBy: stackName, clientToken: `${launchId}-${tries}` };
-        const answer = await requestTask(attempt, input, { services, check, pause, last: lastly, lastRepeat: Math.max(lastly, began + LATE_MS), remaining, callMs });
+        const input = { ...taskRequest, clientToken: `${launchId}-${tries}` };
+        const answer = await requestTask(attempt, input, layout, { check, pause, last: lastly, lastRepeat: Math.max(lastly, began + LATE_MS), remaining, callMs });
         if (answer.ending) throw lack ? short(answer.ending) : new Error(answer.ending);
         ({ task: attempt.task, lack } = answer);
         if (attempt.task) {
-          const outcome = await takeover(held, attempt.task, services, { ...timed, lastly, unplaced: short });
+          const outcome = await takeover(held, attempt.task, layout, { ...timed, lastly, unplaced: short });
           if (!outcome.lack) return await ended(outcome);
           lack = outcome.lack;
           attempt = {};

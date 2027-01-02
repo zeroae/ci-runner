@@ -81,10 +81,16 @@ function instance(id, minutesOld, { state = 'running', tags = { 'ci-runner:stack
   };
 }
 
-function fakeEc2(instances) {
+function fakeEc2(instances, volumes = []) {
+  const deleted = [];
   const terminated = [];
   return {
-    terminated,
+    terminated, deleted,
+    describeVolumes: async ({ NextToken }) => {
+      const from = Number(NextToken || 0);
+      return { Volumes: volumes.slice(from, from + 2), ...(from + 2 < volumes.length && { NextToken: String(from + 2) }) };
+    },
+    deleteVolume: async ({ VolumeId }) => { deleted.push(VolumeId); },
     describe: async () => instances,
     terminate: async (ids) => { terminated.push(...ids); },
   };
@@ -245,7 +251,7 @@ test('a registration is kept while its task lives and removed once the task is g
   ]);
   const out = await createHandler({ ec2, ecs, secret: app, fetch: gh.fetch, now: () => NOW, env })({});
   assert.deepEqual(gh.deleted.sort(), [52, 54, 55]);
-  assert.deepEqual(out, { terminated: [], stopped: [], removed: [52, 54, 55], deleted: [] });
+  assert.deepEqual(out, { terminated: [], stopped: [], removed: [52, 54, 55], deleted: [], reclaimed: [] });
 });
 
 test('an ECS failure fails the run after the terminations, and removes no registration', async () => {
@@ -267,9 +273,23 @@ test('a registration minted in the last 20 minutes is left alone, even with no i
     runner(22, 'ci-runner-hand-20261112115959'), // 1 s old: kept
     runner(23, 'ci-runner-20261112114001-982'),  // just under 20 min old: kept
     runner(24, 'ci-runner-20261112113959-983'),  // just over: removed
+    runner(25, 'ci-runner-20269912000000-984'),  // no such month: no grace
+    runner(26, 'ci-runner-hand-20261112116000'), // no such minute
   ]);
   await createHandler({ ec2: fakeEc2([]), secret: app, fetch: gh.fetch, now: () => NOW, env })({});
-  assert.deepEqual(gh.deleted, [21, 24]);
+  assert.deepEqual(gh.deleted, [21, 24, 25, 26]);
+});
+
+test('a 14-digit token in the stack name does not set the age of a registration', async () => {
+  const stack = 'ci-20269912000000';
+  const gh = fakeGitHub([
+    runner(1, `${stack}-20261112115959-42`),
+    runner(2, `${stack}-hand-20261112115959`),
+    runner(3, `${stack}-20261112113000-43`),
+    runner(4, 'other-20261112115959'),
+  ]);
+  await sweepStacks({ env: { ...env, STACK_NAME: stack }, secret: app, fetch: gh.fetch });
+  assert.deepEqual(gh.deleted, [3]);
 });
 
 test('pages through a group with more than 100 runners', async () => {
@@ -310,6 +330,8 @@ test('a GitHub call that hangs is given up long before the run\'s 60 s, and the 
   class Client {
     async send({ of, input }) {
       if (of === 'GetSecretValueCommand') return { SecretString: JSON.stringify(await app.get()) };
+      if (of === 'DescribeVolumesCommand') return { Volumes: [] };
+      if (of === 'ListTasksCommand') return { taskArns: [] };
       if (of === 'TerminateInstancesCommand') terminated.push(...input.InstanceIds);
       return {};
     }
@@ -371,7 +393,7 @@ test('deletes the stack of a service job whose task has stopped, or never starte
   const ecs = fakeEcs([jobTask(1, 59, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED' })]);
   const out = await sweepStacks({ cloudformation, ecs });
   assert.deepEqual(cloudformation.deleted, [stackOf(1), stackOf(2)]);
-  assert.deepEqual(out, { terminated: [], stopped: [], removed: [], deleted: [stackOf(1), stackOf(2)] });
+  assert.deepEqual(out, { terminated: [], stopped: [], removed: [], deleted: [stackOf(1), stackOf(2)], reclaimed: [] });
 });
 
 test('keeps the stack of a service job whose task has not stopped yet', async () => {
@@ -387,6 +409,17 @@ test('keeps the stack of a service job whose task has not stopped yet', async ()
   await sweepStacks({ cloudformation, ecs });
   assert.deepEqual(ecs.stopped.length, 1);
   assert.deepEqual(cloudformation.deleted, [stackOf(5)]);
+});
+
+test('a live task keeps its named job stack even if the stack lost or changed its runner tag', async () => {
+  const cloudformation = fakeCloudFormation([
+    jobStack(1, 60, { tags: { 'ci-runner:stack': 'ci-runner' } }),
+    jobStack(2, 60, { tags: { 'ci-runner:stack': 'ci-runner', 'ci-runner:runner': 'changed' } }),
+    jobStack(3, 60),
+  ]);
+  const ecs = fakeEcs([jobTask(1, 59), { ...jobTask(4, 59), startedBy: stackOf(2) }]);
+  await sweepStacks({ cloudformation, ecs });
+  assert.deepEqual(cloudformation.deleted, [stackOf(3)]);
 });
 
 test('keeps a job stack for as long as the launch that made it can take', async () => {
@@ -410,7 +443,7 @@ test('a job in its longest start keeps its registration and its stack, with no t
     const gh = fakeGitHub([runner(50, name)]);
     const ecs = fakeEcs(tasks);
     const out = await sweepStacks({ cloudformation, ecs, secret: app, fetch: gh.fetch });
-    assert.deepEqual(out, { terminated: [], stopped: [], removed: [], deleted: [] });
+    assert.deepEqual(out, { terminated: [], stopped: [], removed: [], deleted: [], reclaimed: [] });
   }
 });
 
@@ -529,6 +562,257 @@ test('deletes no job stack when the tasks can\'t be listed, but still removes th
   assert.deepEqual(gh.deleted, [71]);
 });
 
+// --- workspace disks --------------------------------------------------------
+function workspace(job, { stack = env.STACK_NAME, ...more } = {}) {
+  return {
+    VolumeId: `vol-${job}`, State: 'available', Attachments: [], CreateTime: ago(60),
+    Tags: [
+      { Key: 'ci-runner:stack', Value: stack },
+      { Key: 'ci-runner:purpose', Value: 'workspace' },
+      { Key: 'ci-runner:runner', Value: `${stack}-20261112100000-${job}` },
+    ],
+    ...more,
+  };
+}
+
+test('reclaims detached workspace disks across pages after the job stacks are gone, with a stopped task or none', async () => {
+  const ec2 = fakeEc2([], [workspace(1), workspace(2), workspace(3)]);
+  const ecs = fakeEcs([jobTask(1, 59, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED' })]);
+  const logs = [];
+  const out = await sweepStacks({ ec2, ecs, log: (l) => logs.push(l) });
+  assert.deepEqual(ec2.deleted, ['vol-1', 'vol-2', 'vol-3']);
+  assert.deepEqual(out.reclaimed, ec2.deleted);
+  assert.match(logs.join('\n'), /deleting workspace disk vol-3/);
+});
+
+test('keeps attached and non-available disks, EC2 root disks and disks with uncertain ownership', async () => {
+  const tags = workspace(1).Tags;
+  const [stack, purpose, runner] = tags;
+  const other = { ...stack, Value: 'other' };
+  const otherRunner = { ...runner, Value: 'other-20261112100000-1' };
+  const unowned = [
+    [], [stack], [stack, purpose], [stack, runner], [purpose, runner], [other, purpose, otherRunner],
+    [stack, { ...purpose, Value: 'other' }, runner], [stack, purpose, otherRunner],
+    [...tags, other], [...tags, { ...purpose, Value: 'other' }], [...tags, otherRunner],
+    [...tags, { Key: 'CI-RUNNER:STACK', Value: 'other' }],
+    ...['', 'do-not-log', 'ci-runner-20261132000000-1', 'ci-runner-20261112100000-foo', 'ci-runner-20261112100000-1-extra']
+      .map((Value) => [stack, purpose, { ...runner, Value }]),
+  ];
+  const ec2 = fakeEc2([], [
+    workspace(1, { Attachments: [{ State: 'attached' }] }), workspace(2, { Attachments: undefined }),
+    workspace(3, { State: 'in-use' }), workspace(4, { State: 'deleting' }), workspace(5, { State: 'creating' }),
+    ...unowned.map((Tags, i) => workspace(10 + i, { Tags })),
+    workspace(99),
+  ]);
+  const logs = [];
+  await sweepStacks({ ec2, log: (l) => logs.push(l) });
+  assert.deepEqual(ec2.deleted, ['vol-99']);
+  assert.match(logs.join('\n'), /workspace disk vol-1 deferred: .*attached/);
+  assert.match(logs.join('\n'), /deferred: .*ownership/);
+  assert.doesNotMatch(logs.join('\n'), /do-not-log/);
+});
+
+test('only a canonical positive job ID can identify a workspace disk', async () => {
+  const ec2 = fakeEc2([], [workspace('042'), workspace(0), workspace('9007199254740993'), workspace(43)]);
+  await sweepStacks({ ec2, ecs: fakeEcs([jobTask(42, 60)]) });
+  assert.deepEqual(ec2.deleted, ['vol-43']);
+});
+
+test('the launch window protects workspace disks between capacity attempts, even with only a stopped task', async () => {
+  const stamp = '20261112115500';
+  const name = `ci-runner-${stamp}-1`;
+  const first = workspace(1, { CreateTime: ago(4) });
+  first.Tags[2].Value = name;
+  const ec2 = fakeEc2([], [
+    first, workspace(2, { CreateTime: ago(20) }), workspace(3, { CreateTime: undefined }),
+    workspace(4, { CreateTime: 'invalid' }), workspace(5, { CreateTime: ago(21) }),
+    // A disk claiming an older creation time than its launch is not trustworthy.
+    workspace(6, { Tags: first.Tags }),
+  ]);
+  const ecs = fakeEcs([task('first', 4, {
+    desiredStatus: 'STOPPED', lastStatus: 'STOPPED', tags: { 'ci-runner:runner': name },
+  })]);
+  const logs = [];
+  await sweepStacks({ ec2, ecs, log: (l) => logs.push(l) });
+  assert.deepEqual(ec2.deleted, ['vol-5']);
+  assert.match(logs.join('\n'), /vol-1 deferred: .*launch/);
+});
+
+test('any live attempt keeps every disk of its launch through stopping, even with no job stack', async () => {
+  const ec2 = fakeEc2([], [
+    workspace(1), workspace(2), workspace(3), workspace(4), workspace(5),
+    workspace(2, { VolumeId: 'vol-previous' }),
+  ]);
+  const ecs = fakeEcs([
+    jobTask(1, 60, { lastStatus: 'PROVISIONING' }), jobTask(2, 60), jobTask(3, 125),
+    ...Array.from({ length: 100 }, (_, i) => jobTask(1000 + i, 65, { desiredStatus: 'STOPPED', lastStatus: 'STOPPED' })),
+    jobTask(4, 60, { desiredStatus: 'STOPPED', lastStatus: 'DEPROVISIONING' }),
+  ]);
+  const logs = [];
+  await sweepStacks({ ec2, ecs, log: (l) => logs.push(l) });
+  assert.deepEqual(ecs.stopped, [jobTask(3, 125).taskArn]);
+  assert.deepEqual(ec2.deleted, ['vol-5']);
+  assert.match(logs.join('\n'), /vol-4 deferred: .*task/);
+});
+
+test('a task changing to desired STOPPED during discovery still protects its workspace disk until STOPPED', async () => {
+  const ec2 = fakeEc2([], [workspace(1)]);
+  const t = jobTask(1, 60);
+  const ecs = fakeEcs([t]);
+  const { listTasks } = ecs;
+  ecs.listTasks = (i) => {
+    if (t.desiredStatus === 'RUNNING' && i.desiredStatus === 'RUNNING') {
+      Object.assign(t, { desiredStatus: 'STOPPED', lastStatus: 'DEACTIVATING' });
+    }
+    return listTasks(i);
+  };
+  await sweepStacks({ ec2, ecs });
+  assert.deepEqual(ec2.deleted, []);
+  t.lastStatus = 'STOPPED';
+  await sweepStacks({ ec2, ecs });
+  assert.deepEqual(ec2.deleted, ['vol-1']);
+});
+
+test('a partial task description still stops known overdue tasks but cannot authorize cleanup', async () => {
+  for (const desiredStatus of ['RUNNING', 'STOPPED']) {
+    const known = jobTask(1, 180, { desiredStatus });
+    const missing = jobTask(2, 180, { desiredStatus });
+    const ecs = fakeEcs([known, missing]);
+    ecs.describeTasks = async () => ({ tasks: [known], failures: [{ arn: missing.taskArn, reason: 'MISSING' }] });
+    const ec2 = fakeEc2([], [workspace(2)]);
+    const cloudformation = fakeCloudFormation([jobStack(2, 60)]);
+    const gh = fakeGitHub([runner(71, 'ci-runner-orphan')]);
+    await assert.rejects(sweepStacks({ ec2, ecs, cloudformation, secret: app, fetch: gh.fetch }), /incomplete DescribeTasks/);
+    assert.deepEqual(ecs.stopped, desiredStatus === 'RUNNING' ? [known.taskArn] : []);
+    assert.deepEqual(gh.deleted, desiredStatus === 'RUNNING' ? [] : [71]);
+    assert.deepEqual(cloudformation.deleted, []);
+    assert.deepEqual(ec2.deleted, []);
+  }
+});
+
+test('an incomplete or failed task lookup cannot authorize workspace disk deletion', async () => {
+  for (const desiredStatus of ['RUNNING', 'STOPPED']) {
+    const t = jobTask(1, 60, { desiredStatus });
+    const other = jobTask(2, 30, { desiredStatus });
+    for (const problem of [
+      { listTasks: async () => ({}) },
+      { listTasks: async () => { throw new Error('ThrottlingException'); } },
+      { describeTasks: async () => { throw new Error('ThrottlingException'); } },
+      { describeTasks: async () => ({ tasks: [other], failures: [{ arn: t.taskArn, reason: 'MISSING' }] }) },
+      { describeTasks: async () => ({ tasks: [other] }) },
+      { describeTasks: async () => ({ tasks: [other, other] }) },
+      { describeTasks: async () => ({ tasks: [{ ...t, lastStatus: undefined }, other] }) },
+    ]) {
+      const ec2 = fakeEc2([], [workspace(1)]);
+      const ecs = { ...fakeEcs([t, other]), ...problem };
+      await assert.rejects(sweepStacks({ ec2, ecs }), /Throttling|incomplete/);
+      assert.deepEqual(ec2.deleted, []);
+    }
+  }
+});
+
+test('a live task with missing or ambiguous launch tags defers disk cleanup', async () => {
+  const other = jobTask(2, 60).tags;
+  for (const tags of [undefined, [], [...other, ...jobTask(1, 60).tags]]) {
+    const ec2 = fakeEc2([], [workspace(1)]);
+    const ecs = fakeEcs([{ ...jobTask(1, 60, { desiredStatus: 'STOPPED', lastStatus: 'STOPPING' }), tags }]);
+    const logs = [];
+    await sweepStacks({ ec2, ecs, log: (l) => logs.push(l) });
+    assert.deepEqual(ec2.deleted, []);
+    assert.match(logs.join('\n'), /deferred: .*task/);
+  }
+});
+
+test('a malformed provisioning task defers disk cleanup, while a hand-run task keeps just its registration', async () => {
+  const hand = 'ci-runner-hand-20261112100000';
+  for (const name of ['unknown', 'ci-runner-20260230000000-1', 'ci-runner-20261112100000-042',
+    'ci-runner-20261112100000-9007199254740993', 'ci-runner-hand-20261112106000', hand]) {
+    const ec2 = fakeEc2([], [workspace(1)]);
+    const ecs = fakeEcs([task('starting', 5, { lastStatus: 'PROVISIONING', tags: { 'ci-runner:runner': name } })]);
+    const gh = fakeGitHub([runner(1, name)]);
+    await sweepStacks({ ec2, ecs, secret: app, fetch: gh.fetch });
+    assert.deepEqual(gh.deleted, []);
+    assert.deepEqual(ec2.deleted, name === hand ? ['vol-1'] : [], name);
+  }
+});
+
+test('an invalid hand launch date defers disk cleanup even with a valid timestamp in the stack name', async () => {
+  const stack = 'ci-20261112100000';
+  for (const [stamp, expected] of [['20260230000000', []], ['20261112115500', ['vol-1']]]) {
+    const ec2 = fakeEc2([], [workspace(1, { stack })]);
+    const ecs = fakeEcs([task('hand', 5, { tags: { 'ci-runner:runner': `${stack}-hand-${stamp}` } })]);
+    await sweepStacks({ env: { ...env, STACK_NAME: stack }, ec2, ecs });
+    assert.deepEqual(ec2.deleted, expected, stamp);
+  }
+});
+
+test('ECS removing a workspace disk between discovery and deletion is success on a repeated sweep', async () => {
+  const ec2 = fakeEc2([], [workspace(1)]);
+  const logs = [];
+  const sweep = () => sweepStacks({ ec2, log: (l) => logs.push(l) });
+  assert.deepEqual((await sweep()).reclaimed, ['vol-1']);
+  ec2.deleteVolume = async () => { throw Object.assign(new Error('already gone'), { name: 'InvalidVolume.NotFound' }); };
+  assert.deepEqual((await sweep()).reclaimed, []);
+  assert.match(logs.join('\n'), /vol-1 already gone/);
+});
+
+test('a failed workspace disk deletion logs only the ID and error code and retries after checking tasks again', async () => {
+  const volumes = [workspace(1), workspace(2)];
+  const ec2 = fakeEc2([], volumes);
+  const logs = [];
+  const sweep = (tasks) => sweepStacks({ ec2, ecs: fakeEcs(tasks), log: (l) => logs.push(l) });
+  const { deleteVolume } = ec2;
+  ec2.deleteVolume = async (i) => {
+    if (i.VolumeId === 'vol-1') throw Object.assign(new Error('do-not-log'), { name: 'UnauthorizedOperation' });
+    return deleteVolume(i);
+  };
+  await assert.rejects(sweep([]), /UnauthorizedOperation/);
+  assert.deepEqual(ec2.deleted, ['vol-2']);
+  assert.match(logs.join('\n'), /vol-1.*UnauthorizedOperation/);
+  assert.doesNotMatch(logs.join('\n'), /do-not-log/);
+  volumes.pop();
+  ec2.deleteVolume = deleteVolume;
+  assert.deepEqual((await sweep([jobTask(1, 60)])).reclaimed, []);
+  assert.deepEqual((await sweep([])).reclaimed, ['vol-1']);
+});
+
+test('an incomplete volume page discards earlier candidates without blocking job stack cleanup', async () => {
+  for (const Volumes of [undefined, {}, 'bad', [null]]) {
+    const ec2 = fakeEc2([]);
+    ec2.describeVolumes = async ({ NextToken }) => NextToken ? { Volumes } : { Volumes: [workspace(1)], NextToken: 'next' };
+    const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
+    await assert.rejects(sweepStacks({ ec2, cloudformation }), /incomplete DescribeVolumes/);
+    assert.deepEqual(ec2.deleted, []);
+    assert.deepEqual(cloudformation.deleted, [stackOf(1)]);
+  }
+});
+
+test('a failed page of workspace discovery defers every disk, keeps job stack cleanup running and hides error details', async () => {
+  const ec2 = fakeEc2([], [workspace(1), workspace(2), workspace(3)]);
+  const { describeVolumes } = ec2;
+  ec2.describeVolumes = async (i) => {
+    if (i.NextToken) throw Object.assign(new Error('do-not-log'), { name: 'RequestLimitExceeded' });
+    return describeVolumes(i);
+  };
+  const cloudformation = fakeCloudFormation([jobStack(1, 60)]);
+  const logs = [];
+  await assert.rejects(sweepStacks({ ec2, cloudformation, log: (l) => logs.push(l) }), /DescribeVolumes.*RequestLimitExceeded/);
+  assert.deepEqual(ec2.deleted, []);
+  assert.deepEqual(cloudformation.deleted, [stackOf(1)]);
+  assert.doesNotMatch(logs.join('\n'), /do-not-log/);
+});
+
+test('an ambiguous or malformed startedBy defers reclamation and protects both named stacks', async () => {
+  for (const startedBy of [stackOf(1), stackOf('02'), 'changed']) {
+    const ec2 = fakeEc2([], [workspace(1), workspace(2), workspace(3)]);
+    const ecs = fakeEcs([{ ...jobTask(2, 60), startedBy }]);
+    const cloudformation = fakeCloudFormation([jobStack(1, 60), jobStack(2, 60)]);
+    await sweepStacks({ ec2, ecs, cloudformation });
+    assert.deepEqual(ec2.deleted, []);
+    assert.deepEqual(cloudformation.deleted, startedBy === stackOf(1) ? [] : [stackOf(1)]);
+  }
+});
+
 // --- the template ------------------------------------------------------------
 const fs = require('node:fs');
 const path = require('node:path');
@@ -571,14 +855,14 @@ test('the sweeper may terminate only instances carrying the stack tag', () => {
   ]);
 
   const describe = all.filter((s) => s.some((l) => l.includes('ec2:Describe')));
-  assert.deepEqual(describe, [['Effect: Allow', 'Action: ec2:DescribeInstances', 'Resource: "*"']]);
+  assert.deepEqual(describe, [['Effect: Allow', 'Action: [ec2:DescribeInstances, ec2:DescribeVolumes]', 'Resource: "*"']]);
 
   const secrets = all.filter((s) => s.some((l) => l.includes('secretsmanager:')) && !s.some((l) => l.includes('-job-*')));
   assert.deepEqual(secrets, [['Effect: Allow', 'Action: secretsmanager:GetSecretValue', 'Resource: !Ref AppSecret']]);
 
   const logs = all.filter((s) => s.some((l) => l.includes('logs:')));
   assert.equal(logs.length, 1);
-  assert.equal(all.length, 10, 'nothing else is granted');
+  assert.equal(all.length, 11, 'nothing else is granted');
 });
 
 test('the sweeper may list, describe and stop only the tasks of the stack\'s cluster', () => {

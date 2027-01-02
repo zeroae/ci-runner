@@ -53,7 +53,7 @@ make outputs     # SetupUrl, WebhookUrl, AppSecretArn, LaunchTemplateId, Arm64La
 The first run creates the stack `ci-runner`, and later runs update it. A run
 with no changes does nothing. `make deploy` never passes parameters, so a new
 stack takes the defaults (`SpotVcpuCap` 128, `OnDemandVcpuCap` 8,
-`FargateSpotVcpuCap` 112, `FargateVcpuCap` 8, `AppName`
+`FargateSpotVcpuCap` 112, `FargateVcpuCap` 8, `WorkspaceMaxGiB` 200, `AppName`
 `zeroae-ci-runner`, `RunnerGroup` `ci-runner`, `LogRetentionDays` 30,
 `ExistingOidcProviderArn` empty, `CanaryRepo` empty), and an existing stack keeps whatever values
 it already has. In `zeroae-code` GitHub's OIDC provider already exists, so
@@ -121,6 +121,7 @@ prints its size and fails at the limit).
 
 The live stack runs whatever branch was deployed last, for every consumer
 repo. Whoever deploys a branch owns the stack until they report back.
+For a disk change also follow [Prove a private workspace](#prove-a-private-workspace).
 
 - **One prover at a time.** Agree who holds the stack before deploying, and hold
   the patched runner's updates (see "Keep the patched runner up to date").
@@ -461,10 +462,16 @@ insights 'filter handoff = "failed" and why like /^AWS had no / | stats count(*)
 A job whose first attempt was refused, and that then ended before a second one, has no
 such line.
 
-If `status` is `Running`, the counts are partial: ask again. A job refused for a
-setting that isn't supported is `failed` too, and its `why` starts with `This job
-can't run with its services`. If the launcher itself crashed, there is no line,
-and GitHub fails the job about 10 minutes later, as it does an `unreported` one.
+If `status` is `Running`, the counts are partial. Ask again.
+
+For setup refusals, look for `"handoff": "failed"` and read `why`. An
+unsupported ordinary service setting gives a reason starting with
+`This job can't run with its services`. Filtering by that prefix misses
+volume marker refusals such as an invalid `SAVE`, a second marker or a
+missing workspace path. See [Troubleshoot setup](#troubleshoot-setup).
+
+If the launcher itself crashed, there is no line, and GitHub fails the
+job about 10 minutes later, as it does an `unreported` one.
 
 To count what is waiting, and what has failed for good:
 
@@ -491,7 +498,7 @@ $AWS ecs describe-tasks --cluster ci-runner --tasks <arn> --include TAGS \
   --query 'tasks[].[lastStatus,capacityProviderName,stopCode,stoppedReason]'
 ```
 
-**The sweeper** runs every 10 minutes and logs only what it did:
+**The sweeper** runs every 10 minutes. Its usual log lines include
 `sweeper: terminated i-...` (an instance launched over 2 hours ago),
 `sweeper: stopped arn:aws:ecs:...:task/ci-runner/<id>` (a task launched over
 2 hours ago; its `stoppedReason` says `ci-runner sweeper`),
@@ -504,11 +511,13 @@ GitHub App is not set up yet`, or `no runner group named ci-runner yet`. If the
 last deletion of a job stack failed, its line goes on `again, its last deletion
 failed: <reason>` (see "Delete a job stack that won't go"). A failure on GitHub
 or CloudFormation logs `sweeper: <error>`, and the run fails once the other steps
-are done; one on EC2 or ECS mostly ends the run at once, with Lambda's error line.
+are done. For disk deletions and deferrals, see
+[Check a Fargate workspace disk](#check-a-fargate-workspace-disk). An instance
+or task lookup failure ends the run with Lambda's error line.
 
 ```bash
 make runners     # the stack's instances that are not terminated
-make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": [...], "removed": [...], "deleted": [...]}
+make sweep       # run the sweeper now; prints {"terminated": [...], "stopped": [...], "removed": [...], "deleted": [...], "reclaimed": [...]}
 ```
 
 ## Find an artifact
@@ -584,8 +593,11 @@ while the old one remains.
 ## Try the broker invoker role and roll back
 
 Confirm your turn and scope with the milestone coordinator and follow
-[Proving a change live](#proving-a-change-live). `make deploy` executes the
-change set immediately. To review it first, run `make test build` and use
+[Proving a change live](#proving-a-change-live). If the stack already has
+`BrokerInvokerRole`, skip to reading the outputs below.
+
+For the initial rollout, `make deploy` executes the change set immediately.
+To review it first, run `make test build` and use
 the `$AWS cloudformation deploy` command in
 [Deploy and update the stack](#deploy-and-update-the-stack) with
 [`--no-execute-changeset`](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/deploy.html)
@@ -656,6 +668,61 @@ URLs out of the record. Clean up the temporary branch, restore any settings
 you changed and report the deployed revision and stack handoff to the
 coordinator. Keep the original role and output for pinned callers, queued
 jobs and reruns.
+
+## Proposed broker role migration
+
+The stack now exposes both role ARNs. The
+[artifact canary](https://github.com/zeroae/ci-runner/pull/137)
+verified the defaults, opt-in and rollback. Both roles can invoke only
+the artifact broker. The [shared role proposal](adr/0000-004-shared-broker-invoker-role.md)
+has three steps left. Follow [Proving a change live](#proving-a-change-live)
+for each rollout.
+
+1. **Add the volume broker.** With owner review, extend only
+   `BrokerInvokerRole` to invoke the two named brokers. Keep `ArtifactRole`
+   limited to the artifact broker. Leave both ARN outputs and
+   `ArtifactBrokerFunctionName` unchanged. Update the
+   [IAM rule](../CODING_STANDARDS.md#iam) and [template tests](../test/template.test.js)
+   together. Check that neither role grants storage access or attaches
+   to runner tasks or instances.
+2. **Migrate callers.** Repeat the [checksum and rollback checks](#try-the-broker-invoker-role-and-roll-back).
+   Release both actions in
+   [zeroae/actions](https://github.com/zeroae/actions) with the new default,
+   test the moving v1 tag and update consumers pinned to versions, commits
+   or explicit old ARNs. Include reusable workflows. During the overlap,
+   roll back an artifact regression by setting both actions' `role-arn`
+   to `ArtifactRoleArn`'s value and repeating the checksum test.
+3. **Retire the old role.** Check for remaining callers and old role
+   sessions. Let queued jobs drain and account for GitHub's
+   [30-day rerun window](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+   from the last affected initial run. A quiet day alone is insufficient.
+   Remove the old role and output in a separate rollout, restore the
+   single-role rule and tests, and repeat the artifact and volume proofs.
+
+### Diagnose a missing volume save
+
+For the proposed [volume lifecycle](stack.md#proposed-persistent-volumes-on-fargate),
+start with the **producing** job. Set `REPO` to `owner/repo` and `JOB_ID` to
+the numeric job ID from its GitHub URL. Use the [AWS command](#runbook)
+above for the second query, once you have the snapshot ID for that attempt.
+
+```bash
+gh api "repos/$REPO/actions/jobs/$JOB_ID" \
+  --jq '{run_id,run_attempt,check_run_url,runner_id,status,conclusion}'
+$AWS ec2 describe-snapshots --snapshot-ids "$SNAPSHOT_ID" \
+  --query 'Snapshots[].{State:State,Started:StartTime,Progress:Progress,SizeGiB:VolumeSize}'
+```
+
+| Observation | What to check |
+|---|---|
+| Setup failed | Look for overlapping or unsupported paths, a size smaller than the restored snapshot, missing required `id-token: write` or a wait deadline. |
+| No save requested | Check `SAVE`, [event eligibility](adr/0000-002-persistent-volume-inheritance.md#which-generation-a-job-can-inherit) and the producing attempt's result. Failed, cancelled and reclaimed jobs cannot publish. |
+| A successful job has no new generation | Look for snapshot request or creation warnings, a concurrent winner, or 100 active retained volumes at the default repository limit. A completed snapshot still needs GitHub success and an unchanged destination generation. |
+| Next job used older files | Compare the repository, key, branch or PR, architecture and sharing setting. A pending save can be skipped unless the reader set `WAIT_FOR_SNAPSHOT`. A terminal failure leaves the last good generation available. Check expiry and eviction too. |
+| Files disappeared during checkout | Compare the [two checks](persistent-volumes.md#try-two-builds) and inspect the checkout path. Checkout can remove a link even when cleaning is disabled. |
+
+Let the sweeper reclaim old snapshots. A launch retrying for capacity can
+still need a snapshot after a newer generation has been published.
 
 ## Publish, prove or roll back the patched runner
 
@@ -900,9 +967,10 @@ this order:
    tries the newest again.
 3. If the newest is refused for a fault that is smaller than having no service jobs,
    accept it.
-4. Once the date has passed, service jobs no longer start. A job with `services:`
-   also runs on `ci-spot` or `ci-ondemand`, which don't use the patched runner:
-   change its capacity label until the update is through.
+4. Once the date has passed, service jobs no longer start. Ordinary services
+   also run on `ci-spot` or `ci-ondemand`, which do not use the patched runner.
+   Remove any volume marker and check that the checkout fits on the EC2
+   root disk before changing the capacity label.
 
 ### Publish by hand
 
@@ -1088,6 +1156,14 @@ version and says not to change the workflow. So such a version fails its proof. 
 jobs can be re-run once a version with
 `arm64` is live.
 
+If you roll back to a runner from before [workspace support](stack.md#private-workspace-disks),
+its listener omits the expected workspace path. The current launcher fails
+new jobs with a volume marker before the first step. It never falls back
+to ordinary task storage. Re-run the job once a version with workspace
+support is live. If ordinary task storage suffices, you can remove the
+marker instead. Keep `ci-services` if other services remain. Otherwise
+remove the label too.
+
 Going back marks the version you leave as **refused**: the weekly update never makes
 it live again. The mark is on that exact version, so a new GitHub release or a change
 to our patch, which makes a new version, is not refused. Any other move refuses
@@ -1143,6 +1219,207 @@ version older than 90 days live, or the candidate, while a clean-up runs.
 If an upload stops halfway, the next `make runner-publish` refuses and prints
 the command that removes the half; the update removes it itself. The bucket has `DeletionPolicy: Retain`, so
 deleting the stack leaves it; empty and delete it as under "Find an artifact".
+
+## Prove a private workspace
+
+### Before deploying
+
+Follow [Proving a change live](#proving-a-change-live). Get a review of
+the **combined deployable changes** on the current integration tip and
+verify checks on both architectures for the same runner files and upstream
+release. Separately obtain the milestone coordinator's turn and scope,
+including the rollback, candidate, private branch and disposable disk.
+Have later changes reviewed again before merge.
+
+Record the stack revision, template and parameters privately for rollback.
+Check the account, region and configured private canary. Record the live
+version, candidate and update workflow state. If another candidate or
+update is active, resolve ownership first. [Hold updates](#keep-the-patched-runner-up-to-date)
+and check again for queued or running updates. Leave all four vCPU budgets
+and `CanaryRepo` unchanged.
+
+Run `make test` and `make build`. Use the [deploy bucket](#deploy-and-update-the-stack)
+and create a change set for inspection. `make deploy` would execute it
+immediately.
+
+```bash
+$AWS cloudformation deploy --stack-name ci-runner \
+  --template-file build/template.yaml --s3-bucket "$B" --s3-prefix ci-runner \
+  --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset
+```
+
+Inspect all pages of `describe-change-set` for the returned change set ARN,
+then repeat with `--include-property-values` for that same ARN. Keep the
+property values private. Compare the before and after values with the
+captured baseline and the reviewed build. From a stack with both artifact
+roles, expect the following workspace changes only.
+
+| Resource | Check before and after deployment |
+|---|---|
+| Add `WorkspaceVolumeRole` | Trust `ecs.amazonaws.com` for this source account only. Check the volume policy and boundary in [the disk lifecycle](stack.md#private-workspace-disks). |
+| Update `LauncherRole`, `LauncherFunction` in place | Pass the volume role only to ECS, the execution role only to `ecs-tasks.amazonaws.com`. Check `VOLUME_ROLE_ARN` and `WORKSPACE_MAX_GIB` against the role and new `WorkspaceMaxGiB` parameter (default 200). |
+| Update `SweeperRole`, `SweeperFunction` in place | Allow `DescribeVolumes` and restrict `DeleteVolume` to account and region volumes with all three [ownership conditions](#check-a-fargate-workspace-disk). Verify that root disks and other stacks are excluded by policy. |
+
+Investigate every conditional replacement before execution. During the
+[workspace proof](persistent-volume-proof.md#deployment-checks), the basic
+view predicted a change to the sweeper permission's `SourceArn` through
+the schedule's ARN. Check the cause of each prediction against the actual
+resource IDs, role ARNs, schedule target and permission. Confirm the same
+identities again after the update, before starting any proof jobs.
+
+Stop on unresolved predictions, replacements, removals or unrelated changes. Keep both
+[artifact roles and outputs](#try-the-broker-invoker-role-and-roll-back)
+and the broker unchanged. Execute only the reviewed change set by its ID.
+Wait for the stack update, compare both deployed functions' `index.js`
+with the build, and verify the live permissions and parameters.
+
+### Exercise the deployed handoff
+
+1. [Publish by hand](#publish-by-hand) only within scope. Recheck the
+   release and `patched-runner/build.sh version <release>`. Reuse an
+   identical complete published version if available. Make it the candidate
+   and keep `live` unchanged. With updates held, dispatch the existing
+   private `patched-runner-proof.yml` directly as described there. Require
+   both architecture jobs to pass. Skip the promotion step.
+2. On a temporary branch of that private repo, run the
+   [marker alone](../README.md#a-private-workspace-on-fargate) and
+   [mixed job](persistent-volumes.md#use-the-default-size-alongside-a-service)
+   on each combination of `ci-fargate` / `ci-fargate-spot` and `x64` / `arm64`.
+   Replace the examples’ manual trigger with a push limited to the
+   temporary branch. Use the usual job labels, `ci-services`, `SAVE: 'false'` and only
+   `contents: read`. Rerun all eight cases after the first run finishes.
+   Keep the default 50 GiB in one example and request more in the other.
+   Start observing as the jobs queue. A disk can disappear before the
+   launcher's logs arrive.
+3. Before checkout verify the working directory equals the physical
+   `GITHUB_WORKSPACE`, a runner-owned, writable, empty mount distinct from
+   its parent and `RUNNER_TEMP`. Verify `CI_RUNNER_VERSION`, `runner.arch`
+   and `uname -m`. Check that `ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT` is unset
+   without printing the environment. Check checkout v6 fetched `GITHUB_SHA`.
+   Leave a test file on the workspace and check isolation in both directions
+   with the sidecar. On repeat require an empty directory and a different disk ID.
+4. Match each GitHub job ID with the webhook's `enqueued` and the queue
+   launcher's `taken over` [log lines](#read-the-logs). Check the candidate
+   version and task ARN. While it runs, compare the task's actual
+   `capacityProviderName`, definition's CPU architecture, absence of a task
+   role and runner-only workspace mount. Match the EBS attachment's `volumeId`
+   to the volume in EC2. Check size, encryption, gp3, no snapshot and the three
+   ownership tags. Confirm normal termination, deletion by ECS and final
+   disappearance for each disk. Check [scheduled recovery](#check-a-fargate-workspace-disk)
+   separately.
+
+### Troubleshoot setup
+
+| Symptom | Action |
+|---|---|
+| Missing `ci-services`, duplicate marker, unsupported field, `SAVE` or `SIZE` refusal | Follow the [workflow guide](persistent-volumes.md#if-setup-fails). A marker refusal by the launcher precedes the job stack. Share the field name alone. |
+| Launcher does not support the marker | The new listener needs a launcher that sets `CI_WORKSPACE_VERSION=1`. Check the deployed code. |
+| Patched runner did not report the expected workspace | Check the version the launcher selected and the repository path. An older listener omits the path. With both components old, the launcher can try to pull the marker image. |
+| Workspace setup failed before takeover | On a marked job, runner exit 78 tells the launcher to suggest checking the mount, ownership and versions. Check the task definition, EBS attachment and runner startup error. The checkout itself must be an empty, writable mount. Keep the guard in place. |
+| Marker or workspace differs from the task | Check the worker's archive version, service order and injected environment variable names. The hook checks evaluated settings and the physical path before steps. Keep values private. |
+| Volume creation or deletion denied | Check the role trust, boundary, pass-role conditions and the failing operation in CloudTrail. Keep the infrastructure role through deprovisioning. |
+
+Exit 78 from a sidecar or an unmarked runner has no special meaning here.
+For marked jobs the runner keeps the assignment out of the task log.
+Setup errors still reach that log. Keep local `_diag` files, any debug
+uploads and unmasked service logs private.
+
+### Roll back and hand off
+
+On failure stop new proof launches and cancel only outstanding proof runs.
+Remove the marker from any workflow that must fall back to task storage.
+On either outcome, verify the candidate is still yours, run
+`make runner-candidate-clear` and verify the original live pointer.
+Already accepted jobs keep their version. **Do not promote by hand.**
+
+Check every attempt through `STOPPED`, disk disappearance and scheduled
+job stack and registration cleanup. Remove the temporary branch. If the
+stack must go back, first drain **all** workspace launches, including
+retries and deprovisioning. Keep the infrastructure role and sweeper
+until disk cleanup finishes. Review a reverse change set against the
+saved baseline with the coordinator. Removing the new role requires
+explicit rollback scope. Preserve both artifact roles and outputs.
+Verify deployed code, parameters and budgets again.
+
+Restore the prior update workflow state in coordination with the owner.
+Report the deployed revision, versions, settings restored, cleanup and
+any unresolved work before handing back the turn. In the
+[proof record](persistent-volume-proof.md), distinguish live results
+from local tests. Omit private names, links, credentials, job contents
+and raw output.
+
+## Check a Fargate workspace disk
+
+ECS normally deletes the disk when the task stops. Keep the ECS volume
+infrastructure role in place through deprovisioning. A disk can stay
+[`deleting` for several minutes](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DeleteVolume.html).
+The [sweeper](stack.md#the-sweeper) checks for abandoned disks every 10 minutes,
+even after the job stack is gone.
+
+1. List this stack's workspace disks. EC2 runner root disks also carry the stack
+   tag. Check for exactly one of each ownership tag, including the runner
+   name. A second spelling with different capitalization also disqualifies
+   the disk.
+
+   ```bash
+   $AWS ec2 describe-volumes --filters Name=tag:ci-runner:stack,Values=ci-runner \
+     Name=tag:ci-runner:purpose,Values=workspace --output json |
+     jq '[.Volumes[] | {Id: .VolumeId, State, Created: .CreateTime,
+          Attachments: (.Attachments | if type == "array" then length else null end),
+          Owner: [.Tags[] | select(.Key | ascii_downcase |
+            IN("ci-runner:stack", "ci-runner:purpose", "ci-runner:runner"))]}]'
+   ```
+
+2. Check the runner tag `ci-runner-<UTC stamp>-<job id>`. The stamp must be
+   a valid UTC `YYYYmmddHHMMSS` no later than the disk's EC2 `CreateTime`.
+   The ID must be a positive safe integer (at most 9007199254740991)
+   with no leading zeros. Set `RUNNER` to that tag and check all attempts,
+   including those already told to stop. The task tag must match `RUNNER`
+   and `startedBy` must match `FAMILY`.
+
+   ```bash
+   FAMILY="ci-runner-job-${RUNNER#ci-runner-}"
+   for status in RUNNING STOPPED; do
+     $AWS ecs list-tasks --cluster ci-runner --family "$FAMILY" --desired-status "$status" \
+       --query taskArns --output json | jq -r '.[]' | while read -r arn; do
+       $AWS ecs describe-tasks --cluster ci-runner --tasks "$arn" --include TAGS \
+         --query "{Missing:failures[].arn,Tasks:tasks[].{Launch:startedBy,Runner:tags[?key=='ci-runner:runner'].value,Desired:desiredStatus,Last:lastStatus}}"
+     done
+   done
+   $AWS logs tail /aws/lambda/ci-runner-sweeper --since 1h --format short
+   ```
+
+3. Look for the disk ID in the log. `deferred` gives the reason. Wait until
+   more than 20 minutes have passed since `CreateTime`, the disk is
+   `available` with zero attachments, and every matching task has reached
+   `lastStatus=STOPPED` or no attempt is listed. A stop request alone
+   leaves a task running or deprovisioning.
+   Any live task in the cluster with a missing, malformed or ambiguous runner
+   tag or a conflicting `startedBy` defers all disk deletions.
+   An incomplete ECS task list or description fails the sweep before disk
+   or job stack deletion. For uncertain ownership or an incomplete lookup,
+   leave the disk alone and check the launch tags and ECS lookup errors.
+   Never retag a disk to make it eligible.
+4. `deleting workspace disk` and `reclaimed` mean EC2 accepted the request.
+   `already gone` means another deletion won the race. For `not deleted`
+   or `DescribeVolumes failed`, use the error code, time and disk ID where
+   available to check CloudTrail. For an authorization error, check the deployed
+   `SweeperRole` and the three tag conditions on `ec2:DeleteVolume`. Each
+   sweep checks ownership and task state again before retrying.
+
+**Scheduled recovery proof.** Only within the [agreed scope](#prove-a-private-workspace),
+create one dedicated blank, encrypted 1 GiB gp3 disk with the three ownership
+tags at creation and a unique test tag. Use a synthetic UTC stamp from
+before any real launch and a fresh random ID meeting the rules above.
+Confirm there is no matching registration, job, stack, task or disk.
+Save one request with a unique client token and reuse it unchanged if
+the response is uncertain. Keep the disk detached.
+Track only that disk ID. Observe `deferred: launch window` on a normal
+scheduled sweep, then the deletion after 20 minutes. Confirm the sweeper
+role in CloudTrail and the disk's disappearance. Never trigger a manual
+sweep for this test. If it remains, report it and investigate before
+handoff. Use the automated tests for live or stopping task deferrals
+and ambiguous ownership.
 
 ## Delete a job stack that won't go
 

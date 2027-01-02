@@ -26,7 +26,7 @@ The `runs-on` label that picks a CI runner's CPU architecture: `x64` or `arm64`.
 A CI runner's capacity, size and architecture together. Runners of the same shape are interchangeable.
 
 **Label contract**:
-The labels a job must carry to be served: `self-hosted`, exactly one capacity label, exactly one size label and exactly one architecture label, plus `linux` if the job wants it, the **service label** if it declares **service containers**, and a job label. Nothing else is allowed. It holds on every capacity.
+The labels a job must carry to be served: `self-hosted`, exactly one capacity label, exactly one size label and exactly one architecture label, plus `linux` if the job wants it, the **service label** if it declares **service containers** or a **volume marker**, and a job label. Nothing else is allowed. It holds on every capacity.
 
 **Job label**:
 The `runs-on` label unique to one job: `ci-job-<run_id>-<run_attempt>-<job key>-<matrix index>`. The CI runner launched for the job registers with it, so it can take no job with another job label. The job key is written by hand, since `github.job` is empty inside `runs-on`.
@@ -43,11 +43,27 @@ _Avoid_: Fargate pool
 A container a job declares under `services:`, such as a database. It runs beside the job's steps and is gone when the job ends.
 _Avoid_: container job (that is `container:`, where the steps themselves run inside an image), companion task
 
+**Persistent volume**:
+A named cache of directories that a job can leave for later jobs. Each job gets a private copy and must be able to build from empty directories.
+_Avoid_: workspace (the checkout can be one of the directories), artifact (belongs to one run)
+
+**Volume marker**:
+An entry under `services:` that requests a **persistent volume** on a **Fargate capacity**. A marker starts no **service container**.
+
+**Volume key**:
+The name by which jobs in a repository ask for the same **persistent volume**. Jobs can choose a common key across workflows, but each key still follows the repository's branch, pull request and architecture rules.
+
+**Volume generation**:
+One saved version of all the directories in a **persistent volume**. A job publishes a generation when it makes that version available to later jobs.
+
+**Volume broker**:
+The proposed broker that checks a job's request to save its **persistent volume**. A request can only concern the job's own copy.
+
 **Service job**:
-A job on a **Fargate capacity** that declares **service containers**. On an EC2 capacity, a job with services is an ordinary job.
+A job on a **Fargate capacity** that declares **service containers**, a **volume marker** or both. On an EC2 capacity, a job with services is an ordinary job.
 
 **Service label**:
-The `runs-on` label `ci-services`, which says a job declares **service containers**. A **service job** must carry it; on an EC2 capacity it changes nothing.
+The `runs-on` label `ci-services`, which says a job declares **service containers** or a **volume marker**. A **service job** must carry it. On an EC2 capacity the label changes nothing.
 
 **Handoff**:
 Passing a **service job** that GitHub has already assigned from the launcher to the job's own task, without GitHub seeing a change of **CI runner**.

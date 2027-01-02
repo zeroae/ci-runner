@@ -126,7 +126,7 @@ test('the two task definitions differ only in architecture and family: ECR image
   assert.match(x64, /NetworkMode: awsvpc\n/);
   assert.match(x64, /EphemeralStorage: \{ SizeInGiB: 50 \}\n/);
   assert.match(x64, /ExecutionRoleArn: !GetAtt RunnerExecutionRole\.Arn\n/);
-  assert.doesNotMatch(x64, /TaskRoleArn/, 'no task role: a job finds no AWS credentials');
+  assert.doesNotMatch(built, /^ +(?:TaskRoleArn|IamInstanceProfile):/m, 'no job gets a role');
   assert.match(x64, /Image: !Sub "\$\{ImageRepository\.RepositoryUri\}:latest"\n/);
   assert.match(x64, /- Name: runner\n/);
   assert.match(x64, /\n +exec \/usr\/local\/bin\/ci-runner-idle-exit "\$@"\n/);
@@ -177,16 +177,19 @@ test('the execution role may only pull the stack\'s image, write the task log gr
 // A service job's stack, secret and task definition are named <stack>-job-*.
 const JOB_RESOURCE = /(:stack\/|:secret:|:task-definition\/)\$\{AWS::StackName\}-job-\*/;
 
-test('the launcher\'s role runs only the two task definitions in the cluster, and passes only the execution role', () => {
-  const st = statements(resource('LauncherRole')).filter((s) => !JOB_RESOURCE.test(s));
+test('the launcher runs the two ordinary task definitions in the cluster and passes only the execution and volume roles', () => {
+  const st = statements(resource('LauncherRole', built)).filter((s) => !JOB_RESOURCE.test(s));
   const run = st.find((s) => /Action: ecs:RunTask\n/.test(s));
   assert.ok(run, 'no ecs:RunTask statement');
   assert.match(run, /Resource: \[!Ref RunnerTaskDefinition, !Ref Arm64RunnerTaskDefinition\]\n/);
   assert.match(run, /ArnEquals:\n\s+ecs:cluster: !GetAtt RunnerCluster\.Arn/);
-  const pass = st.filter((s) => /Action: iam:PassRole/.test(s));
-  assert.equal(pass.length, 1);
-  assert.match(pass[0], /Resource: !GetAtt RunnerExecutionRole\.Arn\n/);
-  assert.match(pass[0], /iam:PassedToService: ecs-tasks\.amazonaws\.com/);
+  const pass = st.filter((s) => /iam:PassRole/.test(s)).map((s) => s.trim().split(/\n +/));
+  assert.deepEqual(pass, [
+    ['Allow', 'Action: iam:PassRole', 'Resource: !GetAtt RunnerExecutionRole.Arn',
+      'Condition:', 'StringEquals:', 'iam:PassedToService: ecs-tasks.amazonaws.com'],
+    ['Allow', 'Action: iam:PassRole', 'Resource: !GetAtt WorkspaceVolumeRole.Arn',
+      'Condition:', 'StringEquals:', 'iam:PassedToService: ecs.amazonaws.com'],
+  ]);
   const tag = st.find((s) => /Action: ecs:TagResource\n/.test(s));
   assert.match(tag, /ecs:CreateAction: RunTask/);
   // The budget reads the cluster's tasks, and a service job's may be stopped, by
@@ -199,6 +202,31 @@ test('the launcher\'s role runs only the two task definitions in the cluster, an
     assert.doesNotMatch(s, /Action: .*(ecs:\*|ecs:(Create|Delete|Update|Register))/, s);
     assert.match(s, /RunnerCluster|RunnerTaskDefinition/, `${s}: not limited to the cluster`);
   }
+});
+
+test('the launcher gets the stack size ceiling and the role dedicated to ECS volume management', () => {
+  assert.match(resource('WorkspaceMaxGiB', built), /Type: Number\n    Default: 200\n    MinValue: 50\n    MaxValue: 16384/);
+  assert.match(resource('LauncherFunction', built), /WORKSPACE_MAX_GIB: !Ref WorkspaceMaxGiB\n/);
+  assert.match(resource('LauncherFunction', built), /VOLUME_ROLE_ARN: !GetAtt WorkspaceVolumeRole\.Arn\n/);
+  const role = resource('WorkspaceVolumeRole', built);
+  assert.match(role, /Principal: \{ Service: ecs\.amazonaws\.com \}\n +Action: sts:AssumeRole\n +Condition:\n +StringEquals:\n +aws:SourceAccount: !Ref AWS::AccountId/);
+  assert.match(role, /ManagedPolicyArns:\n +- arn:aws:iam::aws:policy\/service-role\/AmazonECSInfrastructureRolePolicyForVolumes\s*$/);
+  assert.doesNotMatch(role, /Policies:|ecs-tasks|Federated/);
+  assert.equal(built.match(/!GetAtt WorkspaceVolumeRole\.Arn/g).length, 2);
+});
+
+test('the sweeper can delete only this stack\'s workspace disks with a launch tag', () => {
+  const volumes = statements(resource('SweeperRole', built)).filter((s) => /ec2:(DescribeVolumes|DeleteVolume)/.test(s))
+    .map((s) => s.trim().split(/\n +/));
+  assert.deepEqual(volumes, [
+    ['Allow', 'Action: [ec2:DescribeInstances, ec2:DescribeVolumes]', 'Resource: "*"'],
+    ['Allow', 'Action: ec2:DeleteVolume',
+      'Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"',
+      'Condition:', 'StringEquals:', 'aws:ResourceTag/ci-runner:stack: !Ref AWS::StackName',
+      'aws:ResourceTag/ci-runner:purpose: workspace',
+      'StringLike:', 'aws:ResourceTag/ci-runner:runner: !Sub "${AWS::StackName}-??????????????-?*"'],
+  ]);
+  assert.equal(built.match(/ec2:DeleteVolume\b/g).length, 1);
 });
 
 test('the launcher keeps the waiting line in its own table, whose lapsed places expire', () => {

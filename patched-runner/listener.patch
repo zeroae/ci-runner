@@ -1,9 +1,9 @@
 diff --git a/src/Runner.Listener/Handoff.cs b/src/Runner.Listener/Handoff.cs
 new file mode 100644
-index 0000000..ba10914
+index 0000000..39f9b4d
 --- /dev/null
 +++ b/src/Runner.Listener/Handoff.cs
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,259 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -101,7 +101,8 @@ index 0000000..ba10914
 +                var container = evaluator.EvaluateJobContainer(message.JobContainer, contexts, null) != null;
 +                var services = evaluator.EvaluateJobServiceContainers(message.JobServiceContainers, contexts, null)
 +                    ?? new List<KeyValuePair<string, Pipelines.JobContainer>>();
-+                return Report(container, services.Where(x => x.Value != null).Select(x => Describe(x.Key, x.Value)), null);
++                var workspace = contexts["github"].AssertDictionary("github")["workspace"].AssertString("workspace").Value;
++                return Report(container, services.Where(x => x.Value != null).Select(x => Describe(x.Key, x.Value, workspace)), null);
 +            }
 +            catch (Exception ex)
 +            {
@@ -141,7 +142,7 @@ index 0000000..ba10914
 +
 +        // A setting the service doesn't set is left out: a launcher refuses each one it doesn't know.
 +        // `settings` names what is set but not given here.
-+        private static object Describe(string id, Pipelines.JobContainer service)
++        private static object Describe(string id, Pipelines.JobContainer service, string workspace)
 +        {
 +            var result = new Dictionary<string, object>
 +            {
@@ -150,6 +151,16 @@ index 0000000..ba10914
 +                ["ports"] = (service.Ports ?? new List<string>()).Distinct(),
 +                ["settings"] = service.Credentials != null ? new[] { "credentials" } : Array.Empty<string>(),
 +            };
++            // A launcher from before workspace disks would try to pull the marker.
++            // The path also tells a newer launcher this version's task can check the mount.
++            if (service.Image == "zeroae/volume:v1")
++            {
++                if (Environment.GetEnvironmentVariable("CI_WORKSPACE_VERSION") != "1")
++                {
++                    throw new InvalidOperationException("The CI launcher does not support this volume marker. Update the launcher before retrying.");
++                }
++                result["workspace"] = workspace;
++            }
 +            if (service.Environment?.Count > 0) { result["env"] = service.Environment; }
 +            if (!string.IsNullOrEmpty(service.Options)) { result["options"] = service.Options; }
 +            if (!string.IsNullOrEmpty(service.Entrypoint)) { result["entrypoint"] = service.Entrypoint; }
@@ -447,10 +458,10 @@ index a3693f8..9d33314 100644
                                      runOnceJobCompleted = true;
 diff --git a/src/Test/L0/Listener/HandoffL0.cs b/src/Test/L0/Listener/HandoffL0.cs
 new file mode 100644
-index 0000000..3768f32
+index 0000000..082881d
 --- /dev/null
 +++ b/src/Test/L0/Listener/HandoffL0.cs
-@@ -0,0 +1,689 @@
+@@ -0,0 +1,714 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -506,10 +517,35 @@ index 0000000..3768f32
 +            Environment.SetEnvironmentVariable("CI_HANDOFF_DIR", null);
 +            Environment.SetEnvironmentVariable("CI_RESUME_JOB", null);
 +            Environment.SetEnvironmentVariable("CI_TASK_ARCH", null);
++            Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", null);
 +            Directory.Delete(_dir, true);
 +        }
 +
 +        // The services, as GitHub evaluates them.
++
++        [Theory]
++        [InlineData(null)]
++        [InlineData("1")]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Runner")]
++        public async Task OnlyACompatibleLauncherGetsTheEvaluatedWorkspace(string version)
++        {
++            Environment.SetEnvironmentVariable("CI_WORKSPACE_VERSION", version);
++            var report = await ReportAsync(Map(("disk", Map(
++                ("image", Expr("format('zeroae/volume:v{0}', 1)")),
++                ("env", Map(("SAVE", Text("false"))))))));
++            if (version == null)
++            {
++                Assert.Contains("launcher", (string)report["error"]);
++                Assert.Empty(report["services"]);
++            }
++            else
++            {
++                var marker = Assert.Single(report["services"]);
++                Assert.Equal("/home/runner/_work/example/example", (string)marker["workspace"]);
++                Assert.Equal("false", (string)marker["env"]["SAVE"]);
++            }
++        }
 +
 +        [Fact]
 +        [Trait("Level", "L0")]

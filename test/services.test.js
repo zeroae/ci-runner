@@ -28,6 +28,7 @@ const ENV = {
   SECURITY_GROUP_ID: 'sg-0run', SUBNET_AZ_IDS: 'use1-az1,use1-az2,use1-az4',
   RUNNER_IMAGE: '1.dkr.ecr.us-east-1.amazonaws.com/ci-runner:latest', RUNNER_LOG_GROUP: '/ecs/ci-runner-runner',
   EXECUTION_ROLE_ARN: 'arn:aws:iam::1:role/PowerUserPB-ci-runner-runner-exec',
+  VOLUME_ROLE_ARN: 'arn:aws:iam::1:role/PowerUserPB-ci-runner-volumes', WORKSPACE_MAX_GIB: '200',
   PATH: `${process.env.PATH}:/launcher`,
 };
 const NAME = 'ci-runner-20261224120000-555';
@@ -50,6 +51,8 @@ const running = { lastStatus: 'RUNNING', desiredStatus: 'RUNNING', containers: [
 // Where a service's own log opens in the CloudWatch console, which writes / as $252F.
 const logOf = (id) => `https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#logsV2:log-groups/log-group/$252Fecs$252Fci-runner-runner/log-events/runner$252F${id}$252Fnew1`;
 const redis = { id: 'cache', image: 'redis', ports: ['6379'], settings: [] };
+const marker = { id: 'disk', image: 'zeroae/volume:v1', ports: [], settings: [], env: { SAVE: 'false' }, workspace: '/home/runner/_work/app/app' };
+const withDisk = { report: { services: [marker] } };
 const withCache = { report: { services: [redis] } };
 const MSG = {
   repo: 'zeroae/app', job_id: 555, run_id: 444, head_sha: 'abc123', job_name: 'build (x64, a)', services: true,
@@ -268,7 +271,7 @@ function setup({ line = fakeTable(), outage = () => false, plan = {}, watch = 0,
   };
   const template = () => JSON.parse(of('createStack')[0].TemplateBody);
   return {
-    deliver, calls, of, logs, sent, objects, saw, template, job, tmp, left, started, times, file: handoffFile,
+    deliver, calls, of, logs, sent, objects, saw, template, job, tmp, left, started, times, env, file: handoffFile,
     waited: () => (clock - T0) / 1e3,
     // Delivers one more job to this copy of the launcher; answers the version it ran on.
     next: async (m) => {
@@ -346,6 +349,170 @@ test('the task is an ordinary one but for its definition and command: same tags,
 // The same job on the other architecture, and what its task is made of there.
 const ARM = { arch: 'arm64', labels: MSG.labels.map((l) => (l === 'x64' ? 'arm64' : l)) };
 const ARCHES = [['x64', {}, 'X86_64', 'task.tar.gz'], ['arm64', ARM, 'ARM64', 'task-arm64.tar.gz']];
+
+test('an invalid volume marker fails before the stack and names the field without disclosing values', { concurrency: 6 }, (all) => {
+  const token = 'job-token-for-test';
+  const reference = '{{resolve:ssm:hidden}}';
+  const job = JSON.stringify({ variables: { 'system.github.token': { value: token } } });
+  const set = (env) => ({ ...marker, env: { ...marker.env, ...env } });
+  const cases = [
+    ['two markers', [marker, { ...marker, id: 'second' }], /one volume marker/i],
+    ['two markers among services', [marker, redis, { ...marker, id: 'second' }], /one volume marker/i],
+    ['unsupported option beside a service', [redis, { ...marker, options: '--health-cmd hidden' }], /volume marker.*options/i],
+    ['unsupported variable before a service', [set({ KEY: 'hidden' }), redis], /volume marker.*env\.KEY/i],
+    ['marker repeats a service port', [redis, { ...marker, ports: ['6379'] }], /volume marker.*ports/i],
+    ['missing SAVE', [{ ...marker, env: undefined }], /SAVE/],
+    ...['true', 'False', '0', '', 'hidden', reference, token].map((SAVE, i) => [`SAVE #${i}`, [set({ SAVE })], /SAVE/]),
+    ...['0', '01', '-1', '1.2', '2e1', ' 2', '', '2GiB', 'hidden', reference, token].map((SIZE, i) => [`SIZE #${i}`, [set({ SIZE })], /SIZE/]),
+    ['extra setting', [set({ KEY: 'hidden' })], /KEY/],
+    ['credentials', [{ ...marker, settings: ['credentials'] }], /credentials/],
+    ...Object.entries({
+      ports: ['hidden'], volumes: ['data:/hidden'], command: 'hidden', entrypoint: 'hidden', options: '--health-cmd hidden', future: 'hidden',
+    }).map(([field, value]) => [field, [{ ...marker, [field]: value }], new RegExp(field)]),
+    ['token in name', [{ ...marker, id: token }], /name/],
+    ['token in command', [{ ...marker, command: token }], /command/],
+    ['token in env name', [set({ [token]: 'hidden' })], /env/],
+    ['reference in env name', [set({ [reference]: 'hidden' })], /env/],
+    ['reference in name', [{ ...marker, id: reference }], /name/],
+    ['reference in workspace', [{ ...marker, workspace: reference }], /workspace/],
+    ['reference in mapping', [{ ...marker, volumes: ['data:/' + reference] }], /volumes/],
+  ];
+  return Promise.all(cases.map(([what, services, why]) => all.test(what, async () => {
+    const t = setup({ plan: { job, report: { services } } });
+    assert.equal(await t.deliver(), 0);
+    assert.match(t.failed(), why);
+    assert.doesNotMatch(JSON.stringify([t.logs, t.failed()]), /hidden|job-token-for-test|\{\{resolve/);
+    assert.deepEqual([t.of('createStack'), t.of('putSecret'), t.of('runTask'), t.sent], [[], [], [], []]);
+  })));
+});
+
+test('the launcher asks for workspace support and refuses a missing or different checkout path', async () => {
+  for (const workspace of [undefined, '/home/runner/_work/other/other', '/home/runner/_work/app', '/home/runner/_work/app/../.credentials']) {
+    const t = setup({ plan: { report: { services: [{ ...marker, workspace }] } } });
+    await t.deliver();
+    assert.equal(JSON.parse(t.saw()[0].slice('started '.length)).env.CI_WORKSPACE_VERSION, '1');
+    assert.match(t.failed(), /patched runner.*workspace/i);
+    assert.doesNotMatch(t.failed(), /_work/);
+    assert.deepEqual([t.of('createStack'), t.of('runTask')], [[], []]);
+  }
+});
+
+test('SIZE chooses whole GiB up to the stack ceiling and stays out of the template and logs', async () => {
+  for (const [size, limit] of [[1, 200], [200, 200], [317, 317], [201, 200], [101, 100]]) {
+    const env = { SAVE: 'false', SIZE: String(size) };
+    const t = setup({ plan: { report: { services: [{ ...marker, env }] } } });
+    t.env.WORKSPACE_MAX_GIB = String(limit);
+    await t.deliver();
+    if (size > limit) {
+      assert.match(t.failed(), /SIZE/);
+      assert.ok(!t.failed().includes(env.SIZE));
+      assert.deepEqual([t.of('createStack'), t.of('runTask')], [[], []]);
+    } else {
+      assert.equal(t.failed(), '');
+      assert.equal(t.of('runTask')[0].volumeConfigurations[0].managedEBSVolume.sizeInGiB, size);
+      assert.deepEqual(runnerEntry(t.of('putSecret')[0]).workspace, { path: marker.workspace, env });
+      assert.deepEqual(JSON.parse(environment(t, 'runner').SERVICE_LAYOUT)[0].env, ['SAVE', 'SIZE']);
+      assert.ok(!JSON.stringify([t.template(), t.logs]).includes(`"${size}"`));
+    }
+  }
+});
+
+test('ECS quoting a requested workspace size cannot put it in a job failure or the launcher log', async () => {
+  const plan = { report: { services: [{ ...marker, env: { SAVE: 'false', SIZE: '137' } }] } };
+  for (const aws of [
+    { run: awsError('ClientException', 400, "Value '137' at 'volumeConfigurations.1.managedEBSVolume.sizeInGiB' failed") },
+    { task: { lastStatus: 'STOPPED', stoppedReason: 'Could not provision a volume of 137 GiB' } },
+    { run: refused('Invalid request for 137GB of storage') },
+    { run: refused('Value (137) for parameter size is invalid') },
+    { run: refused('Value (137) for parameter volumeSize is invalid') },
+    { run: refused("Invalid value '137' for sizeInGiB") },
+    { run: refused('Volume size (137) exceeds the limit') },
+    { task: { lastStatus: 'STOPPED', containers: [{ name: 'runner', reason: 'Unable to provision a 137 GB disk' }] } },
+  ]) {
+    const t = setup({ plan, ...aws });
+    await t.deliver();
+    assert.match(t.failed(), /SIZE/);
+    assert.doesNotMatch(JSON.stringify([t.logs, t.failed()]), /137/);
+  }
+});
+
+test('an AWS storage error hides the size but keeps the field index, region and retry count', async () => {
+  const plan = { report: { services: [{ ...marker, env: { SAVE: 'false', SIZE: '1' } }] } };
+  for (const [reason, expected] of [
+    ["Value '1' at 'volumeConfigurations.1.managedEBSVolume.sizeInGiB' failed", "Value '[SIZE]' at 'volumeConfigurations.1.managedEBSVolume.sizeInGiB' failed"],
+    ['EBS volume size 1 failed in us-east-1 after 1 retry', 'EBS volume size [SIZE] failed in us-east-1 after 1 retry'],
+    ['Could not create a 1GiB volume after 1 attempt', 'Could not create a [SIZE]GiB volume after 1 attempt'],
+  ]) {
+    const t = setup({ plan, run: awsError('ClientException', 400, reason) });
+    await t.deliver();
+    assert.equal(t.failed(), expected);
+    assert.equal(t.logs[0].why, expected);
+  }
+});
+
+test('a quoted service setting containing the disk size stays private as a whole', async () => {
+  const cache = { ...redis, command: 'private-50GB' };
+  const plan = { report: { services: [marker, cache] } };
+  const reason = 'ResourceInitializationError: bad argument "private-50GB"';
+  const task = { lastStatus: 'STOPPED', containers: [{ name: 'cache', reason }] };
+  const t = setup({ plan, task, watch: Infinity });
+  await t.deliver();
+  assert.match(t.failed(), /bad argument "\[command of cache\]"/);
+});
+
+test('a marker in any position stays in the worker layout and gives only the runner a disk', async () => {
+  const disk = { ...marker, env: { SAVE: 'false', SIZE: '117' } };
+  const web = { id: 'web', image: 'nginx', ports: ['80/tcp'], settings: [] };
+  for (const services of [[disk, redis, web], [redis, disk, web], [redis, web, disk]]) {
+    const t = setup({ plan: { report: { services } } });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.logs[0].handoff, 'taken over', t.failed());
+    const d = t.definition();
+    assert.deepEqual(d.ContainerDefinitions.map((c) => c.Name), ['runner', 'cache', 'web']);
+    assert.deepEqual(d.ContainerDefinitions.filter((c) => c.MountPoints).map((c) => c.Name), ['runner']);
+    assert.deepEqual(container(d, 'runner').MountPoints, [{ SourceVolume: 'workspace', ContainerPath: marker.workspace }]);
+    assert.equal(t.of('runTask')[0].volumeConfigurations[0].managedEBSVolume.sizeInGiB, 117);
+    const layout = JSON.parse(environment(t, 'runner').SERVICE_LAYOUT);
+    assert.deepEqual(layout.map((s) => s.id), services.map((s) => s.id));
+    assert.deepEqual(layout[services.indexOf(disk)], { id: 'disk', image: 'zeroae/volume:v1', ports: [], env: ['SAVE', 'SIZE'] });
+  }
+});
+
+for (const [arch, m, cpu, file] of ARCHES) {
+  for (const [label, provider] of [['ci-fargate-spot', 'FARGATE_SPOT'], ['ci-fargate', 'FARGATE']]) {
+    test(`a volume marker alone on ${arch} and ${label} gives only the runner a fresh workspace`, async () => {
+      const t = setup({ plan: withDisk });
+      assert.equal(await t.deliver({ ...m, label }), 0);
+      assert.equal(t.failed(), '');
+      assert.equal(t.logs[0].handoff, 'taken over');
+      const d = t.definition();
+      assert.equal(d.RuntimePlatform.CpuArchitecture, cpu);
+      assert.equal(d.TaskRoleArn, undefined);
+      assert.deepEqual(d.ContainerDefinitions.map((c) => c.Image), [ENV.RUNNER_IMAGE]);
+      const runner = container(d, 'runner');
+      assert.ok(!('DependsOn' in runner));
+      assert.deepEqual(d.Volumes, [{ Name: 'workspace', ConfiguredAtLaunch: true }]);
+      assert.deepEqual(runner.MountPoints, [{ SourceVolume: 'workspace', ContainerPath: '/home/runner/_work/app/app' }]);
+      assert.deepEqual(JSON.parse(environment(t, 'runner').SERVICE_LAYOUT), [
+        { id: 'disk', image: 'zeroae/volume:v1', ports: [], env: ['SAVE'] },
+      ]);
+      const [put] = t.of('putSecret');
+      assert.deepEqual(Object.keys(JSON.parse(put.SecretString)), ['runner']);
+      assert.equal(runnerEntry(put).archive, `https://signed.example/versions/${VERSION}/${file}?for=900`);
+      const [run] = t.of('runTask');
+      assert.deepEqual(run.capacityProviderStrategy, [{ capacityProvider: provider, weight: 1 }]);
+      assert.deepEqual(run.volumeConfigurations, [{ name: 'workspace', managedEBSVolume: {
+        roleArn: ENV.VOLUME_ROLE_ARN, volumeType: 'gp3', sizeInGiB: 50, encrypted: true,
+        terminationPolicy: { deleteOnTermination: true },
+        tagSpecifications: [{ resourceType: 'volume', tags: [
+          { key: 'ci-runner:stack', value: 'ci-runner' }, { key: 'ci-runner:purpose', value: 'workspace' },
+          { key: 'ci-runner:runner', value: NAME },
+        ] }],
+      } }]);
+    });
+  }
+}
+
 for (const [arch, m, cpu, file] of ARCHES) {
   for (const label of ['ci-fargate-spot', 'ci-fargate']) {
     test(`a service job on ${arch} and ${label} gets the task definition and the archive of its architecture`, async () => {
@@ -673,14 +840,53 @@ test('a launcher copy keeps only the versions that the pointers name', async () 
   assert.deepEqual(t.fetched(), [V1, V2, V3]);
 });
 
+test('a capacity retry keeps the workspace and a lost reply repeats the same request for the same task', async () => {
+  const plan = { report: { services: [{ ...marker, env: { SAVE: 'false', SIZE: '137' } }] } };
+  const t = setup({ plan, timed: true, run: (n) => n === 1 ? refused() : { lost: awsError('RequestTimeout', 408), made: MADE } });
+  assert.equal(await t.deliver(), 0);
+  const [first, second, repeated] = t.of('runTask');
+  assert.equal(first.volumeConfigurations[0].managedEBSVolume.sizeInGiB, 137);
+  assert.notEqual(first.clientToken, second.clientToken);
+  assert.deepEqual(second, { ...first, clientToken: second.clientToken });
+  assert.deepEqual(repeated, second);
+  assert.deepEqual(t.started, [TASK]);
+  assert.equal(t.logs.at(-1).launched, TASK);
+});
+
+test('cancelling a workspace job before takeover prevents the request or stops the task', async () => {
+  const cancelled = { status: 'completed', conclusion: 'cancelled' };
+  for (const launched of [false, true]) {
+    const t = setup({ plan: withDisk, ...(launched ? { jobLater: cancelled } : { jobNow: cancelled }) });
+    assert.equal(await t.deliver(), 0);
+    assert.equal(t.logs[0].handoff, 'cancelled');
+    if (launched) assert.equal(t.of('runTask')[0].volumeConfigurations[0].managedEBSVolume.terminationPolicy.deleteOnTermination, true);
+    else assert.deepEqual(t.of('runTask'), []);
+    assert.deepEqual(t.of('stopTask').map((r) => r.task), launched ? [TASK] : []);
+    assert.ok(!t.saw().includes('first step'));
+  }
+});
+
+test('only the exact marker image gets a workspace on Fargate', async () => {
+  const images = ['zeroae/volume:v10', 'zeroae/volume:V1', 'ghcr.io/zeroae/volume:v1'];
+  const services = images.map((image, i) => ({ id: 'disk' + i, image, ports: [], settings: [] }));
+  const t = setup({ plan: { report: { services } } });
+  await t.deliver();
+  assert.deepEqual(t.definition().ContainerDefinitions.slice(1).map((c) => c.Image), images);
+  assert.equal(t.definition().Volumes, undefined);
+  assert.equal(t.of('runTask')[0].volumeConfigurations, undefined);
+  assert.equal(runnerEntry(t.of('putSecret')[0]).workspace, undefined);
+});
+
 test('an ordinary job never fetches the patched runner, on EC2 even with the service label', async () => {
   const t = setup();
   await t.deliver({ services: undefined });
   assert.equal(t.of('runTask').length, 1);
+  assert.equal(t.of('runTask')[0].volumeConfigurations, undefined);
   for (const label of ['ci-spot', 'ci-ondemand']) {
-    const e = setup();
+    const e = setup({ plan: withDisk });
     assert.equal(await e.deliver({ label }), 0);
     assert.equal(e.of('createFleet').length, 1);
+    assert.deepEqual(e.of('runTask'), []);
     assert.deepEqual(e.of('s3.get'), []);
   }
   assert.deepEqual(t.of('s3.get'), []);
@@ -693,7 +899,7 @@ test('the patched runner finds no AWS credentials in its environment, and its pr
   try { await t.deliver(); } finally { process.env = saved; }
   const started = JSON.parse(t.saw()[0].slice('started '.length));
   assert.deepEqual(started.argv, ['run', '--jitconfig']);
-  assert.deepEqual(Object.keys(started.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').sort(), ['CI_HANDOFF_DIR', 'CI_TASK_ARCH', 'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT', 'HOME', 'PATH', 'TMPDIR']);
+  assert.deepEqual(Object.keys(started.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').sort(), ['CI_HANDOFF_DIR', 'CI_TASK_ARCH', 'CI_WORKSPACE_VERSION', 'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT', 'HOME', 'PATH', 'TMPDIR']);
   assert.equal(started.env.PATH, ENV.PATH);
   assert.equal(started.mode, 0o700);
   assert.ok(!fs.existsSync(started.root));
@@ -851,6 +1057,50 @@ test('services share a named volume, which the job\'s steps find at /mnt/service
 // What makes the volumes writable, before any service that has one starts.
 const OPENER = '0-volumes';
 
+test('a service volume named workspace stays separate from the runner disk, even with two services sharing it', async () => {
+  const disk = { ...marker, env: { SAVE: 'false', SIZE: '137' } };
+  const cache = { ...redis, env: { PASSWORD: 'hidden' }, volumes: ['workspace:/data'], options: '--health-cmd "redis-cli ping"' };
+  const web = { id: 'web', image: 'nginx', ports: ['80'], settings: [], volumes: ['workspace:/site:ro', 'service-0:/extra'] };
+  const t = setup({ plan: { report: { services: [cache, disk, web] } } });
+  assert.equal(await t.deliver(), 0);
+  assert.equal(t.logs[0].handoff, 'taken over', t.failed());
+  const d = t.definition();
+  assert.deepEqual(d.ContainerDefinitions.map((c) => c.Name), ['runner', OPENER, 'cache', 'web']);
+  const [run] = t.of('runTask');
+  assert.equal(run.volumeConfigurations.length, 1);
+  const [{ name, managedEBSVolume }] = run.volumeConfigurations;
+  assert.equal(managedEBSVolume.sizeInGiB, 137);
+  assert.deepEqual(d.Volumes.filter((v) => v.ConfiguredAtLaunch), [{ Name: name, ConfiguredAtLaunch: true }]);
+  assert.equal(new Set(d.Volumes.map((v) => v.Name)).size, 3);
+  const [shared, extra] = d.Volumes.filter((v) => !v.ConfiguredAtLaunch).map((v) => v.Name);
+  const ordinary = [
+    { SourceVolume: shared, ContainerPath: '/mnt/services/workspace' },
+    { SourceVolume: extra, ContainerPath: '/mnt/services/service-0' },
+  ];
+  assert.deepEqual(container(d, 'runner').MountPoints, [...ordinary, { SourceVolume: name, ContainerPath: marker.workspace }]);
+  assert.deepEqual(container(d, OPENER).MountPoints, ordinary);
+  assert.deepEqual(container(d, 'cache').MountPoints, [{ SourceVolume: shared, ContainerPath: '/data', ReadOnly: false }]);
+  assert.deepEqual(container(d, 'web').MountPoints, [
+    { SourceVolume: shared, ContainerPath: '/site', ReadOnly: true },
+    { SourceVolume: extra, ContainerPath: '/extra', ReadOnly: false },
+  ]);
+  const layout = JSON.parse(environment(t, 'runner').SERVICE_LAYOUT);
+  assert.deepEqual(layout.map((s) => s.volumes), [cache.volumes, undefined, web.volumes]);
+  assert.deepEqual(container(d, 'runner').DependsOn, [
+    { ContainerName: 'cache', Condition: 'HEALTHY' }, { ContainerName: 'web', Condition: 'START' },
+  ]);
+  for (const id of ['cache', 'web']) assert.deepEqual(container(d, id).DependsOn, [{ ContainerName: OPENER, Condition: 'SUCCESS' }]);
+  const [put] = t.of('putSecret');
+  assert.deepEqual(Object.keys(JSON.parse(put.SecretString)).sort(), ['cache.PASSWORD', 'runner']);
+  assert.deepEqual(runnerEntry(put).workspace, { path: marker.workspace, env: disk.env });
+  assert.deepEqual(environment(t, 'cache'), { CI: 'true', GITHUB_ACTIONS: 'true', PASSWORD: 'hidden' });
+  assert.deepEqual(environment(t, 'web'), { CI: 'true', GITHUB_ACTIONS: 'true' });
+  assert.equal(container(d, OPENER).Environment, undefined);
+  assert.equal(container(d, OPENER).Secrets, undefined);
+  assert.deepEqual(run.overrides.containerOverrides.map((c) => c.name), ['runner']);
+  assert.doesNotMatch(JSON.stringify([d, t.logs]), /hidden|"137"/);
+});
+
 test('a container of its own makes the volumes writable before the services that mount them start', async () => {
   const t = setup({ plan: { report: { services: [
     { ...redis, id: 'web', volumes: ['site:/www:ro', 'data:/data'], env: { TOKEN: 's3cret' } },
@@ -892,11 +1142,20 @@ test('only a volume\'s top directory is opened, and not one that its image keeps
   assert.throws(() => execFileSync(program, args, { stdio: 'ignore' }), 'it fails if it can\'t open one');
 });
 
-test('a task has room for 9 services, or 8 with volumes', async () => {
+test('a task has room for 9 services, or 8 with ordinary volumes, with or without a marker', async () => {
   for (const [length, volumes] of [[9, undefined], [8, ['a:/a']]]) {
-    const t = setup({ plan: { report: { services: Array.from({ length }, (_, i) => ({ ...redis, id: `s${i}`, ports: [], volumes })) } } });
+    const sidecars = Array.from({ length }, (_, i) => ({ ...redis, id: `s${i}`, ports: [], volumes }));
+    for (const services of [sidecars, [...sidecars, marker]]) {
+      const t = setup({ plan: { report: { services } } });
+      await t.deliver();
+      assert.equal(t.logs[0].handoff, 'taken over', t.failed());
+      assert.equal(t.definition().ContainerDefinitions.length, 10);
+    }
+    const extra = { ...redis, id: 'extra' };
+    const t = setup({ plan: { report: { services: [...sidecars, marker, extra] } } });
     await t.deliver();
-    assert.equal(t.definition().ContainerDefinitions.length, 10);
+    assert.match(t.failed(), new RegExp(`it has ${length + 1} services, and a task holds at most ${length}`));
+    assert.deepEqual([t.of('createStack'), t.of('runTask')], [[], []]);
   }
 });
 
@@ -977,6 +1236,7 @@ const REFUSED = [
   ['UDP', { report: { services: [{ ...redis, id: 'dns', ports: ['53:53/udp'] }] } }, cant('the service dns sets ports with UDP')],
   ['a port out of range', { report: { services: [{ ...redis, ports: ['70000'] }] } }, cant('the service cache sets ports that are not like 6379 or 6379:6379')],
   ['two services on one port', { report: { services: [redis, { ...redis, id: 'other', ports: ['6379:6379'] }] } }, cant('the services cache and other use the same port')],
+  ['two services on one port with a marker between them', { report: { services: [redis, marker, { ...redis, id: 'other', ports: ['6379:6379'] }] } }, cant('the services cache and other use the same port')],
   // ECS takes 10 containers in a task.
   ['more services than a task holds', { report: { services: Array.from({ length: 10 }, (_, i) => ({ ...redis, id: `s${i}`, ports: [] })) } }, cant('it has 10 services, and a task holds at most 9')],
   ['more services than a task with volumes holds', { report: { services: Array.from({ length: 9 }, (_, i) => ({ ...redis, id: `s${i}`, ports: [], ...(i === 5 && { volumes: ['a:/a'] }) })) } }, cant('it has 9 services, and a task holds at most 8 if one has volumes')],
@@ -1502,6 +1762,26 @@ test('the services have 6 minutes from when their task has its machine, however 
   }
 });
 
+test('only the workspace setup exit from a marked runner tells the author to check the mount and versions', async () => {
+  const disk = { ...marker, env: { SAVE: 'false', SIZE: '117' } };
+  const cache = { ...redis, options: '--health-cmd true' };
+  for (const [services, name, exitCode, expected] of [
+    [[disk], 'runner', 78, /workspace.*mount.*version/i],
+    [[cache, disk], 'runner', 1, /runner exited with code 1/],
+    [[cache], 'runner', 78, /runner exited with code 78/],
+    [[cache, disk], 'cache', 78, /cache exited with code 78/],
+  ]) {
+    const task = name === 'runner'
+      ? { lastStatus: 'STOPPED', stopCode: 'EssentialContainerExited', stoppedReason: 'Essential container in task exited', containers: [{ name, exitCode }] }
+      : failedToStart({ cache: { exitCode, healthStatus: 'UNKNOWN' } });
+    const t = setup({ plan: { report: { services } }, task, watch: Infinity });
+    await t.deliver();
+    assert.match(t.failed(), expected);
+    assert.doesNotMatch(t.failed(), /117|false|_work/);
+    assert.equal(t.logs[0].why, t.failed());
+  }
+});
+
 // ECS's words for a task that ends, once it has stopped or is about to.
 const OOM = (id) => `${id} exited with code 137 (OutOfMemoryError: container killed), which by itself doesn't fail the job. Its log: ${logOf(id)}`;
 const PULL = 'CannotPullContainerError: failed to resolve ref docker.io/library/rediss:latest: not found';
@@ -1767,6 +2047,26 @@ const shownAs = (task, runner, services) => ({ desiredStatus: 'RUNNING', ...task
 ] });
 const waitingFor = (services) => shownAs({ lastStatus: 'PENDING' }, {}, services);
 const failedToStart = (services) => shownAs({ lastStatus: 'STOPPED', desiredStatus: 'STOPPED', stopCode: 'TaskFailedToStart', stoppedReason: 'Task failed to start' }, { lastStatus: 'STOPPED' }, services);
+
+test('workspace SIZE leaves the service name, exit code and CloudWatch link intact', async () => {
+  const disk = { ...marker, env: { SAVE: 'false', SIZE: '1' } };
+  const volume = { ...redis, id: 'volume', options: '--health-cmd true' };
+  const task = failedToStart({ volume: { exitCode: 1, healthStatus: 'UNKNOWN' } });
+  const t = setup({ plan: { report: { services: [disk, volume] } }, task, watch: Infinity });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: Task failed to start; the service volume stopped while the job waited for its services to be healthy:\nvolume exited with code 1. Its log: ${logOf('volume')}`);
+});
+
+test('a pull failure keeps its image tag and retry count even when they match SIZE', async () => {
+  const disk = { ...marker, env: { SAVE: 'false', SIZE: '16' } };
+  const image = 'my-volume:16';
+  const reason = `CannotPullContainerError: pull image manifest has been retried 16 time(s): failed to resolve ref docker.io/library/${image}: not found`;
+  const task = { ...failedToStart({ cache: { image, lastStatus: 'STOPPED' } }), stoppedReason: reason };
+  const t = setup({ plan: { report: { services: [disk, { ...redis, image }] } }, task, watch: Infinity });
+  await t.deliver();
+  assert.equal(t.failed(), `The job's task ended before its first step: ${unpulled('cache', reason)}`);
+});
+
 const checked = (...ids) => ({ report: { services: ids.map((id, i) => ({ ...redis, id, ports: [`${6000 + i}`], options: '--health-cmd true' })) } });
 // Shows the task as each of these in turn, then as the last one again and again.
 const inTurn = (...shown) => { const left = [...shown]; return () => (left.length > 1 ? left.shift() : left[0]); };
@@ -1794,6 +2094,24 @@ test('the patched runner keeps its session until the services are healthy, so th
 });
 
 const stopped = [{ cluster: 'ci-runner', task: TASK, reason: 'ci-runner launcher: the job ended before its first step' }];
+test('a marked job waits for the sidecar and stops its task on failure or cancellation', async () => {
+  const services = [marker, { ...redis, options: '--health-cmd "redis-cli ping"', volumes: ['workspace:/data'] }];
+  for (const cancel of [false, true]) {
+    let looks = 0;
+    const t = setup({ plan: { report: { services }, cancelled: cancel && 'cancel' }, task: (file) => {
+      if (++looks === 2 && cancel) fs.writeFileSync(file('cancel'), '');
+      return waitingFor({ cache: looks === 1 || cancel ? 'UNKNOWN' : 'UNHEALTHY' });
+    } });
+    assert.equal(await t.deliver(), 0);
+    assert.ok(looks >= 2);
+    assert.ok(!t.saw().includes('release'));
+    assert.equal(t.failed(), cancel ? '' : `A service failed before the job's first step:\ncache is unhealthy: its --health-cmd kept failing. Its log: ${logOf('cache')}`);
+    assert.equal(t.logs[0].handoff, cancel ? 'cancelled' : 'failed');
+    assert.deepEqual(t.of('stopTask'), stopped);
+    assert.deepEqual(t.sent, []);
+  }
+});
+
 for (const [what, task, why] of [
   ['becomes unhealthy', inTurn(waitingFor({ db: 'UNKNOWN', cache: 'HEALTHY' }), waitingFor({ db: 'UNHEALTHY', cache: 'HEALTHY' })),
     `A service failed before the job's first step:\ndb is unhealthy: its --health-cmd kept failing. Its log: ${logOf('db')}`],
@@ -1909,6 +2227,7 @@ const healthy = { ...java, options: '--health-cmd true' };
 for (const [what, services, task, why] of [
   ['its one service\'s, without a health check', [java], notPulled({ java: none }), noVersion('java', IBM)],
   ['its one service\'s, with a health check', [healthy], notPulled({ java: none }), noVersion('java', IBM)],
+  ['its one service\'s, beside a volume marker', [java, marker], notPulled({ java: none }), noVersion('java', IBM)],
   // ECS says neither which image nor which service.
   ['that of one of two services', [redis, java], notPulled({ cache: none, java: none }), `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
   ['that of one of two, while the other ran', [{ ...redis, options: '--health-cmd true' }, java], notPulled({ cache: yes, java: none }), `the image of one of its services has no arm64 version, and AWS doesn't say which: cache (redis), java (${IBM}). ${INSTEAD}`],
@@ -2424,7 +2743,7 @@ test('the sweeper stops a service job\'s task after 2 hours', async () => {
   const task = await serviceTask();
   const stopped = [];
   const sweep = (minutes) => sweeper.createHandler({
-    ec2: { describe: async () => [], terminate: assert.fail },
+    ec2: { describe: async () => [], describeVolumes: async () => ({ Volumes: [] }), terminate: assert.fail },
     ecs: { listTasks: async () => ({ taskArns: [TASK] }), describeTasks: async () => ({ tasks: [task] }), stopTask: async (i) => { stopped.push(i.task); } },
     cloudformation: { describeStacks: async () => ({ Stacks: [] }) },
     secret: { get: async () => ({}) }, fetch: assert.fail, now: () => T0 + minutes * 60e3, env: ENV, log: () => {},
