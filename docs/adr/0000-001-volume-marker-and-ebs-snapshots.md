@@ -33,6 +33,8 @@ Mappings must be writable and their destinations must be disjoint. Allow the fol
 
 The runner's home contains its credentials. Even the whole `.cargo` directory would carry a previous job's [vCPU setting](../stack.md#the-fargate-capacities) into the next build. Keep runner internals, system directories and `/mnt/services` outside the allowed paths.
 
+The runner makes the mappings available at job setup. If a step removes a link, the runner leaves the path as the step left it. A later step that recreates the directory writes to the task's temporary disk.
+
 The workflow author controls checkout. A workflow that keeps the [whole workspace](../persistent-volumes.md#try-two-builds) should set `clean: false` and `persist-credentials: false` on `actions/checkout`. The runner leaves the action's inputs alone. If only a build directory persists, [check out beside it](../persistent-volumes.md#keep-only-a-build-directory). A fresh checkout can remove a link inside its destination even with cleaning disabled.
 
 ## Size

@@ -101,6 +101,9 @@ service declaring `registry:/data` would get a separate, empty or image-seeded
 
 ### Keep only a build directory
 
+The runner sets up the paths once, before the first step. It does not
+repair links deleted by later steps.
+
 On a fresh workspace, checkout can delete a link to `target` even with
 `clean: false`. The [local checkout test](persistent-volume-proof.md#local-checkout-results)
 found that the old files survived on disk, but the build could no longer
