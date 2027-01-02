@@ -295,7 +295,6 @@ test('only the sweeper retires snapshots and deletes stale catalog records', () 
       'Condition:', 'ForAllValues:StringLike:', 'dynamodb:LeadingKeys: ["attempt/*", "pending/history/*", "quota/*", "readers/*"]',
       'ForAnyValue:StringEquals:', 'dynamodb:EnclosingOperation: ["TransactWriteItems"]'],
   ]);
-  assert.equal(built.match(/!GetAtt VolumeTable\.Arn/g).length, 16);
 });
 
 // Service jobs (#78).

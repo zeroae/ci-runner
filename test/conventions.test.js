@@ -48,6 +48,11 @@ test('only the two broker callers and the main-branch publisher trust web identi
   assert.deepEqual(roles.map((r) => r.name).sort(), ['ArtifactRole', 'BrokerInvokerRole', 'ImagePushRole']);
 });
 
+test('only the launcher, sweeper, volume broker and publisher have catalog access', () => {
+  const grants = resources.filter((r) => r.type.startsWith('AWS::IAM::') && /\bVolumeTable\b/.test(r.body));
+  assert.deepEqual(grants.map((r) => r.name).sort(), ['LauncherRole', 'SweeperRole', 'VolumeBrokerRole', 'VolumePublisherRole']);
+});
+
 test('neither broker has a Function URL or resource policy', () => {
   for (const r of resources.filter((r) => ['AWS::Lambda::Url', 'AWS::Lambda::Permission'].includes(r.type))) {
     assert.doesNotMatch(r.body, /(Artifact|Volume)BrokerFunction|(artifact|volume)-broker/, r.name);
