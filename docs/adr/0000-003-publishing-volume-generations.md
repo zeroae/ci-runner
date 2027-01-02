@@ -17,7 +17,7 @@ The marker's `env.SAVE` defaults to `true`. Only a successful job with permissio
 
 If requesting or creating a snapshot fails, report a warning and leave the build result and the published generation intact. A waiting job that sees a terminal error stops waiting, reports the failure and uses the previous available generation under the inheritance rules, or starts empty. An invalid marker or missing required permission is a setup error.
 
-Authors who want consecutive builds to pick up one another's changes can put them in the same GitHub concurrency group and request the wait. Waiting alone leaves builds free to run in parallel.
+Authors who want consecutive builds to pick up one another's changes can put them in the same GitHub concurrency group and request the wait. Waiting alone leaves builds free to run in parallel. We default to using a ready generation because even a small change can take longer to save than to rebuild. In the [Fargate prototype](../persistent-volume-proof.md#saving-the-disk), EC2 acknowledged the request in under half a second, but EBS took 36–46 seconds to finish a subsequent save.
 
 ## Retention
 

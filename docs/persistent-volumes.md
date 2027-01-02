@@ -171,6 +171,12 @@ with Fargate as the enabled destination, use
 
 ## Waiting for a save
 
+Leave `WAIT_FOR_SNAPSHOT` off when an older snapshot or an empty volume
+is good enough. In the [Fargate build experiment](persistent-volume-proof.md#is-an-incremental-build-faster-after-waiting-for-ebs),
+even the fastest save took 35.8 seconds. A ready snapshot saved about
+5 seconds on arm64 and 17 seconds on x64 for that small project. Only
+the time left when the next job arrives counts against those savings.
+
 Parallel jobs can start from the same generation. The first successful
 publication wins. The other job's files are discarded without changing
 its result. If each job should see its predecessor's save, give all

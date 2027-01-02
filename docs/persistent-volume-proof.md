@@ -1,10 +1,11 @@
 # Prove persistent volumes on Fargate
 
-**Before writing the implementation spec**, finish the live Fargate and
-EBS measurements. The [throwaway prototype](https://github.com/zeroae/ci-runner/tree/3f66cd87e5ec53cc99183adb810863b7b766b90e/scripts/prototype-volumes)
+**A ready snapshot saved time. Waiting for a new one cost more than
+rebuilding this project.** The [throwaway prototype](https://github.com/zeroae/ci-runner/tree/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes)
 on `prototype/fargate-persistent-volumes` ran real GitHub jobs on local
-Linux arm64 Docker runners. The [workflow guide](persistent-volumes.md)
-describes the proposed contract. The shared stack is unchanged.
+Linux arm64 Docker runners and a separate [EBS benchmark](#is-an-incremental-build-faster-after-waiting-for-ebs)
+on Fargate. The [workflow guide](persistent-volumes.md) describes the
+proposed contract. The shared stack is unchanged.
 
 Keep prototype code on a separate branch. Use a private scratch repository,
 disposable files and isolated storage. Follow the [live proof procedure](runbook.md#proving-a-change-live)
@@ -73,6 +74,9 @@ from `src`. Repeat with a new workspace linked to the same storage.
 
 ### Still to prove on Fargate
 
+The standalone tasks restored both directories from one disk. The
+remaining checks exercise GitHub jobs through the launcher.
+
 - Repeat the guide's two builds and the `src`/`target` case on a fresh task
   each time. Check the actual commit, file ownership, working directory,
   writes through each link and restored bytes on both architectures.
@@ -97,8 +101,9 @@ progress and its sibling pending in the same concurrency group.
 Failed and cancelled jobs also obtained valid tokens. **Keep the
 independent GitHub success check.** Without `id-token: write`, the writer
 failed setup and `SAVE: 'false'` ran successfully. The controller held
-the copy in memory. STS exchange, a durable broker acknowledgement and
-EBS snapshot creation remain unproven.
+the copy in memory. The Fargate probe requested real snapshots from a
+separate controller. The hook still needs to exercise STS exchange and
+receive a durable acknowledgement from the volume broker.
 
 ### Still to prove with a broker
 
@@ -112,28 +117,63 @@ with saving enabled. Repeat with `SAVE: 'false'` and no permission.
 
 ## Is an incremental build faster after waiting for EBS?
 
-**Unknown.** Three local trials per case built Zstandard 1.5.7 on arm64
-with two CPUs and 8 GiB. Median compile times were 7.114 s without a
-volume, 6.953 s on an empty volume, 0.249 s after an unchanged restore
-and 0.607 s with one source edit. The unchanged build saved 6.704 s
-against the empty volume before copy, launch and waiting costs. All
-[twelve trials](https://github.com/zeroae/ci-runner/blob/3f66cd87e5ec53cc99183adb810863b7b766b90e/scripts/prototype-volumes/local.csv)
-produced identical compressed output. Keep the workload and measure it
-on both Fargate architectures. The eight ECS request pairs passed local
-SDK validation. No live EBS latency has been measured.
+**Keep `WAIT_FOR_SNAPSHOT` off by default.** For an unchanged build,
+a ready snapshot saved 4.9 s on arm64 and 16.6 s on x64 compared with
+using no volume. Even the fastest save took 35.8 s. Wait when freshness
+matters or when the build time saved exceeds the *remaining* wait.
 
-### Still to measure on Fargate
+We repeated the [local Zstandard 1.5.7 build](https://github.com/zeroae/ci-runner/blob/3f66cd87e5ec53cc99183adb810863b7b766b90e/scripts/prototype-volumes/local.csv)
+on 20 standalone Fargate On-Demand tasks in us-east-1 on 2027-01-02 UTC.
+Each task used 2 vCPUs and 8 GiB. The EBS cases used a new encrypted
+50 GiB gp3 volume mounted at the workspace's parent. Within each trial,
+the unchanged and edited tasks restored separate copies of the first save.
+All eight restores recovered the registry marker beside the checkout.
+Fresh builds compiled 45 objects, unchanged restores compiled zero, and
+each edit recompiled one. All 20 tasks produced identical compressed bytes.
 
-Use the same real build, toolchain, architecture, capacity and CPU size
-within each comparison. Repeat with no marker, an empty volume, a restored
-unchanged tree and a restored tree with one source edit. Verify equivalent
-build outputs. Repeat on x64 and arm64, keeping their results separate.
+| Median time, two matched trials per architecture | arm64 | x64 |
+|---|---:|---:|
+| No volume | 32.1 s | 46.9 s |
+| Empty EBS volume | 43.9 s | 54.4 s |
+| Ready snapshot, unchanged | 27.2 s | 30.3 s |
+| Ready snapshot, one edit | 29.4 s | 29.8 s |
+| Unchanged, waiting from first save acknowledgement (estimate) | 101.1 s | 97.0 s |
 
-Record each trial's volume size, bytes used and changed, task launch to
-first step, checkout and build durations, time to acknowledge the save,
-EBS time to completion, next job's wait and total elapsed time for both
-jobs. Compare the time saved building with the time spent restoring and
-waiting. Report the range and sample count, including any wait timeouts.
+The first four rows run from ECS task creation through checkout, build,
+output verification and disk flush. The estimate adds each trial's
+observed wait for the first snapshot to its unchanged task time. It
+assumes the next job arrives immediately. GitHub scheduling and broker
+latency remain unmeasured. The actual pairs, from creating the first EBS
+task through flushing the unchanged restore, took 158.0–158.6 s on arm64
+and 168.4–171.3 s on x64 including controller delays and task handoff.
+
+### Saving the disk
+
+The controller requested a snapshot after the flush and stopped the task
+as soon as EC2 acknowledged the request. Across 14 calls, `CreateSnapshot`
+took 315–461 ms (median 357 ms). All snapshots completed within five
+minutes. EBS reported these intervals between start and completion.
+
+| Save | Samples | Median | Range |
+|---|---:|---:|---:|
+| First build | 6 | 79.4 s | 51.6–82.5 s |
+| Unchanged restore | 4 | 40.8 s | 35.8–46.1 s |
+| One edit | 4 | 38.4 s | 36.4–43.9 s |
+
+The 35–37 MB tree occupied a volume with 988.5–990 MiB of written blocks
+at first save. Compared with that snapshot, 16–16.5 MiB of blocks changed
+on an unchanged build and 22.5–23.5 MiB with one edit. These measurements
+alone cannot predict storage charges or timings for a larger build.
+
+The first run on each architecture stopped after the cold build when a
+five-minute disk cleanup check expired. Both snapshots had completed.
+We included their EBS timestamps and used runs 2 and 3 for the matched
+comparison. Five detached volumes still showed `deleting` after EC2
+accepted deletion. Keep cleanup separate from the decision to restore.
+See the [trial data](https://github.com/zeroae/ci-runner/blob/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes/live.csv)
+and [measurement procedure](https://github.com/zeroae/ci-runner/blob/a3514cca7186f5beba259ed8cd7696e789d90259/scripts/prototype-volumes/README.md#reading-the-measurements).
+
+### Still to prove with concurrent GitHub jobs
 
 Run two writers from one generation and check that only one publishes.
 Repeat with [concurrency and waiting](persistent-volumes.md#waiting-for-a-save).

@@ -1548,8 +1548,10 @@ runbook says what they mean to the owner.
 
 The [workflow guide](persistent-volumes.md) describes a proposal. The
 current launcher would try to start the marker as a service container.
-The [prototype](persistent-volume-proof.md) must first prove the path
-mappings, completion hook and snapshot timings.
+The [prototype](persistent-volume-proof.md) tested checkout and the
+completion hook on local GitHub runners and measured snapshot timing on
+standalone Fargate tasks. Their integration through the launcher and
+volume broker remains untested.
 
 1. During [the service job handoff](#a-service-job), recognize one
    [volume marker](adr/0000-001-volume-marker-and-ebs-snapshots.md) in
