@@ -101,13 +101,81 @@ The [compile times](local.csv) exclude the copy, launch, checkout and snapshot w
 numbers do not predict Fargate performance. The observed runner image
 ID was `6e3b0117b5ed` and the patched runner was `2.339.1-0824243c8bda`.
 
-### Fargate timing probe
+## Does waiting pay for this build on Fargate?
 
-**Live timings outstanding.** The default command validates eight ECS
-input pairs against the local AWS SDK. The live command costs money
-and uses the existing ci-runner cluster, networking, image, log group and
-execution role in us-east-1. It runs one standalone 2-vCPU task at a time,
-outside the launcher's waiting line. Check capacity first. See the
+**Only if most of the wait has already elapsed.** Open the
+[timing comparison](timings.html) and move the slider to see when
+reuse starts saving time. The [20 task records](live.csv)
+are from 2027-01-02 UTC in us-east-1. Standalone Linux Fargate 1.4.0
+On-Demand tasks used 2 vCPUs, 8 GiB and runner image digest
+`sha256:2f3dd5b6fc26b665378f0fe2d40b462aac60ce794d8f94e6c8a17163ffa8cd36`.
+Each EBS task got a new encrypted 50 GiB gp3 disk with ext4 mounted at
+`/home/runner/_work/zstd`. Both restores used the same cold snapshot
+within each trial. All eight restores recovered a separate registry
+marker. All 20 builds passed the round trip and had identical compressed
+output. Fresh builds compiled 45 objects, unchanged restores compiled
+none and each edit recompiled one.
+
+| Median from ECS creation through flush, matched trials 2 and 3 | arm64 | x64 |
+|---|---:|---:|
+| No volume | 32.1 s | 46.9 s |
+| Empty EBS disk | 43.9 s | 54.4 s |
+| Ready snapshot, unchanged | 27.2 s | 30.3 s |
+| Ready snapshot, one edit | 29.4 s | 29.8 s |
+| Unchanged, arriving at first snapshot acknowledgement (model) | 101.1 s | 97.0 s |
+
+For the last row add each cold save's observed wait to the corresponding
+unchanged restore. A job arriving later only pays the remaining wait.
+The measured elapsed time from creating the cold task through the next
+unchanged task's flush was 158.0–158.6 s on arm64 and 168.4–171.3 s on
+x64. Those pairs include the probe's CloudWatch delay, stop and relaunch
+overhead. The probe used a shell checkout of public source. GitHub
+scheduling, OIDC and broker publication were outside this experiment.
+
+### How long did saving take?
+
+All 14 `CreateSnapshot` requests returned in 315–461 ms (median 357 ms).
+All completed within five minutes. The table uses the EBS service's
+[completion and start timestamps](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Snapshot.html).
+
+| Save | Count | Median to completion | Range | Changed blocks vs cold |
+|---|---:|---:|---:|---:|
+| First | 6 | 79.4 s | 51.6–82.5 s | — |
+| Unchanged restore | 4 | 40.8 s | 35.8–46.1 s | 16–16.5 MiB |
+| One edit | 4 | 38.4 s | 36.4–43.9 s | 22.5–23.5 MiB |
+
+The checkout and registry occupied 35–37 MB. The first snapshot covered
+988.5–990 MiB of written blocks across the volume. We counted
+[changed blocks](https://docs.aws.amazon.com/ebs/latest/APIReference/API_ListChangedBlocks.html)
+relative to the cold snapshot and multiplied by the reported block size.
+Neither figure gives the incremental bill.
+
+### Reading the measurements
+
+- `launch_ms` ends at the shell script's first timestamp. `until_flush_ms`
+  starts at ECS task creation and includes launch, checkout, compilation,
+  verification and `sync -f`. `cold_to_warm_ms` covers the measured pair
+  described above. Times for individual tasks exclude their next save.
+- `ack_ms` measures the controller's EC2 call. `ebs_ms` measures EBS
+  completion. `observed_wait_ms` runs from acknowledgement until the
+  controller sees completion, polling about every two seconds.
+- The first run on each architecture ended after the cold task when a
+  five-minute disk cleanup check expired. Both snapshots had completed.
+  We recovered task timings from ECS and CloudWatch and snapshot timings
+  from EC2. The two missing polling intervals are blank. We retained
+  these runs for the snapshot range and excluded them from matched pairs.
+- Five detached disks remained visible as `deleting` after ECS stopped
+  the tasks. CloudTrail confirmed EC2 accepted all five deletions.
+  We verified all 20 tasks stopped and removed the temporary roles and
+  snapshots. The revised probe separates cleanup from snapshot timing.
+
+### Repeat the Fargate timing probe
+
+The default command validates eight ECS input pairs against the local AWS
+SDK. The live command costs money and uses the existing ci-runner cluster,
+networking, image, log group and execution role in us-east-1. Each command
+runs one standalone 2-vCPU task at a time outside the launcher's waiting
+line. Check capacity first. See the
 [runbook](../../docs/runbook.md#proving-a-change-live) for shared-stack work.
 
 ```bash
@@ -121,20 +189,16 @@ The profile defaults to `zeroae-code/ZAEPowerUserAccess`. Use
 Otherwise the live command attempts to create a temporary role for ECS
 with the AWS managed volume policy and the stack's permissions boundary.
 No job gets a task role. The controller polls CloudWatch for the flush,
-requests a snapshot while the task is alive, stops the task and times
-completion at two-second resolution. It measures both restores from the
-same cold snapshot. The live timing probe uses a shell checkout of public
-source, separate from the GitHub hook experiment.
-
-Repeat each architecture for a range. Compare launch and build times plus
-the portion of the snapshot wait that actually delays the next job.
-`rebuilt_bytes` sums files modified during compilation. It does not measure
-EBS changed blocks, storage charges or snapshot size.
+requests a snapshot while the task is alive and stops the task as soon
+as EC2 acknowledges the request. For block comparisons, the controller
+needs `ebs:ListChangedBlocks`. Each trial reports its own timings.
+Use ECS task creation timestamps and the unchanged build's `flush_done`
+to calculate the interval across both tasks.
 
 On exit the controller requests removal of its task definitions and
-snapshots and waits for ECS to remove the disks before retiring any role
-it created. Logs follow the existing retention policy. If interrupted,
-use the printed `volume-proof-…` identifier to reconcile tasks by
-`startedBy`, task families by prefix, disks and snapshots by tag, and the
-temporary `PowerUserPB-` role by name. Keep the role until ECS finishes
-detaching and deleting its volumes.
+snapshots. It retires its temporary role once tasks reach `STOPPED` and
+any remaining disks have detached and entered deletion. Logs follow the
+existing retention policy. If interrupted, use the printed `volume-proof-…`
+identifier to reconcile tasks by `startedBy`, task families by prefix,
+disks and snapshots by tag, and the temporary `PowerUserPB-` role by
+name. Keep the role through ECS deprovisioning.

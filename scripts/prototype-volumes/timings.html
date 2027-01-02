@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fargate volume timings</title>
+<style>
+:root{color-scheme:light dark;--plain:var(--chart-2,#7299bc);--empty:var(--chart-3,#9d86c1);--saved:var(--chart-1,#27a497);--delay:var(--chart-4,#deb361);--rule:var(--border,#8886)}
+body{margin:0;font:14px/1.45 var(--font-sans,system-ui);color:var(--foreground,light-dark(#19222d,#e4ebef))}
+main{max-width:760px;margin:auto}h2,h3,p{margin:0 0 8px}h2{font-size:19px;letter-spacing:-.4px}h3{font-size:14px}
+.small,small{font-size:12px;opacity:.78}section{border-top:1px solid var(--rule);padding:12px 0 8px}
+.picker{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+button{color:inherit;background:none;border:1px solid var(--rule);border-radius:6px;font:inherit;font-size:12px;padding:5px 8px;cursor:pointer}
+button[aria-pressed=true]{border-color:var(--saved);background:color-mix(in srgb,var(--saved) 14%,transparent)}
+label{display:flex;justify-content:space-between;gap:8px;align-items:center}
+input{width:100%;margin:12px 0 4px;accent-color:var(--saved);cursor:pointer}output{white-space:nowrap}output,b{font-variant-numeric:tabular-nums;font-weight:650}
+.row{display:grid;grid-template-columns:100px 1fr 68px;align-items:center;gap:8px;margin:6px 0;font-size:13px}
+.row b{text-align:right}.track{display:flex;align-items:stretch;height:17px;border-radius:3px;overflow:hidden;background:color-mix(in srgb,currentColor 5%,transparent)}
+.wait{background:var(--delay)}.restored{background:var(--saved)}.plain{background:var(--plain)}.empty{background:var(--empty)}
+.legend{display:flex;gap:6px 17px;flex-wrap:wrap;font-size:12px;margin:8px 0 14px}
+i{display:inline-block;height:10px;width:10px;border-radius:2px;margin-right:5px}
+.result{margin:8px 0 0;font-size:13px}.group{margin-bottom:15px}
+@media(max-width:480px){.row{grid-template-columns:82px 1fr 54px;gap:5px;font-size:12px}}
+</style>
+<main>
+<h2>How much of the snapshot wait lands on the next build?</h2>
+<p class="small">Zstandard 1.5.7 · Fargate On-Demand · 2 vCPUs, 8 GiB · <span style="white-space:nowrap">us-east-1</span></p>
+<section>
+<div class="picker"><button id="warm" aria-pressed="true">No source changes</button><button id="edit" aria-pressed="false">One file edited</button></div>
+<label for="gap">Delay from first save request acknowledgement to next job <output id="val"></output></label>
+<input id="gap" type="range" min="0" max="100" value="0" step="1">
+<div class="legend"><span><i class="plain"></i>No volume</span><span><i class="empty"></i>Empty volume</span><span><i class="wait"></i>Remaining wait</span><span><i class="restored"></i>Restored task</span></div>
+<div id="chart" aria-live="polite"></div>
+</section>
+<section class="small">Estimates use the median of two matched trials per architecture. Task time runs from ECS creation through output verification and disk flush. For each restore, the model subtracts the selected gap from the measured wait for its cold snapshot, down to zero. GitHub scheduling and the next save are excluded.</section>
+</main>
+<script>
+const rows={"arm64": [{"baseline": 34.927, "cold": 42.93, "warm": 30.099, "edit": 28.662, "wait": 65.688}, {"baseline": 29.271, "cold": 44.829, "warm": 24.375, "edit": 30.157, "wait": 82.118}], "x64": [{"baseline": 44.536, "cold": 54.416, "warm": 28.746, "edit": 28.083, "wait": 79.965}, {"baseline": 49.209, "cold": 54.39, "warm": 31.78, "edit": 31.506, "wait": 53.456}]}
+const byId=id=>document.getElementById(id)
+// With two matched runs the median is the midpoint.
+const med=([a,b])=>(a+b)/2
+let trial='warm'
+function bar(title,kind,time,delay){
+ return '<div class="row"><span>'+title+'</span><div class="track"><span class="wait" style="width:'+delay/1.30+'%"></span><span class="'+kind+'" style="width:'+time/1.30+'%"></span></div><b>'+(time+delay).toFixed(1)+' s</b></div>'
+}
+function draw(){
+ const gap=Number(byId('gap').value)
+ byId('val').textContent=gap+' s'
+ for (const t of ['edit','warm'])byId(t).setAttribute('aria-pressed',trial===t)
+ byId('chart').innerHTML=['arm64','x64'].map(arch=>{
+  const samples=rows[arch]
+  const fresh=med(samples.map(x=>x.baseline))
+  const empty=med(samples.map(x=>x.cold))
+  const restored=med(samples.map(x=>x[trial]))
+  const wait=med(samples.map(x=>Math.max(0,x.wait-gap)))
+  const delta=restored+wait-fresh
+  return '<div class="group"><h3>'+arch+'</h3>'+bar('No volume','plain',fresh,0)+bar('Start empty','empty',empty,0)+bar('Reuse files','restored',restored,wait)+'<p class="result">With '+wait.toFixed(1)+' s of waiting, reuse takes <b>'+Math.abs(delta).toFixed(1)+' s '+(delta>0?'longer':'less')+'</b> than a build without a volume.</p></div>'
+ }).join('')
+}
+byId('gap').oninput=draw
+for (const t of ['edit','warm'])byId(t).onclick=()=>{trial=t;draw()}
+draw()
+</script>
+</html>

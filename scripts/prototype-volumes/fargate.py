@@ -10,6 +10,7 @@ import time
 import uuid
 from pathlib import Path
 import boto3
+from botocore.exceptions import ClientError
 from botocore.validate import validate_parameters
 
 args = argparse.ArgumentParser(description=__doc__)
@@ -81,7 +82,9 @@ def request(trial, definition_arn, role, network, cluster, seed):
         taskDefinition=definition_arn,
         networkConfiguration=network,
         startedBy=name,
-        launchType="FARGATE",
+        # Include the probe in the launcher's ordinary capacity accounting.
+        tags=[dict(key="ci-runner:capacity", value="ci-fargate"), dict(key="ci-runner:vcpus", value="2")],
+        capacityProviderStrategy=[dict(capacityProvider="FARGATE", weight=1)],
         platformVersion="1.4.0",
         volumeConfigurations=volumes,
         clientToken=str(uuid.uuid4()),
@@ -155,12 +158,43 @@ def volumes():
     return ec2.describe_volumes(Filters=[dict(Name="tag:volume-proof", Values=[name])])["Volumes"]
 
 
+def room():
+    # Keep two vCPUs free for other jobs. Each invocation runs one task at a time.
+    tasks = ecs.list_tasks(cluster=cluster, maxResults=100)
+    if tasks.get("nextToken"):
+        raise RuntimeError("Check the busy cluster before running another probe")
+    used = 0
+    if tasks["taskArns"]:
+        active = ecs.describe_tasks(cluster=cluster, tasks=tasks["taskArns"])["tasks"]
+        used = sum(int(t["cpu"]) for t in active if t.get("capacityProviderName") != "FARGATE_SPOT")
+    return used + 4096 <= 1024 * int(
+        next(p["ParameterValue"] for p in stack["Parameters"] if p["ParameterKey"] == "FargateVcpuCap")
+    )
+
+
+def changed_bytes(seed, snap):
+    # Only request block indices. The build's output size and the snapshot's
+    # full size don't tell us what changed relative to the cold build.
+    client = session.client("ebs")
+    params = dict(FirstSnapshotId=seed, SecondSnapshotId=snap, MaxResults=10000)
+    changed = 0
+    while True:
+        page = client.list_changed_blocks(**params)
+        changed += len(page["ChangedBlocks"]) * page["BlockSize"]
+        if not page.get("NextToken"):
+            return changed
+        params["NextToken"] = page["NextToken"]
+
+
 def trial(kind, arn, seed):
-    start = now()
+    until(room)
+    print("Launching", kind, time.strftime("%H:%M:%S UTC", time.gmtime()), flush=True)
+    request_start = now()
     r = ecs.run_task(**request(kind, arn, role, network, cluster, seed))
     if not r["tasks"]:
         raise RuntimeError(r["failures"])
     task = r["tasks"][0]["taskArn"]
+    launched.append(task)
     stream = name + "/runner/" + task.split("/")[-1]
 
     def status():
@@ -183,10 +217,18 @@ def trial(kind, arn, seed):
     snap = None
     try:
         result = until(report)
+        state = status()
+        # Compare from ECS task creation so the operator's network latency
+        # does not bias the task launch or checkout comparison.
+        start = round(1000 * state["createdAt"].timestamp())
+        result["run_request_ms"] = start - request_start
         result["launch_ms"] = result["start"] - start
+        result["image"] = state["containers"][0].get("imageDigest")
+        result["zone"] = state.get("availabilityZone")
+        result["until_flush_ms"] = result["flush_done"] - start
         if kind != "baseline":
-            disks = volumes()
-            if len(disks) != 1 or disks[0]["State"] != "in-use":
+            disks = [disk for disk in volumes() if disk["State"] == "in-use"]
+            if len(disks) != 1:
                 raise RuntimeError("expected one attached scratch disk")
             request_at = now()
             snap = ec2.create_snapshot(
@@ -207,20 +249,40 @@ def trial(kind, arn, seed):
             s = ec2.describe_snapshots(SnapshotIds=[snap])["Snapshots"][0]
             if s["State"] == "error":
                 raise RuntimeError("snapshot failed")
-            return s["State"] == "completed"
+            return s if s["State"] == "completed" else None
 
-        until(complete)
+        completed = until(complete)
         result["ready_after_ack_ms"] = now() - ack
-    until(lambda: status()["lastStatus"] == "STOPPED")
-    until(lambda: not volumes())
-    result["trial_ms"] = now() - start
+        if completed.get("CompletionTime"):
+            result["ebs_ms"] = round(
+                1000 * (completed["CompletionTime"] - completed["StartTime"]).total_seconds()
+            )
+        result["snapshot_bytes"] = completed.get("FullSnapshotSizeInBytes")
+    if seed:
+        try:
+            result["changed_bytes"] = changed_bytes(seed, snap)
+        except ClientError as exc:
+            print("Block comparison unavailable", exc.response["Error"]["Code"], flush=True)
     print(json.dumps(result), flush=True)
+    until(lambda: status()["lastStatus"] == "STOPPED")
     return snap, result["digest"]
+
+
+def released():
+    # A task with desiredStatus STOPPED can still be deprovisioning its disk.
+    if ecs.list_tasks(cluster=cluster, startedBy=name)["taskArns"]:
+        return False
+    if launched:
+        response = ecs.describe_tasks(cluster=cluster, tasks=launched)
+        if response.get("failures") or any(t["lastStatus"] != "STOPPED" for t in response["tasks"]):
+            return False
+    # After EC2 accepts deletion, a detached disk can remain visible for minutes.
+    return all(not d["Attachments"] and d["State"] in ("deleting", "deleted") for d in volumes())
 
 
 role = os.getenv("EBS_ROLE_ARN")
 created = attached = False
-snapshots, definitions = [], []
+snapshots, definitions, launched = [], [], []
 try:
     if not role:
         # ECS assumes this role. No task role is passed to the container.
@@ -265,10 +327,10 @@ finally:
         ecs.delete_task_definitions(taskDefinitions=definitions)
     for snap in snapshots:
         ec2.delete_snapshot(SnapshotId=snap)
-    # ECS needs its infrastructure role through detachment and deletion.
+    if created or definitions:
+        until(released, 900)
     if created:
-        until(lambda: not volumes() and not ecs.list_tasks(cluster=cluster, startedBy=name)["taskArns"])
         if attached:
             iam.detach_role_policy(RoleName=role_name, PolicyArn=policy)
         iam.delete_role(RoleName=role_name)
-    print("Cleanup complete for", name)
+    print(name, "disks still visible after deletion requests:", len(volumes()))
