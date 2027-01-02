@@ -781,10 +781,10 @@ What it does, in order:
 2. Starts the patched runner in a private folder under `/tmp`, removed when the
    call ends, with an environment of `PATH`, `HOME`, `TMPDIR`, `CI_HANDOFF_DIR`,
    `CI_TASK_ARCH`, `CI_WORKSPACE_VERSION` and one .NET setting, without AWS credentials.
-3. Reads the job's services as GitHub evaluated them. `refusal()` is the one place
-   that decides what isn't supported: it returns the message the job is failed
-   with, which names the service and the setting, never a value. A setting it
-   doesn't know is refused too. It also keeps CloudFormation's `{{resolve:...}}` out of the template,
+3. Reads the listener's report. `refusal()` passes on any error the
+   listener reports or checks the evaluated services. It refuses unsupported
+   or unknown service settings by name, without their values. It also keeps
+   CloudFormation's `{{resolve:...}}` out of the template,
    which would be resolved with the launcher's rights, so nothing a job declares
    may reach the template without passing it: ids, images, ports, the names of
    the variables under `env:`, `options:`, `command:`, `entrypoint:` and `volumes:`.
@@ -1514,10 +1514,16 @@ without the other. What a mix does with `command:`, `entrypoint:` and
 | this one | from before `env:` was supported | fails before its task starts, with the setting's name |
 | this one | from after that, but before they were supported | `volumes:` work. `command:` and `entrypoint:` fail in the task with GitHub's `The key 'command' is not allowed`, unless GitHub has switched them on. The hook doesn't compare the three. |
 
-A service whose image is empty is left out, as GitHub
-does. If the services don't evaluate, `error` is GitHub's message, with the
-job's secrets masked. The runner refuses nothing itself: what is unsupported is
-the launcher's to decide.
+A service whose image is empty is left out, as GitHub does. If the
+services don't evaluate, `error` is GitHub's message, with the job's
+secrets masked. The launcher decides which ordinary service settings
+it supports.
+
+For a [volume marker](#private-workspace-disks), the current listener
+checks that the launcher set `CI_WORKSPACE_VERSION=1`. Otherwise it
+refuses the marker, returning an empty service list and the reason in
+`error`. The current launcher refuses the marker if an older
+listener omits the workspace path.
 
 GitHub sends a cancellation to the open session. Until `release` that is this
 runner's, which then reports the job cancelled; after it, the task's. A

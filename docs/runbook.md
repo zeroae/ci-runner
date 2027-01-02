@@ -462,10 +462,16 @@ insights 'filter handoff = "failed" and why like /^AWS had no / | stats count(*)
 A job whose first attempt was refused, and that then ended before a second one, has no
 such line.
 
-If `status` is `Running`, the counts are partial: ask again. A job refused for a
-setting that isn't supported is `failed` too, and its `why` starts with `This job
-can't run with its services`. If the launcher itself crashed, there is no line,
-and GitHub fails the job about 10 minutes later, as it does an `unreported` one.
+If `status` is `Running`, the counts are partial. Ask again.
+
+For setup refusals, look for `"handoff": "failed"` and read `why`. An
+unsupported ordinary service setting gives a reason starting with
+`This job can't run with its services`. Filtering by that prefix misses
+volume marker refusals such as an invalid `SAVE`, a second marker or a
+missing workspace path. See [Troubleshoot setup](#troubleshoot-setup).
+
+If the launcher itself crashed, there is no line, and GitHub fails the
+job about 10 minutes later, as it does an `unreported` one.
 
 To count what is waiting, and what has failed for good:
 
@@ -1149,6 +1155,14 @@ one, an `arm64` service job fails before its first step, with a message that nam
 version and says not to change the workflow. So such a version fails its proof. Those
 jobs can be re-run once a version with
 `arm64` is live.
+
+If you roll back to a runner from before [workspace support](stack.md#private-workspace-disks),
+its listener omits the expected workspace path. The current launcher fails
+new jobs with a volume marker before the first step. It never falls back
+to ordinary task storage. Re-run the job once a version with workspace
+support is live. If ordinary task storage suffices, you can remove the
+marker instead. Keep `ci-services` if other services remain. Otherwise
+remove the label too.
 
 Going back marks the version you leave as **refused**: the weekly update never makes
 it live again. The mark is on that exact version, so a new GitHub release or a change
